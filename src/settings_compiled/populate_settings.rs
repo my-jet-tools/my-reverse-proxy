@@ -433,12 +433,6 @@ impl SettingsCompiled {
                         whitelisted_country: variables
                             .apply_variables_opt(itm.whitelisted_country)?,
                         api_keys_auth: variables.apply_variables_opt(itm.api_keys_auth)?,
-                        network_key: itm
-                            .network_key
-                            .map(|network_key| {
-                                network_key.map_ids(|id| variables.apply_variables(id))
-                            })
-                            .transpose()?,
                     },
                 );
             }

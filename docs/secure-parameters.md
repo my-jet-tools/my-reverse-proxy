@@ -12,9 +12,9 @@ keys of gateway clients (`/api/private-keys/v1/...`: installed, generated, given
 gateway server lets in (`/api/gateway-server/v1/...`, `/api/gateway-connections/v1/...`,
 `/api/gateway-authorized-keys/v1/...`), the secure settings - hosts in the store
 (`/api/secure-settings/v1/...`), the admin mode of MCP
-(`/api/mcp/v1/admin-mode`), the network keys loaded by id (`/api/network-keys/v1/...`) which sources
-are read with and locations decrypt and encrypt bodies with (`network_key:`), and `bin/encrypted_call`
-to send the calls. Body encryption is FlUrl's
+(`/api/mcp/v1/admin-mode`), the pool of network keys by id (`/api/network-keys/v1/...`) which sources
+are read with and proxied bodies are encrypted with (`network_key:` of an endpoint for its clients, of
+a location for its upstream), and `bin/encrypted_call` to send the calls. Body encryption is FlUrl's
 and my-http-server's: the proxy has none of its own. Not built yet: the other parameters of the
 store.
 
@@ -23,7 +23,7 @@ store.
 | Key | What it encrypts | Where it lives |
 |---|---|---|
 | files key | the store on the proxy's disk, and nothing else | nowhere: it is given to `POST /api/initialize` after every start and kept in memory until the process stops |
-| network keys - one pool, by their ids | every request and answer that carries secrets. The key `default`: the operator's calls of the encrypted control API, which take it alone. Every key of the pool: the data the proxy reads from services, and the bodies a location with `network_key:` passes on and its answers | in the store: the snapshot `POST /api/initialize` gives, changed over the encrypted API (`/api/network-keys/v1/...`) |
+| network keys - one pool, by their ids | every request and answer that carries secrets. The key `default`: the operator's calls of the encrypted control API, which take it alone. Every key of the pool: the data the proxy reads from services, and the proxied bodies - `network_key` of an endpoint for its clients, of a location for its upstream | in the store: the snapshot `POST /api/initialize` gives, changed over the encrypted API (`/api/network-keys/v1/...`) |
 
 - Every key is 32 random bytes written as standard base64, 44 characters:
   `openssl rand -base64 32`.
@@ -109,8 +109,8 @@ curl -X POST --unix-socket /var/run/my-reverse-proxy/control.sock http://localho
   - the pool of network keys - built: a snapshot with `POST /api/initialize`; changed with
     `POST /api/network-keys/v1/set` (or `.../generate`, given out with `.../download`), removed with
     `.../delete`, listed (ids) with `.../list`; `default` encrypts the control API, sources are read
-    with all of them, and a location names the ones it takes with `network_key: <id>`. See "The pool
-    of network keys" below;
+    with all of them, and an endpoint (its clients) or a location (its upstream) names the ones it
+    takes with `network_key: <id>`. See "The pool of network keys" below;
   - IP whitelists.
 - Everything in the store survives a restart. Today, uploaded certificates and SSH pass keys are
   held in memory only.
@@ -202,18 +202,18 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   gives a snapshot of it; `set` of `default` replaces the key of the control API from the next call
   on, and `delete` of `default` is refused - this API is encrypted with it.
 - In memory: every key of the pool in one `BodyEncryptionKeys` of my-http-server
-  (`NetworkKeyPool`) - sources and locations, one replay guard for every location: a body accepted
-  by one is a replay to all - and `default` in the list of the control port (`NetworkKeys`).
-- A key is kept under one id: the key which opens a body names the id, and a location takes the
-  body only when that id is one of its own - a body of another location's key is refused as one no
-  key opens.
-- The control port decrypts with `default` alone: a client holding another key calls the locations
+  (`NetworkKeyPool`) - sources and proxied bodies, one replay guard: a body accepted once is a
+  replay anywhere - and `default` in the list of the control port (`NetworkKeys`).
+- A key is kept under one id: the key which opens a body names the id, and an endpoint takes the
+  body only when that id is one of its own - a body of another key is refused as one no key opens.
+- The control port decrypts with `default` alone: a client holding another key calls the endpoints
   which name it, and nothing of the proxy itself. `download` is the only answer which
   carries a key; MCP has no tool for them.
 - Sources are read with every key of the pool (see "Reading data from services").
-- A location with `network_key: <id>` (or a list of ids) decrypts the request bodies it passes on
-  and encrypts the answers: `src/encrypted_location.rs`, README "Network keys by id and locations".
-  Opening a body and the replay check are my-http-server's `BodyEncryptionKeys::open_request_body`.
+- `network_key: <id>` (or a list of ids) of an endpoint is the key of its client side, of a location
+  the key of its upstream side: `src/encrypted_location.rs`, README "Network keys by id and
+  locations". Opening a body and the replay check are my-http-server's
+  `BodyEncryptionKeys::open_request_body`.
 
 ## Secure settings
 

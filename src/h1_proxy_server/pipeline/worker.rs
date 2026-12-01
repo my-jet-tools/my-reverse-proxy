@@ -44,9 +44,10 @@ pub struct UpstreamRequest {
     pub location_id: i64,
     /// Compiled request head (status line + headers), ready to write to upstream.
     pub head: Vec<u8>,
-    /// The key of a location with `network_key` the answer is encrypted with: the one which
-    /// opened the request body. `None`: the answer goes as it comes.
-    pub answer_key: Option<my_http_server::BodyEncryptionKey>,
+    /// What is done to the answer where the keys of the endpoint and of the location are not the
+    /// same: decrypted with the ones of the location, encrypted with the one of the endpoint.
+    /// `None`: it goes as it comes.
+    pub answer: Option<crate::encrypted_location::AnswerPlan>,
     /// Request body chunks streamed from the reader; closed (sender dropped)
     /// when the body is fully forwarded.
     pub body_rx: mpsc::Receiver<Vec<u8>>,
@@ -192,7 +193,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         http_connection_info,
         location_id,
         head,
-        answer_key,
+        answer,
         body_rx,
         response_tx,
     } = req;
@@ -436,13 +437,14 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
 
     crate::app::APP_CTX.traffic.record_c2s(endpoint, body.total);
 
-    // A location with `network_key` answers an encrypted request encrypted, with the key which
-    // opened it. The body is taken whole first - nothing has reached the client yet, so a failure
-    // is still answered with an error page.
-    let encrypted_answer = match answer_key.as_ref() {
-        Some(key)
+    // An answer to decrypt with the keys of the location, or to encrypt with the one of the
+    // endpoint, is taken whole first - nothing has reached the client yet, so a failure is still
+    // answered with an error page.
+    let encrypted_answer = match answer.as_ref() {
+        Some(plan)
             if !response_is_websocket
-                && super::encrypted::answer_is_encrypted_here(
+                && super::encrypted::answer_is_taken_whole(
+                    plan,
                     resp_reader.h1_headers_builder.as_slice(),
                     response_content_length,
                 ) =>
@@ -456,15 +458,24 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
                 .transfer_body(upstream.connection_id, &mut sink, response_content_length)
                 .await;
 
+            let content_encoding = crate::encrypted_location::h1_header_values(
+                resp_reader.h1_headers_builder.as_slice(),
+                "content-encoding",
+            );
+
             let answer: Result<(Vec<u8>, Vec<u8>), String> = match (transferred, sink.into_body()) {
-                (Ok(_), Ok(plain)) => {
-                    let encrypted = crate::encrypted_location::encrypt_answer(key, plain).await;
-                    let head = crate::encrypted_location::h1_answer_head(
-                        resp_reader.h1_headers_builder.as_slice(),
-                        encrypted.len(),
-                    );
-                    Ok((head, encrypted))
-                }
+                (Ok(_), Ok(whole)) => plan
+                    .transform(content_encoding.as_deref(), whole)
+                    .await
+                    .map(|answer| {
+                        let head = crate::encrypted_location::h1_answer_head(
+                            resp_reader.h1_headers_builder.as_slice(),
+                            answer.content_encoding.as_deref(),
+                            answer.encrypted_for_client,
+                            answer.body.len(),
+                        );
+                        (head, answer.body)
+                    }),
                 (_, Err(super::encrypted::WholeBodyRefusal::TooLarge)) => {
                     Err("it is larger than max_buffered_request_body".to_string())
                 }
@@ -482,7 +493,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
                         ip.clone(),
                         502,
                         format!(
-                            "the answer of upstream {} is not encrypted for network_key: {}",
+                            "the answer of upstream {} is not passed on for network_key: {}",
                             proxy_pass_to, reason
                         ),
                     );

@@ -67,6 +67,11 @@ pub struct HttpEndpointInfo {
     /// `max_request_body` (global → endpoint): the most any request body may take, streamed or
     /// held. `None`: no limit but the ones of [`Self::buffered_body_limits`].
     pub max_request_body: Option<usize>,
+    /// `network_key` of the endpoint: the ids of the keys of the pool the client side of the
+    /// endpoint is encrypted with - request bodies come encrypted, answers go encrypted. Empty:
+    /// none. The keys of a location are of its upstream side alone. See
+    /// [`crate::encrypted_location`].
+    pub network_keys: Vec<String>,
     /// `tls_min_version` (global → endpoint): the oldest TLS a client may connect with.
     pub tls_min_version: crate::types::TlsMinVersion,
     /// `Some`: the endpoint was given an access setting it can not apply, and serves nobody.
@@ -114,6 +119,7 @@ pub struct HttpEndpointInfoParams {
     pub connection_settings: crate::types::ConnectionSettings,
     pub rate_limit: Option<Arc<crate::types::RateLimiter>>,
     pub max_request_body: Option<usize>,
+    pub network_keys: Vec<String>,
     pub tls_min_version: crate::types::TlsMinVersion,
     pub not_served_reason: Option<NotServedReason>,
     pub dynamic_host: bool,
@@ -149,6 +155,7 @@ impl HttpEndpointInfo {
             connection_settings,
             rate_limit,
             max_request_body,
+            network_keys,
             tls_min_version,
             not_served_reason,
             dynamic_host,
@@ -200,6 +207,7 @@ impl HttpEndpointInfo {
             connection_settings,
             rate_limit,
             max_request_body,
+            network_keys,
             tls_min_version,
             not_served_reason,
             dynamic_host,

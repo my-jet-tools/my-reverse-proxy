@@ -1,17 +1,18 @@
-//! The h1 pipeline's side of a location with `network_key` ([`crate::encrypted_location`]): the
-//! request body is taken whole off the client and decrypted before anything goes upstream, and the
-//! answer is taken whole off the upstream and encrypted before anything goes to the client. Every
-//! other location keeps the byte pipe, untouched.
+//! The h1 pipeline's side of the encryption of bodies ([`crate::encrypted_location`]): where the
+//! keys of the endpoint (the client side) and of the location (the upstream side) are not the
+//! same, the request body is taken whole off the client and prepared - decrypted, encrypted -
+//! before anything goes upstream, and an answer which has to be decrypted or encrypted is taken
+//! whole off the upstream before anything goes to the client. Everything else keeps the byte pipe,
+//! untouched.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use my_http_server::BodyEncryptionKey;
 use tokio::sync::mpsc;
 
 use crate::configurations::{HttpEndpointInfo, ProxyPassLocationConfig};
-use crate::encrypted_location::{self, EncryptedLocationRefusal};
+use crate::encrypted_location::{self, AnswerPlan, EncryptedLocationRefusal, EncryptionSides};
 use crate::h1_utils::HttpContentLength;
 use crate::network_stream::*;
 use crate::types::{BufferedBodyShare, BUFFERED_REQUEST_BODIES};
@@ -186,31 +187,31 @@ pub(super) fn whole_body_refusal_response(refusal: WholeBodyRefusal) -> Vec<u8> 
         .build_with_body(text.as_bytes())
 }
 
-/// What the reader sends upstream for a request of a location with `network_key`, once its body
-/// is taken and opened.
+/// What the reader sends upstream for a request whose body was taken whole and prepared.
 pub(super) struct OpenedH1Request {
-    /// The compiled head with the framing of the plain body.
+    /// The compiled head with the framing of the body which goes on.
     pub head: Vec<u8>,
     pub body: Vec<u8>,
     pub content_length: HttpContentLength,
-    pub answer_key: Option<BodyEncryptionKey>,
+    /// What is done to the answer.
+    pub answer: AnswerPlan,
 }
 
-/// The request whose body was taken whole: decrypted, with its head rewritten - or the refusal to
-/// answer it with. `is_head`: a `HEAD`, whose answer has no body to encrypt.
-pub(super) async fn open_h1_request(
-    location: &crate::configurations::ProxyPassLocationConfig,
+/// The request whose body was taken whole, prepared for its upstream with its head rewritten - or
+/// the refusal to answer it with.
+async fn prepare_h1_request(
+    location: &ProxyPassLocationConfig,
+    sides: EncryptionSides<'_>,
     ip: Option<String>,
     head: &[u8],
     body: Vec<u8>,
-    is_head: bool,
 ) -> Result<OpenedH1Request, EncryptedLocationRefusal> {
     let content_encoding = encrypted_location::h1_header_values(head, "content-encoding");
 
-    let opened = encrypted_location::open_request(
+    let prepared = encrypted_location::prepare_request(
         location.id,
         ip,
-        &location.network_keys,
+        sides,
         content_encoding.as_deref(),
         body,
     )
@@ -218,21 +219,21 @@ pub(super) async fn open_h1_request(
 
     let head = encrypted_location::h1_request_head(
         head,
-        opened.content_encoding.as_deref(),
-        opened.body.len(),
+        prepared.content_encoding.as_deref(),
+        prepared.body.len(),
     );
 
-    let content_length = if opened.body.is_empty() {
+    let content_length = if prepared.body.is_empty() {
         HttpContentLength::None
     } else {
-        HttpContentLength::Known(opened.body.len())
+        HttpContentLength::Known(prepared.body.len())
     };
 
     Ok(OpenedH1Request {
         head,
-        body: opened.body,
+        body: prepared.body,
         content_length,
-        answer_key: if is_head { None } else { opened.answer_key },
+        answer: prepared.answer,
     })
 }
 
@@ -245,11 +246,11 @@ pub(super) enum AnsweredByTheProxy {
     Close,
 }
 
-/// Takes the body of a request to a location with `network_key` off the client - answering
-/// `100 Continue` first, when the client waits for it - and opens it: what goes upstream. `Err`:
-/// the request is answered already, through `response_tx` - its slot - and how the reader goes on.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn take_and_open_request<
+/// Takes the body of a request whose sides do not pass it as it is off the client - answering
+/// `100 Continue` first, when the client waits for it - and prepares it: what goes upstream.
+/// `Err`: the request is answered already, through `response_tx` - its slot - and how the reader
+/// goes on.
+pub(super) async fn take_and_prepare_request<
     ReadPart: NetworkStreamReadPart + Send + Sync + 'static,
 >(
     h1_reader: &mut H1Reader<ReadPart>,
@@ -259,8 +260,12 @@ pub(super) async fn take_and_open_request<
     response_tx: &mpsc::Sender<ResponseEvent>,
     head: Vec<u8>,
     content_length: HttpContentLength,
-    is_head: bool,
 ) -> Result<OpenedH1Request, AnsweredByTheProxy> {
+    let sides = EncryptionSides {
+        client: &end_point_info.network_keys,
+        upstream: &location.network_keys,
+    };
+
     let mut sink = WholeBodySink::for_request(
         content_length,
         end_point_info.buffered_body_limits,
@@ -301,7 +306,7 @@ pub(super) async fn take_and_open_request<
         (Err(_), Ok(_)) => return Err(AnsweredByTheProxy::Close),
     };
 
-    match open_h1_request(location, ip, &head, body, is_head).await {
+    match prepare_h1_request(location, sides, ip, &head, body).await {
         Ok(opened) => Ok(opened),
         Err(refusal) => {
             answer(response_tx, refusal.h1_response()).await;
@@ -323,20 +328,23 @@ pub(super) fn expects_continue(head: &[u8]) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
 }
 
-/// Whether the compiled answer head `head` - whose body comes framed as `content_length` - is
-/// answered encrypted: it has a body, and the upstream did not encrypt it itself.
-pub(super) fn answer_is_encrypted_here(head: &[u8], content_length: HttpContentLength) -> bool {
+/// Whether the answer whose compiled head is `head` - its body framed as `content_length` - has to
+/// be taken whole, for `plan` to decrypt or encrypt it.
+pub(super) fn answer_is_taken_whole(
+    plan: &AnswerPlan,
+    head: &[u8],
+    content_length: HttpContentLength,
+) -> bool {
     let has_body = match content_length {
         HttpContentLength::None | HttpContentLength::Known(0) => false,
         HttpContentLength::Known(_) | HttpContentLength::Chunked => true,
-    };
+    } && encrypted_location::h1_status_of(head)
+        .is_some_and(|status| encrypted_location::answer_has_body(false, status));
 
-    has_body
-        && encrypted_location::h1_status_of(head)
-            .is_some_and(|status| encrypted_location::answer_has_body(false, status))
-        && !encrypted_location::is_encrypted_already(
-            encrypted_location::h1_header_values(head, "content-encoding").as_deref(),
-        )
+    plan.takes_answer_whole(
+        encrypted_location::h1_header_values(head, "content-encoding").as_deref(),
+        has_body,
+    )
 }
 
 #[cfg(test)]
@@ -411,20 +419,60 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_encrypted_here_when_it_has_a_plain_body() {
+    fn an_answer_is_taken_whole_when_it_has_a_body_to_change() {
         let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let encrypted = b"HTTP/1.1 200 OK\r\nContent-Encoding: aes128gcm\r\n\r\n";
 
-        assert!(answer_is_encrypted_here(ok, HttpContentLength::Known(5)));
-        assert!(answer_is_encrypted_here(ok, HttpContentLength::Chunked));
-        assert!(!answer_is_encrypted_here(ok, HttpContentLength::Known(0)));
-        assert!(!answer_is_encrypted_here(ok, HttpContentLength::None));
+        let for_the_client = AnswerPlan {
+            upstream_keys: Vec::new(),
+            client_key: Some(my_http_server::BodyEncryptionKey::from_bytes("k", &[1; 32]).unwrap()),
+        };
+        let from_the_upstream = AnswerPlan {
+            upstream_keys: vec!["u".to_string()],
+            client_key: None,
+        };
 
-        assert!(!answer_is_encrypted_here(
+        assert!(answer_is_taken_whole(
+            &for_the_client,
+            ok,
+            HttpContentLength::Known(5)
+        ));
+        assert!(answer_is_taken_whole(
+            &for_the_client,
+            ok,
+            HttpContentLength::Chunked
+        ));
+        assert!(!answer_is_taken_whole(
+            &for_the_client,
+            ok,
+            HttpContentLength::Known(0)
+        ));
+        assert!(!answer_is_taken_whole(
+            &for_the_client,
+            ok,
+            HttpContentLength::None
+        ));
+        assert!(!answer_is_taken_whole(
+            &for_the_client,
             b"HTTP/1.1 304 Not Modified\r\n\r\n",
             HttpContentLength::Known(5)
         ));
-        assert!(!answer_is_encrypted_here(
-            b"HTTP/1.1 200 OK\r\nContent-Encoding: aes128gcm\r\n\r\n",
+        // Encrypted by the upstream itself: not encrypted again.
+        assert!(!answer_is_taken_whole(
+            &for_the_client,
+            encrypted,
+            HttpContentLength::Known(5)
+        ));
+
+        // The upstream side opens an encrypted answer, and leaves a plain one as it is.
+        assert!(answer_is_taken_whole(
+            &from_the_upstream,
+            encrypted,
+            HttpContentLength::Known(5)
+        ));
+        assert!(!answer_is_taken_whole(
+            &from_the_upstream,
+            ok,
             HttpContentLength::Known(5)
         ));
     }

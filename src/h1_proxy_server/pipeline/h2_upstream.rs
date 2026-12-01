@@ -53,9 +53,9 @@ pub struct H2UpstreamRequest {
     pub request_content_length: HttpContentLength,
     /// The request is a `HEAD`: its response has no body, whatever its headers say.
     pub is_head: bool,
-    /// The key of a location with `network_key` the answer is encrypted with: the one which
-    /// opened the request body. `None`: the answer goes as it comes.
-    pub answer_key: Option<my_http_server::BodyEncryptionKey>,
+    /// What is done to the answer where the keys of the endpoint and of the location are not the
+    /// same. `None`: it goes as it comes.
+    pub answer: Option<crate::encrypted_location::AnswerPlan>,
     pub body_rx: mpsc::Receiver<Vec<u8>>,
     pub response_tx: mpsc::Sender<ResponseEvent>,
 }
@@ -71,7 +71,7 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
         head,
         request_content_length,
         is_head,
-        answer_key,
+        answer,
         body_rx,
         response_tx,
     } = req;
@@ -188,33 +188,33 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
         end_point_info.timeouts.read_timeout
     };
 
-    // A location with `network_key` answers an encrypted request encrypted, with the key which
-    // opened it: the body is taken whole while nothing has reached the client yet.
-    let encrypted_answer = match answer_key.as_ref() {
-        Some(key)
-            if has_body
-                && !crate::encrypted_location::is_encrypted_already(
-                    crate::encrypted_location::header_values(
-                        &parts.headers,
-                        http::header::CONTENT_ENCODING,
-                    )
-                    .as_deref(),
-                ) =>
-        {
-            match crate::encrypted_location::take_whole_answer(
+    // An answer to decrypt with the keys of the location, or to encrypt with the one of the
+    // endpoint, is taken whole while nothing has reached the client yet.
+    let content_encoding =
+        crate::encrypted_location::header_values(&parts.headers, http::header::CONTENT_ENCODING);
+
+    let encrypted_answer = match answer.as_ref() {
+        Some(plan) if plan.takes_answer_whole(content_encoding.as_deref(), has_body) => {
+            let taken = match crate::encrypted_location::take_whole_answer(
                 &mut body,
                 read_timeout,
                 end_point_info.buffered_body_limits.max_body,
             )
             .await
             {
-                Ok(plain) => {
-                    let encrypted = crate::encrypted_location::encrypt_answer(key, plain).await;
+                Ok(whole) => plan.transform(content_encoding.as_deref(), whole).await,
+                Err(reason) => Err(reason),
+            };
+
+            match taken {
+                Ok(answer) => {
                     crate::encrypted_location::set_answer_headers(
                         &mut parts.headers,
-                        encrypted.len(),
+                        answer.content_encoding.as_deref(),
+                        answer.encrypted_for_client,
+                        answer.body.len(),
                     );
-                    Some(encrypted)
+                    Some(answer.body)
                 }
                 Err(reason) => {
                     crate::app::APP_CTX.proxy_logs.write_returned_5xx(
@@ -223,7 +223,7 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
                         ip,
                         502,
                         format!(
-                            "the answer of h2 upstream {} is not encrypted for network_key: {}",
+                            "the answer of h2 upstream {} is not passed on for network_key: {}",
                             location.proxy_pass_to, reason
                         ),
                     );

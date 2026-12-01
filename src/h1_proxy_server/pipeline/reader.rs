@@ -803,6 +803,10 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             builder = builder.add_header(name, value);
         }
         let bytes = builder.build_with_body(&cfg.body);
+        let bytes = match encrypt_for_the_client(&end_point_info, bytes).await {
+            Ok(bytes) => bytes,
+            Err(refusal) => refusal,
+        };
         let mut null = super::NullSink;
         let request_was_read = h1_reader
             .transfer_body(0, &mut null, content_length)
@@ -853,12 +857,18 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 failure,
             );
         }
+        // An endpoint with keys answers encrypted: the files of a location too.
+        let bytes = match encrypt_for_the_client(&end_point_info, answer.bytes).await {
+            Ok(bytes) => bytes,
+            Err(refusal) => refusal,
+        };
+
         // An ordinary response, a refused path included: the connection goes on
         // and nothing is counted against the source IP.
         return emit_own_response(
             queue_tx,
             write_timeout,
-            answer.bytes,
+            bytes,
             is_head,
             keep_alive && request_was_read,
             http_connection_info.access.take(),
@@ -873,9 +883,14 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     let location = location.clone();
     let conn_info = http_connection_info.clone();
 
-    // A location with `network_key` passes on only what it can decrypt and encrypt - a websocket's
-    // frames are neither.
-    if is_websocket && !location.network_keys.is_empty() {
+    // Where a side - the endpoint or the location - has keys, only what can be decrypted and
+    // encrypted is passed on: a websocket's frames are neither.
+    let sides = crate::encrypted_location::EncryptionSides {
+        client: &end_point_info.network_keys,
+        upstream: &location.network_keys,
+    };
+
+    if is_websocket && sides.has_keys() {
         return emit_own_response(
             queue_tx,
             write_timeout,
@@ -919,12 +934,13 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         return ReaderStep::Close;
     }
 
-    // A location with `network_key`: the body is taken whole and opened before anything goes
-    // upstream, and the worker gets the plain one - with the key to encrypt the answer with.
-    let (head, content_length, answer_key, whole_body) = if location.network_keys.is_empty() {
+    // Keys on a side, and not the same on the other: the body is taken whole and prepared -
+    // decrypted, encrypted - before anything goes upstream, and the worker gets it with what to do
+    // to the answer. The same keys on both sides, or none: the byte pipe, untouched.
+    let (head, content_length, answer, whole_body) = if sides.pass_as_they_are() {
         (head, content_length, None, None)
     } else {
-        match super::encrypted::take_and_open_request(
+        match super::encrypted::take_and_prepare_request(
             h1_reader,
             &location,
             &end_point_info,
@@ -932,14 +948,13 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             &response_tx,
             head,
             content_length,
-            is_head,
         )
         .await
         {
             Ok(opened) => (
                 opened.head,
                 opened.content_length,
-                opened.answer_key,
+                Some(opened.answer),
                 Some(opened.body),
             ),
             Err(super::encrypted::AnsweredByTheProxy::ConnectionGoesOn) if keep_alive => {
@@ -966,7 +981,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 head,
                 request_content_length: content_length,
                 is_head,
-                answer_key,
+                answer,
                 body_rx,
                 response_tx,
             }),
@@ -982,7 +997,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 http_connection_info: conn_info,
                 location_id,
                 head,
-                answer_key,
+                answer,
                 body_rx,
                 response_tx,
             }),
@@ -1014,6 +1029,29 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         Ok(_) => ReaderStep::Close,
         // Worker gone or client body read failed → connection desynced, close.
         Err(_) => ReaderStep::Close,
+    }
+}
+
+/// An answer the reader made itself - of a static or a files location - encrypted for the client
+/// when the endpoint has keys: with the first of them the pool has. `Err`: the `503` to answer
+/// instead, when the pool has none of them.
+async fn encrypt_for_the_client(
+    end_point_info: &crate::configurations::HttpEndpointInfo,
+    response: Vec<u8>,
+) -> Result<Vec<u8>, Vec<u8>> {
+    if end_point_info.network_keys.is_empty() {
+        return Ok(response);
+    }
+
+    match crate::app::APP_CTX
+        .secure
+        .network_key_pool
+        .first_of(&end_point_info.network_keys)
+    {
+        Some(key) => Ok(crate::encrypted_location::encrypt_h1_response(response, &key).await),
+        None => Err(
+            crate::encrypted_location::EncryptedLocationRefusal::no_key_installed().h1_response(),
+        ),
     }
 }
 

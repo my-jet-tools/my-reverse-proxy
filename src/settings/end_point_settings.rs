@@ -44,10 +44,10 @@ pub struct EndpointSettings {
     /// of the set in `X-Api-Key` only. A location may name a set of its own, or `none`. `none`
     /// here takes away the one of the template. See [`crate::api_keys`].
     pub api_keys_auth: Option<String>,
-    /// The network keys of the pool, by their ids, every location of the endpoint decrypts the
-    /// request bodies it passes on with, and encrypts the answers to them with - unless the
-    /// location names keys of its own, or `none`. `none` here takes away the one of the template.
-    /// See [`crate::encrypted_location`].
+    /// The network keys of the pool, by their ids, the client side of the endpoint is encrypted
+    /// with: request bodies come encrypted, and every answer with a body goes encrypted. Nothing
+    /// of the upstream side: that is the `network_key` of a location. See
+    /// [`crate::encrypted_location`].
     pub network_key: Option<NetworkKeySettings>,
     pub keep_alive: Option<bool>,
     pub track_metrics_by_all_domains: Option<bool>,

@@ -206,31 +206,34 @@ After match, the request is filtered/transformed by:
   The hyper path only: the h1 pipeline does not read it. Do not enable
   for `type: mcp` — see `docs/mcp.md`.
 - `network_key` — the ids of network keys of the pool of the secure store
-  (one, or a list while a key is rotated) - `default` as well as any
-  other; absent - the one of the endpoint (or of its template), `none` -
-  no key. Such a location takes encrypted traffic only: a request body
-  has to come encrypted (`415` otherwise), and every answer with a body
-  goes encrypted - to a request without a body with the first key of the
-  location. The location decrypts the request bodies it
-  passes on (`Content-Encoding: aes128gcm`) and encrypts the answers to them
-  with the key which opened the request (`src/encrypted_location.rs`). Bodies
-  are held whole both ways:
-  - h1 pipeline: the reader reserves the slot, answers `100 Continue` itself,
-    takes the body whole (`WholeBodySink`, chunked framing taken off), opens
-    it and rewrites the compiled head (`h1_request_head`) before the worker is
-    spawned; the worker (h1 upstream) and `run_h2_upstream_request` (h2
-    upstream) take the answer whole and encrypt it before its head goes out
-    (`src/h1_proxy_server/pipeline/encrypted.rs`). Refusals go through the
-    request's own slot, and the connection goes on when the body was read.
-  - hyper path: such a location never streams the body (`build_request`);
-    `open_body_for_location` opens it after `collect_client_body` (and in
-    `http2_to_http1`), and `send_payload` encrypts the answer after
-    `modify_resp_headers` (`encrypt_hyper_answer`).
+  (one, or a list while a key is rotated): the keys of the upstream side
+  of the location. The request body goes to the upstream encrypted with
+  the first of them, and an encrypted answer is decrypted with any of
+  them. The client side is `network_key` of the endpoint, its own
+  (`HttpEndpointInfo::network_keys`): a request body has to come
+  encrypted with it, and every answer with a body goes back encrypted.
+  The same keys on both sides - or none - pass the bodies as they are
+  (`EncryptionSides::pass_as_they_are`); otherwise
+  (`src/encrypted_location.rs`):
+  - h1 pipeline: the reader reserves the slot, answers `100 Continue`
+    itself, takes the body whole (`WholeBodySink`, chunked framing taken
+    off), prepares it - decrypted, encrypted - and rewrites the compiled
+    head (`h1_request_head`) before the worker is spawned; the worker (h1
+    upstream) and `run_h2_upstream_request` (h2 upstream) take an answer
+    whole when its `AnswerPlan` has steps to do - decrypt, encrypt -
+    before its head goes out (`src/h1_proxy_server/pipeline/encrypted.rs`).
+    Static and files answers of an endpoint with keys are encrypted in the
+    reader. Refusals go through the request's own slot, and the connection
+    goes on when the body was read.
+  - hyper path: the body is not streamed (`build_request`);
+    `prepare_body` prepares it after `collect_client_body` (and in
+    `http2_to_http1`), and `send_payload` does the steps on the answer
+    after `modify_resp_headers` (`transform_hyper_answer`).
 
   Refused at load time on `mcp` / `mcp-h2`, `static`, `drop` and files
-  locations - one of an endpoint with `network_key` says `network_key:
-  none` - and on a `type: mcp` or `type: tcp` endpoint and every location
-  of one.
+  locations, and on a `type: mcp` or `type: tcp` endpoint and every
+  location of one; an endpoint with `network_key` takes no `mcp` /
+  `mcp-h2` location.
 - `trace_payload` — read from the settings, but not used: the hyper
   path's websocket pump traces payloads when the location's runtime debug
   flag is on (`src/http_proxy_pass/http_proxy_pass.rs:311`).

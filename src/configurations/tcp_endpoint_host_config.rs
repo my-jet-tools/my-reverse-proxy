@@ -58,7 +58,7 @@ impl TcpEndpointHostConfig {
             ));
         }
 
-        if !crate::scripts::get_endpoint_network_keys(settings_model, host_settings)?.is_empty() {
+        if !crate::scripts::get_endpoint_network_keys(host_settings)?.is_empty() {
             return Err(format!(
                 "Endpoint '{}' is 'type: tcp', a forward of bytes with no HTTP layer, so its \
                  'network_key' has no meaning - there is no body to decrypt. Remove 'network_key'",

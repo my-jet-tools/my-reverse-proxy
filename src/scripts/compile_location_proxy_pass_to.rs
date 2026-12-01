@@ -10,7 +10,6 @@ pub async fn compile_location_proxy_pass_to(
     listen_host: &str,
     resolved: &ResolvedTimeouts,
     endpoint_api_keys_auth: Option<&str>,
-    endpoint_network_keys: &[String],
 ) -> Result<ProxyPassLocationConfig, String> {
     let path = location_settings.path.as_deref().unwrap_or("/").to_string();
 
@@ -185,15 +184,10 @@ pub async fn compile_location_proxy_pass_to(
         None => None,
     };
 
-    // The keys of the location's own, `none`, or else the ones of its endpoint.
-    let network_keys = match location_settings
-        .get_network_key_choice()
-        .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?
-    {
-        crate::settings::NetworkKeyChoice::OfTheEndpoint => endpoint_network_keys.to_vec(),
-        crate::settings::NetworkKeyChoice::Off => Vec::new(),
-        crate::settings::NetworkKeyChoice::Own(ids) => ids,
-    };
+    // The keys of the upstream side of the location: its own alone.
+    let network_keys = location_settings
+        .get_network_keys()
+        .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?;
 
     let mut result = ProxyPassLocationConfig::new(
         path,

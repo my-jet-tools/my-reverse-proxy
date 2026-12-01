@@ -1,10 +1,8 @@
-//! A location with `network_key`, end to end: the client encrypts its body the way FlUrl's
-//! `encrypted(&key)` does, the upstream gets it plain and answers plain, and the client gets the
-//! answer encrypted with its key. On an `http` endpoint - the h1 pipeline, to an h1 upstream and to
-//! an h2 one - and on an `http2` one with an h2 client (hyper), to both again.
-//!
-//! The upstreams answer every request with its body - or its target when it has none - and keep
-//! what they got.
+//! The encryption of the bodies of proxied requests, end to end: the client side - `network_key`
+//! of the endpoint - and the upstream side - `network_key` of the location - each with its own
+//! keys. A client encrypts the way FlUrl's `encrypted(&key)` does; an upstream with a key answers
+//! the way a service on my-http-server does (`encode(&key)`). On an `http` endpoint - the h1
+//! pipeline, to an h1 upstream and to an h2 one - and on an `http2` one with an h2 client (hyper).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,15 +10,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use my_http_server::{EncryptedBody, HttpBodyEncryptionKey};
+use my_http_server::{EncryptedBody, HttpBodyEncryptionKey, AES128GCM_CONTENT_ENCODING};
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
-use super::ambiguous_path_tests::{start_endpoint_with_locations, start_endpoint_with_settings};
+use super::ambiguous_path_tests::start_endpoint_with_settings;
 use super::h1_to_h2_upstream_tests::{answer, Client, H2Upstream, Response, Seen};
 use crate::configurations::ListenHttpEndpointType;
-use crate::secure::{use_test_network_key, TEST_NETWORK_KEY, TEST_POOL_NETWORK_KEYS};
+use crate::secure::{use_test_network_key, TEST_POOL_NETWORK_KEYS};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,17 +37,25 @@ fn stranger() -> HttpBodyEncryptionKey {
     HttpBodyEncryptionKey::from_bytes(&[0x99; 32]).unwrap()
 }
 
-/// A body the way FlUrl's `encrypted(&key)` sends it: the sender's clock, a fresh salt.
-fn encrypted(key: &HttpBodyEncryptionKey, body: &[u8]) -> Vec<u8> {
+/// A body the way FlUrl's `encrypted(&key)` sends it, sent at `timestamp`.
+fn encrypted_at(
+    key: &HttpBodyEncryptionKey,
+    body: &[u8],
+    timestamp: DateTimeAsMicroseconds,
+) -> Vec<u8> {
     EncryptedBody {
         salt: EncryptedBody::random_salt(),
-        timestamp: DateTimeAsMicroseconds::now(),
+        timestamp,
         body: body.to_vec(),
     }
     .encrypt(key)
 }
 
-/// An HTTP/1.1 upstream which answers as [`H2Upstream`] does.
+fn encrypted(key: &HttpBodyEncryptionKey, body: &[u8]) -> Vec<u8> {
+    encrypted_at(key, body, DateTimeAsMicroseconds::now())
+}
+
+/// A plain HTTP/1.1 upstream which answers as [`H2Upstream`] does: the body back, or the target.
 struct H1Upstream {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -96,37 +102,137 @@ impl H1Upstream {
     }
 }
 
-/// `/orders/` and `/h2orders/` take the key `orders` - to the h1 and to the h2 upstream;
-/// `/rotated/` takes `billing` and `orders`; `/control/` the key `default` of the tests;
-/// `/missing/` names a key the pool does not have; `/plain/` has none.
-fn locations(h1_port: u16, h2_port: u16) -> String {
-    let h1 = format!("'http://127.0.0.1:{h1_port}'");
-    let h2 = format!("'http://127.0.0.1:{h2_port}'");
-
-    format!(
-        "- path: /orders/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: orders\n\
-         - path: /h2orders/\n  type: http2\n  proxy_pass_to: {h2}\n  network_key: orders\n\
-         - path: /rotated/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: [billing, orders]\n\
-         - path: /control/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: default\n\
-         - path: /missing/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: not-installed\n\
-         - path: /plain/\n  type: http\n  proxy_pass_to: {h1}\n"
-    )
+/// What a service with a key got.
+#[derive(Clone, Debug)]
+struct Received {
+    /// The body as it came over the wire.
+    raw: Vec<u8>,
+    content_encoding: Option<String>,
+    /// Opened with the key of the service: the sender's clock and the body.
+    opened: Option<(i64, Vec<u8>)>,
 }
 
-struct Proxy {
+/// A service with a key, the way a service on my-http-server is: it opens a request body
+/// encrypted with its key, and answers encrypted with it - the body it got, or the target.
+struct ServiceWithKey {
     port: u16,
-    h1: H1Upstream,
-    h2: H2Upstream,
+    received: Arc<Mutex<Vec<Received>>>,
 }
 
-async fn start(endpoint_type: ListenHttpEndpointType) -> Proxy {
+impl ServiceWithKey {
+    async fn start(key: HttpBodyEncryptionKey, h2: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = received.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+
+                let (recorded, key) = (recorded.clone(), key.clone());
+
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request| {
+                        let (recorded, key) = (recorded.clone(), key.clone());
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                serve_with_key(request, recorded, key).await,
+                            )
+                        }
+                    });
+
+                    if h2 {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    } else {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        Self { port, received }
+    }
+
+    fn received(&self) -> Vec<Received> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+async fn serve_with_key(
+    request: hyper::Request<hyper::body::Incoming>,
+    received: Arc<Mutex<Vec<Received>>>,
+    key: HttpBodyEncryptionKey,
+) -> hyper::Response<Full<Bytes>> {
+    let (parts, body) = request.into_parts();
+    let raw = body.collect().await.unwrap().to_bytes().to_vec();
+
+    let content_encoding = parts
+        .headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .map(|value| value.to_str().unwrap().to_string());
+
+    let opened = match content_encoding.as_deref() {
+        Some(value) if value.ends_with(AES128GCM_CONTENT_ENCODING) => {
+            EncryptedBody::decrypt(&raw, &key)
+                .ok()
+                .map(|opened| (opened.timestamp.unix_microseconds, opened.body))
+        }
+        _ => None,
+    };
+
+    let plain = match &opened {
+        Some((_, body)) => body.clone(),
+        None if raw.is_empty() => parts.uri.path().as_bytes().to_vec(),
+        None => raw.clone(),
+    };
+
+    received.lock().unwrap().push(Received {
+        raw,
+        content_encoding,
+        opened,
+    });
+
+    hyper::Response::builder()
+        .header("content-encoding", AES128GCM_CONTENT_ENCODING)
+        .header("cache-control", "no-store")
+        .body(Full::new(Bytes::from(key.encrypt(&plain))))
+        .unwrap()
+}
+
+/// The proxy under test: one endpoint, with `network_key: <endpoint_key>` when it is given.
+async fn start_proxy(
+    endpoint_type: ListenHttpEndpointType,
+    endpoint_key: Option<&str>,
+    locations: &str,
+) -> u16 {
     use_test_network_key();
 
-    let h1 = H1Upstream::start().await;
-    let h2 = H2Upstream::start().await;
-    let port = start_endpoint_with_locations(endpoint_type, &locations(h1.port, h2.port)).await;
+    let endpoint = match endpoint_key {
+        Some(key) => format!("  network_key: {key}\n"),
+        None => String::new(),
+    };
 
-    Proxy { port, h1, h2 }
+    start_endpoint_with_settings(endpoint_type, &endpoint, locations).await
+}
+
+fn location(path: &str, location_type: &str, port: u16, network_key: Option<&str>) -> String {
+    let mut yaml = format!(
+        "- path: {path}\n  type: {location_type}\n  proxy_pass_to: 'http://127.0.0.1:{port}'\n"
+    );
+
+    if let Some(key) = network_key {
+        yaml.push_str(&format!("  network_key: {key}\n"));
+    }
+
+    yaml
 }
 
 /// A request with a body on the raw h1 client. `headers`: more header lines, each with its `\r\n`.
@@ -148,14 +254,30 @@ fn plain_text(response: &Response) -> String {
     String::from_utf8_lossy(&response.body).into_owned()
 }
 
+// ---- The client side: the key of the endpoint ----
+
+/// The endpoint has a key, its locations none: the client side is decrypted, the upstream gets
+/// plain HTTP, and every answer goes back encrypted.
 #[tokio::test]
-async fn http_an_encrypted_body_goes_upstream_plain_and_its_answer_comes_back_encrypted() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
+async fn http_the_key_of_the_endpoint_is_of_its_clients_and_the_upstream_gets_plain_http() {
+    let h1 = H1Upstream::start().await;
+    let h2 = H2Upstream::start().await;
+
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &format!(
+            "{}{}",
+            location("/api/", "http", h1.port, None),
+            location("/h2/", "http2", h2.port, None)
+        ),
+    )
+    .await;
 
     // One kept connection: an encrypted exchange leaves it as an ordinary one does.
-    let mut client = Client::connect(proxy.port).await;
+    let mut client = Client::connect(port).await;
 
-    for target in ["/orders/create", "/h2orders/create", "/orders/again"] {
+    for target in ["/api/create", "/h2/create"] {
         let response = post(
             &mut client,
             target,
@@ -170,138 +292,97 @@ async fn http_an_encrypted_body_goes_upstream_plain_and_its_answer_comes_back_en
         assert_eq!(orders().decrypt(&response.body).unwrap(), JSON, "{target}");
     }
 
-    for seen in proxy.h1.seen().into_iter().chain(proxy.h2.seen()) {
-        assert_eq!(seen.method, "POST");
+    for seen in h1.seen().into_iter().chain(h2.seen()) {
         assert_eq!(seen.body, JSON, "{}", seen.target);
         assert!(seen.headers.get("content-encoding").is_none(), "{seen:?}");
         assert_eq!(seen.headers["content-type"], "application/json");
     }
 
-    assert_eq!(proxy.h1.seen().len(), 2);
-    assert_eq!(
-        proxy.h1.seen()[0].headers["content-length"],
-        JSON.len().to_string()
-    );
-    assert_eq!(proxy.h2.seen().len(), 1);
+    // A request without a body: its answer goes encrypted too.
+    let response = client.get("/api/report").await;
+    assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+    assert_eq!(orders().decrypt(&response.body).unwrap(), b"/api/report");
 }
 
 #[tokio::test]
-async fn http_a_body_is_taken_once_and_one_which_does_not_open_goes_nowhere() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+async fn http_the_client_side_takes_a_body_once_and_only_encrypted_with_its_key() {
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
 
+    let mut client = Client::connect(port).await;
     let body = encrypted(&orders(), JSON);
 
-    let response = post(&mut client, "/orders/pay", ENCRYPTED_JSON, &body).await;
-    assert_eq!(response.status, 200);
-
-    // The very same bytes again: a replay. The connection goes on after every refusal.
-    let response = post(&mut client, "/orders/pay", ENCRYPTED_JSON, &body).await;
-    assert_eq!(response.status, 403);
-    assert!(
-        plain_text(&response).contains("a body with this salt was already accepted"),
-        "{}",
-        plain_text(&response)
+    assert_eq!(
+        post(&mut client, "/pay", ENCRYPTED_JSON, &body)
+            .await
+            .status,
+        200
     );
 
-    // A key the proxy does not have; a key of another location.
+    // The very same bytes again: a replay. The connection goes on after every refusal.
+    let response = post(&mut client, "/pay", ENCRYPTED_JSON, &body).await;
+    assert_eq!(response.status, 403);
+    assert!(plain_text(&response).contains("a body with this salt was already accepted"));
+
+    // A key the proxy does not have; a key the endpoint does not name.
     for key in [stranger(), billing()] {
-        let response = post(
-            &mut client,
-            "/orders/pay",
-            ENCRYPTED_JSON,
-            &encrypted(&key, JSON),
-        )
-        .await;
+        let response = post(&mut client, "/pay", ENCRYPTED_JSON, &encrypted(&key, JSON)).await;
         assert_eq!(response.status, 400);
-        assert!(
-            plain_text(&response).contains("the key is wrong or the body is damaged"),
-            "{}",
-            plain_text(&response)
-        );
     }
 
     // A body which came plain.
-    let response = post(
-        &mut client,
-        "/orders/pay",
-        "Content-Type: application/json\r\n",
-        JSON,
-    )
-    .await;
+    let response = post(&mut client, "/pay", "", JSON).await;
     assert_eq!(response.status, 415);
     assert_eq!(response.header("accept-encoding"), Some("aes128gcm"));
 
-    // Only the first one reached the upstream - and a location without the setting is as it was.
-    assert_eq!(proxy.h1.seen().len(), 1);
-
-    let response = post(&mut client, "/plain/x", "", JSON).await;
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, JSON);
-    assert_eq!(response.header("content-encoding"), None);
+    assert_eq!(h1.seen().len(), 1);
 }
 
+/// Two keys on the endpoint while one is rotated: either opens, and the answer goes with the one
+/// which opened.
 #[tokio::test]
-async fn http_a_location_takes_each_of_its_keys_and_answers_with_the_one_which_opened() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+async fn http_the_client_side_takes_each_of_its_keys() {
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("[billing, orders]"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
+
+    let mut client = Client::connect(port).await;
 
     for key in [billing(), orders()] {
-        let response = post(
-            &mut client,
-            "/rotated/x",
-            ENCRYPTED_JSON,
-            &encrypted(&key, JSON),
-        )
-        .await;
-
+        let response = post(&mut client, "/x", ENCRYPTED_JSON, &encrypted(&key, JSON)).await;
         assert_eq!(response.status, 200);
         assert_eq!(key.decrypt(&response.body).unwrap(), JSON);
     }
-
-    assert_eq!(proxy.h1.seen().len(), 2);
-}
-
-/// The pool is one: a location names `default` - the key of the control port - as it names any
-/// other.
-#[tokio::test]
-async fn http_a_location_takes_a_default_key_of_the_pool_as_well() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
-
-    let default_key = HttpBodyEncryptionKey::from_bytes(&TEST_NETWORK_KEY).unwrap();
-
-    let response = post(
-        &mut client,
-        "/control/x",
-        ENCRYPTED_JSON,
-        &encrypted(&default_key, JSON),
-    )
-    .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(default_key.decrypt(&response.body).unwrap(), JSON);
-
-    // ... and not a key it does not name.
-    let response = post(
-        &mut client,
-        "/control/x",
-        ENCRYPTED_JSON,
-        &encrypted(&orders(), JSON),
-    )
-    .await;
-    assert_eq!(response.status, 400);
-
-    assert_eq!(proxy.h1.seen().len(), 1);
 }
 
 #[tokio::test]
-async fn http_a_location_whose_key_is_not_installed_answers_503() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+async fn http_a_side_whose_key_is_not_installed_answers_503() {
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("not-installed"),
+        &format!(
+            "{}{}",
+            location("/api/", "http", h1.port, None),
+            "- path: /static/\n  type: static\n  body: <b>hello</b>\n"
+        ),
+    )
+    .await;
+
+    let mut client = Client::connect(port).await;
 
     let response = post(
         &mut client,
-        "/missing/x",
+        "/api/x",
         ENCRYPTED_JSON,
         &encrypted(&orders(), JSON),
     )
@@ -309,78 +390,89 @@ async fn http_a_location_whose_key_is_not_installed_answers_503() {
     assert_eq!(response.status, 503);
     assert!(!plain_text(&response).contains("not-installed"));
 
-    // A request with no body as well: its answer has to go encrypted, and there is nothing to
-    // encrypt it with.
-    let response = client.get("/missing/x").await;
-    assert_eq!(response.status, 503);
+    // No body: the answer has to go encrypted, and there is nothing to encrypt it with.
+    assert_eq!(client.get("/api/x").await.status, 503);
+    assert_eq!(client.get("/static/x").await.status, 503);
 
-    assert!(proxy.h1.seen().is_empty());
+    // The upstream side of a location whose key is not installed.
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        None,
+        &location("/", "http", h1.port, Some("not-installed")),
+    )
+    .await;
+    let mut client = Client::connect(port).await;
+    assert_eq!(post(&mut client, "/x", "", JSON).await.status, 503);
+
+    assert!(h1.seen().is_empty());
 }
 
-/// Every answer with a body goes encrypted: to a request with no body, with the first key of the
-/// location - whatever the request asks for.
 #[tokio::test]
-async fn http_the_answer_to_a_request_without_a_body_goes_encrypted() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+async fn http_what_the_proxy_answers_itself_goes_encrypted_for_the_client() {
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        "- path: /static/\n  type: static\n  body: <b>hello</b>\n  content_type: text/plain\n",
+    )
+    .await;
 
-    for target in ["/orders/report", "/h2orders/report"] {
-        let response = client.get(target).await;
-        assert_eq!(response.status, 200, "{target}");
-        assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
-        assert_eq!(response.header("cache-control"), Some("no-store"));
-        assert_eq!(orders().decrypt(&response.body).unwrap(), target.as_bytes());
-    }
+    let response = Client::connect(port).await.get("/static/x").await;
 
-    // A location without the setting answers as it did.
-    let response = client.get("/plain/report").await;
-    assert_eq!(response.header("content-encoding"), None);
-    assert_eq!(response.body, b"/plain/report");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+    assert_eq!(response.header("content-type"), Some("text/plain"));
+    assert_eq!(orders().decrypt(&response.body).unwrap(), b"<b>hello</b>");
 }
 
 #[tokio::test]
 async fn http_a_body_compressed_before_it_was_encrypted_goes_upstream_compressed() {
     use std::io::Write;
 
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
 
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(JSON).unwrap();
     let gzipped = encoder.finish().unwrap();
 
+    let mut client = Client::connect(port).await;
     let response = post(
         &mut client,
-        "/orders/x",
+        "/x",
         "Content-Encoding: gzip, aes128gcm\r\n",
         &encrypted(&orders(), &gzipped),
     )
     .await;
 
     assert_eq!(response.status, 200);
-
-    let seen = proxy.h1.seen();
-    assert_eq!(seen[0].headers["content-encoding"], "gzip");
-    assert_eq!(seen[0].body, gzipped);
-
-    // The upstream echoes the gzip bytes with no Content-Encoding of its own: they are encrypted
-    // as they are.
-    assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+    assert_eq!(h1.seen()[0].headers["content-encoding"], "gzip");
+    assert_eq!(h1.seen()[0].body, gzipped);
     assert_eq!(orders().decrypt(&response.body).unwrap(), gzipped);
 }
 
 #[tokio::test]
 async fn http_a_chunked_body_is_decrypted_and_goes_upstream_with_its_length() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
 
     let body = encrypted(&orders(), JSON);
     let (first, second) = body.split_at(10);
 
+    let mut client = Client::connect(port).await;
     client
         .send_head(
             "POST",
-            "/orders/x",
+            "/x",
             "Content-Encoding: aes128gcm\r\nTransfer-Encoding: chunked\r\n",
         )
         .await;
@@ -398,7 +490,7 @@ async fn http_a_chunked_body_is_decrypted_and_goes_upstream_with_its_length() {
     assert_eq!(response.status, 200);
     assert_eq!(orders().decrypt(&response.body).unwrap(), JSON);
 
-    let seen = proxy.h1.seen();
+    let seen = h1.seen();
     assert_eq!(seen[0].body, JSON);
     assert_eq!(seen[0].headers["content-length"], JSON.len().to_string());
     assert!(seen[0].headers.get("transfer-encoding").is_none());
@@ -406,15 +498,21 @@ async fn http_a_chunked_body_is_decrypted_and_goes_upstream_with_its_length() {
 
 #[tokio::test]
 async fn http_expect_100_continue_is_answered_by_the_proxy_which_takes_the_body() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
 
     let body = encrypted(&orders(), JSON);
 
+    let mut client = Client::connect(port).await;
     client
         .send_head(
             "POST",
-            "/orders/x",
+            "/x",
             &format!(
                 "Content-Length: {}\r\nContent-Encoding: aes128gcm\r\nExpect: 100-continue\r\n",
                 body.len()
@@ -430,18 +528,22 @@ async fn http_expect_100_continue_is_answered_by_the_proxy_which_takes_the_body(
     let response = client.read_response().await;
     assert_eq!(response.status, 200);
     assert_eq!(orders().decrypt(&response.body).unwrap(), JSON);
-
-    assert!(proxy.h1.seen()[0].headers.get("expect").is_none());
+    assert!(h1.seen()[0].headers.get("expect").is_none());
 }
 
 /// The client is FlUrl itself: what it sends opens, and what it gets opens with its key.
 #[tokio::test]
 async fn http_a_call_of_flurl_goes_through() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
+    let h1 = H1Upstream::start().await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", h1.port, None),
+    )
+    .await;
 
     // `localhost`: the name of the endpoint under test, which the `Host` of the request has to be.
-    let mut response = flurl::FlUrl::new(format!("http://localhost:{}", proxy.port))
-        .append_path_segment("orders")
+    let mut response = flurl::FlUrl::new(format!("http://localhost:{port}"))
         .append_path_segment("flurl")
         .encrypted(&orders())
         .post(my_http_utils::body::HttpRequestBody::from_raw_data(
@@ -465,26 +567,152 @@ async fn http_a_call_of_flurl_goes_through() {
         .unwrap();
 
     assert_eq!(orders().decrypt(&body).unwrap(), JSON);
-    assert_eq!(proxy.h1.seen()[0].body, JSON);
+    assert_eq!(h1.seen()[0].body, JSON);
 }
 
 #[tokio::test]
-async fn http_a_websocket_is_not_passed_on() {
-    let proxy = start(ListenHttpEndpointType::Http1).await;
-    let mut client = Client::connect(proxy.port).await;
+async fn http_a_websocket_is_not_passed_on_where_a_side_has_keys() {
+    let h1 = H1Upstream::start().await;
 
-    client
-        .send_head(
-            "GET",
-            "/orders/ws",
-            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    for (endpoint_key, location_key) in [(Some("orders"), None), (None, Some("orders"))] {
+        let port = start_proxy(
+            ListenHttpEndpointType::Http1,
+            endpoint_key,
+            &location("/", "http", h1.port, location_key),
         )
         .await;
 
-    let response = client.read_response().await;
-    assert_eq!(response.status, 400);
-    assert!(proxy.h1.seen().is_empty());
+        let mut client = Client::connect(port).await;
+        client
+            .send_head(
+                "GET",
+                "/ws",
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+            )
+            .await;
+
+        assert_eq!(client.read_response().await.status, 400);
+    }
+
+    assert!(h1.seen().is_empty());
 }
+
+// ---- The upstream side: the key of the location ----
+
+/// The location has a key, the endpoint none: the client talks plain HTTP, the upstream gets the
+/// body encrypted with the key of the location and its encrypted answer is opened - the client
+/// gets no word of the encryption.
+#[tokio::test]
+async fn http_the_key_of_a_location_is_of_its_upstream_and_the_client_talks_plain() {
+    for (location_type, h2) in [("http", false), ("http2", true)] {
+        let service = ServiceWithKey::start(billing(), h2).await;
+        let port = start_proxy(
+            ListenHttpEndpointType::Http1,
+            None,
+            &location("/", location_type, service.port, Some("billing")),
+        )
+        .await;
+
+        let mut client = Client::connect(port).await;
+
+        let before = DateTimeAsMicroseconds::now().unix_microseconds;
+        let response = post(
+            &mut client,
+            "/x",
+            "Content-Type: application/json\r\n",
+            JSON,
+        )
+        .await;
+
+        assert_eq!(response.status, 200, "{location_type}: {}", response.head);
+        assert_eq!(response.body, JSON, "{location_type}");
+        assert_eq!(response.header("content-encoding"), None, "{location_type}");
+
+        let received = service.received();
+        let (sent_at, body) = received[0]
+            .opened
+            .clone()
+            .expect("the body opens with the key");
+        assert_eq!(body, JSON);
+        assert!(sent_at >= before, "{location_type}: the proxy's own clock");
+        assert_eq!(received[0].content_encoding.as_deref(), Some("aes128gcm"));
+
+        // No body: nothing to encrypt; the encrypted answer is opened all the same.
+        let response = client.get("/report").await;
+        assert_eq!(response.body, b"/report", "{location_type}");
+        assert_eq!(response.header("content-encoding"), None);
+    }
+}
+
+/// Different keys on the two sides: the body is opened with the key of the endpoint and goes
+/// upstream encrypted with the one of the location - with the clock the client sent it at - and
+/// the answer comes back the other way round.
+#[tokio::test]
+async fn http_between_two_keys_a_body_is_encrypted_again_with_the_clock_of_the_client() {
+    for (location_type, h2) in [("http", false), ("http2", true)] {
+        let service = ServiceWithKey::start(billing(), h2).await;
+        let port = start_proxy(
+            ListenHttpEndpointType::Http1,
+            Some("orders"),
+            &location("/", location_type, service.port, Some("billing")),
+        )
+        .await;
+
+        let mut client = Client::connect(port).await;
+
+        let sent_at = DateTimeAsMicroseconds::now();
+        let response = post(
+            &mut client,
+            "/x",
+            ENCRYPTED_JSON,
+            &encrypted_at(&orders(), JSON, sent_at),
+        )
+        .await;
+
+        assert_eq!(response.status, 200, "{location_type}: {}", response.head);
+        assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+        assert_eq!(
+            orders().decrypt(&response.body).unwrap(),
+            JSON,
+            "{location_type}"
+        );
+
+        let received = service.received();
+        assert_eq!(
+            received[0].opened,
+            Some((sent_at.unix_microseconds, JSON.to_vec())),
+            "{location_type}"
+        );
+    }
+}
+
+/// The same key on both sides: nothing is decrypted to be encrypted again - the bodies pass as
+/// they are, both ways.
+#[tokio::test]
+async fn http_with_the_same_key_on_both_sides_the_bodies_pass_as_they_are() {
+    let service = ServiceWithKey::start(orders(), false).await;
+    let port = start_proxy(
+        ListenHttpEndpointType::Http1,
+        Some("orders"),
+        &location("/", "http", service.port, Some("orders")),
+    )
+    .await;
+
+    let mut client = Client::connect(port).await;
+    let body = encrypted(&orders(), JSON);
+
+    let response = post(&mut client, "/x", ENCRYPTED_JSON, &body).await;
+
+    assert_eq!(response.status, 200);
+    assert_eq!(orders().decrypt(&response.body).unwrap(), JSON);
+    assert_eq!(
+        service.received()[0].raw,
+        body,
+        "the very bytes of the client"
+    );
+}
+
+// ---- The hyper path ----
 
 /// An h2c client: requests with a body, headers of its own.
 struct H2Client {
@@ -552,13 +780,24 @@ const H2_ENCRYPTED_JSON: [(&str, &str); 2] = [
 ];
 
 #[tokio::test]
-async fn http2_an_encrypted_body_goes_upstream_plain_and_its_answer_comes_back_encrypted() {
-    let proxy = start(ListenHttpEndpointType::Http2).await;
-    let mut client = H2Client::connect(proxy.port).await;
+async fn http2_the_client_side_is_decrypted_and_every_answer_encrypted() {
+    let h1 = H1Upstream::start().await;
+    let h2 = H2Upstream::start().await;
 
-    // To the h1 upstream - the body held whole for it anyway - and to the h2 one, where it would
-    // have been streamed.
-    for target in ["/orders/create", "/h2orders/create"] {
+    let port = start_proxy(
+        ListenHttpEndpointType::Http2,
+        Some("orders"),
+        &format!(
+            "{}{}",
+            location("/api/", "http", h1.port, None),
+            location("/h2/", "http2", h2.port, None)
+        ),
+    )
+    .await;
+
+    let mut client = H2Client::connect(port).await;
+
+    for target in ["/api/create", "/h2/create"] {
         let response = client
             .call(
                 "POST",
@@ -574,46 +813,31 @@ async fn http2_an_encrypted_body_goes_upstream_plain_and_its_answer_comes_back_e
         assert_eq!(orders().decrypt(&response.body).unwrap(), JSON, "{target}");
     }
 
-    for seen in proxy.h1.seen().into_iter().chain(proxy.h2.seen()) {
+    for seen in h1.seen().into_iter().chain(h2.seen()) {
         assert_eq!(seen.body, JSON, "{}", seen.target);
         assert!(seen.headers.get("content-encoding").is_none(), "{seen:?}");
     }
 
-    assert_eq!(proxy.h1.seen().len(), 1);
-    assert_eq!(proxy.h2.seen().len(), 1);
-}
-
-#[tokio::test]
-async fn http2_what_does_not_open_or_needs_a_missing_key_is_refused() {
-    let proxy = start(ListenHttpEndpointType::Http2).await;
-    let mut client = H2Client::connect(proxy.port).await;
-
     let body = encrypted(&orders(), JSON);
-
-    let response = client
-        .call("POST", "/h2orders/pay", &H2_ENCRYPTED_JSON, body.clone())
-        .await;
-    assert_eq!(response.status, 200);
-
-    let response = client
-        .call("POST", "/h2orders/pay", &H2_ENCRYPTED_JSON, body)
-        .await;
-    assert_eq!(response.status, 403);
-
-    let response = client
-        .call(
-            "POST",
-            "/orders/pay",
-            &H2_ENCRYPTED_JSON,
-            encrypted(&stranger(), JSON),
-        )
-        .await;
-    assert_eq!(response.status, 400);
+    assert_eq!(
+        client
+            .call("POST", "/h2/pay", &H2_ENCRYPTED_JSON, body.clone())
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .call("POST", "/h2/pay", &H2_ENCRYPTED_JSON, body)
+            .await
+            .status,
+        403
+    );
 
     let response = client
         .call(
             "POST",
-            "/orders/pay",
+            "/api/pay",
             &[("content-type", "application/json")],
             JSON.to_vec(),
         )
@@ -621,93 +845,63 @@ async fn http2_what_does_not_open_or_needs_a_missing_key_is_refused() {
     assert_eq!(response.status, 415);
     assert_eq!(response.headers["accept-encoding"], "aes128gcm");
 
-    let response = client
-        .call(
-            "POST",
-            "/missing/pay",
-            &H2_ENCRYPTED_JSON,
-            encrypted(&orders(), JSON),
-        )
-        .await;
-    assert_eq!(response.status, 503);
-
-    // A request with no body which asks for an encrypted answer.
-    let response = client
-        .call(
-            "GET",
-            "/orders/report",
-            &[("accept-encoding", "aes128gcm")],
-            Vec::new(),
-        )
-        .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(orders().decrypt(&response.body).unwrap(), b"/orders/report");
-
-    assert_eq!(proxy.h2.seen().len(), 1);
-    assert_eq!(proxy.h1.seen().len(), 1);
+    let response = client.call("GET", "/api/report", &[], Vec::new()).await;
+    assert_eq!(orders().decrypt(&response.body).unwrap(), b"/api/report");
 }
 
-/// `network_key` of the endpoint goes to every location of it: one without its own takes it, one
-/// with its own takes that one, one with `none` passes bodies on as they come.
 #[tokio::test]
-async fn http_the_network_key_of_the_endpoint_goes_to_its_locations() {
-    use_test_network_key();
+async fn http2_between_two_keys_a_body_is_encrypted_again() {
+    for (location_type, h2) in [("http", false), ("http2", true)] {
+        let service = ServiceWithKey::start(billing(), h2).await;
+        let port = start_proxy(
+            ListenHttpEndpointType::Http2,
+            Some("orders"),
+            &location("/", location_type, service.port, Some("billing")),
+        )
+        .await;
 
-    let h1 = H1Upstream::start().await;
-    let to = format!("'http://127.0.0.1:{}'", h1.port);
+        let mut client = H2Client::connect(port).await;
 
-    let port = start_endpoint_with_settings(
-        ListenHttpEndpointType::Http1,
-        "  network_key: orders\n",
-        &format!(
-            "- path: /own/\n  type: http\n  proxy_pass_to: {to}\n  network_key: billing\n\
-             - path: /open/\n  type: http\n  proxy_pass_to: {to}\n  network_key: none\n\
-             - path: /\n  type: http\n  proxy_pass_to: {to}\n"
-        ),
-    )
-    .await;
+        let sent_at = DateTimeAsMicroseconds::now();
+        let response = client
+            .call(
+                "POST",
+                "/x",
+                &H2_ENCRYPTED_JSON,
+                encrypted_at(&orders(), JSON, sent_at),
+            )
+            .await;
 
-    let mut client = Client::connect(port).await;
+        assert_eq!(response.status, 200, "{location_type}");
+        assert_eq!(
+            orders().decrypt(&response.body).unwrap(),
+            JSON,
+            "{location_type}"
+        );
+        assert_eq!(
+            service.received()[0].opened,
+            Some((sent_at.unix_microseconds, JSON.to_vec())),
+            "{location_type}"
+        );
 
-    // The endpoint's key.
-    let response = post(
-        &mut client,
-        "/api/x",
-        ENCRYPTED_JSON,
-        &encrypted(&orders(), JSON),
-    )
-    .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(orders().decrypt(&response.body).unwrap(), JSON);
-
-    let response = post(&mut client, "/api/x", "", JSON).await;
-    assert_eq!(response.status, 415);
-
-    // The location's own key, and not the endpoint's.
-    let response = post(
-        &mut client,
-        "/own/x",
-        ENCRYPTED_JSON,
-        &encrypted(&billing(), JSON),
-    )
-    .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(billing().decrypt(&response.body).unwrap(), JSON);
-
-    let response = post(
-        &mut client,
-        "/own/x",
-        ENCRYPTED_JSON,
-        &encrypted(&orders(), JSON),
-    )
-    .await;
-    assert_eq!(response.status, 400);
-
-    // `none`: as it comes, both ways.
-    let response = post(&mut client, "/open/x", "", JSON).await;
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, JSON);
-    assert_eq!(response.header("content-encoding"), None);
-
-    assert_eq!(h1.seen().len(), 3);
+        // The upstream side alone: the client talks plain.
+        let port = start_proxy(
+            ListenHttpEndpointType::Http2,
+            None,
+            &location("/", location_type, service.port, Some("billing")),
+        )
+        .await;
+        let response = H2Client::connect(port)
+            .await
+            .call(
+                "POST",
+                "/y",
+                &[("content-type", "application/json")],
+                JSON.to_vec(),
+            )
+            .await;
+        assert_eq!(response.status, 200, "{location_type}");
+        assert_eq!(response.body, JSON, "{location_type}");
+        assert!(response.headers.get("content-encoding").is_none());
+    }
 }

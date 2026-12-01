@@ -1,43 +1,147 @@
-//! A location with `network_key:` - its own, or the one of its endpoint - takes encrypted
-//! traffic only: a request body comes encrypted and is decrypted on the way in, and every answer
-//! with a body goes out encrypted, the way TLS is terminated. A client encrypts as for a service on
-//! my-http-server (FlUrl's `encrypted(&key)`, `Content-Encoding: aes128gcm`, RFC 8188), and the
-//! upstream gets and gives plain HTTP, with neither a key nor a line of code of its own for it.
+//! The encryption of the bodies of proxied requests: `Content-Encoding: aes128gcm`, RFC 8188, the
+//! scheme of my-http-server and FlUrl (`encrypted(&key)` for a request, `encode(&key)` for an
+//! answer). Two sides, each with keys of its own, from the pool of network keys:
 //!
-//! The keys are the network keys of the pool of the secure store; the location names the ids it
-//! takes. Opening a body and refusing a replay are my-http-server's
-//! (`BodyEncryptionKeys::open_request_body`), so a body is accepted and refused exactly as a
-//! service on my-http-server would do it.
+//! - **the client side** - `network_key` of the endpoint: what the clients outside hold. A request
+//!   body comes encrypted with it (`415` otherwise) and is decrypted; every answer with a body goes
+//!   back encrypted with it.
+//! - **the upstream side** - `network_key` of the location: what the service at the other end
+//!   holds. The request body goes to it encrypted - with the sender's clock of the client's body,
+//!   or the proxy's own - and its encrypted answer is decrypted.
 //!
-//! What a request gets, by what it brings:
-//!
-//! | the request | what goes upstream | the answer |
-//! |---|---|---|
-//! | a body with `Content-Encoding: ...aes128gcm` | the body decrypted, `aes128gcm` off the header | encrypted with the key which opened the body |
-//! | no body | as it came | encrypted with the first key of the location the pool has |
-//! | a body which came plain | nothing: `415` | |
-//!
-//! A body which does not open is `400`, a replay `403`, a location none of whose keys the store
-//! has `503` - the texts of the first two are my-http-server's. Bodies are held whole, both ways:
-//! the encryption is of one buffer, so nothing on such a location is streamed.
+//! The same keys on both sides - or none on either: the bodies pass as they are, nothing is
+//! decrypted to be encrypted again. A body which no key opens is `400`, a replay `403` - the
+//! checks and the texts are my-http-server's (`BodyEncryptionKeys::open_request_body`) - and a
+//! side none of whose keys the pool has `503`. Bodies are held whole where they are opened or
+//! encrypted: the encryption is of one buffer.
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::header::{HeaderMap, HeaderValue};
-use my_http_server::{BodyEncryptionKey, AES128GCM_CONTENT_ENCODING};
+use my_http_server::{BodyEncryptionKey, EncryptedBody, AES128GCM_CONTENT_ENCODING};
+use rust_extensions::date_time::DateTimeAsMicroseconds;
 
 /// A body this large or larger is decrypted or encrypted on the blocking pool: it is CPU work.
 const BLOCKING_POOL_FROM: usize = 64 * 1024;
 
-/// A request body as it goes on to the upstream of a location with `network_key`.
-pub struct OpenedRequest {
-    /// The body decrypted - or the empty body, as it came.
+/// The keys of the two sides of a request: `network_key` of its endpoint and of its location.
+#[derive(Clone, Copy)]
+pub struct EncryptionSides<'s> {
+    /// The client side: the keys of the endpoint.
+    pub client: &'s [String],
+    /// The upstream side: the keys of the location.
+    pub upstream: &'s [String],
+}
+
+impl EncryptionSides<'_> {
+    /// No keys on either side, or the same on both: the bodies pass as they are - there is
+    /// nothing to decrypt only to encrypt it again with the very same keys.
+    pub fn pass_as_they_are(&self) -> bool {
+        self.client.len() == self.upstream.len()
+            && self.client.iter().all(|id| self.upstream.contains(id))
+    }
+
+    /// Whether a side has keys: such a location passes on no websocket.
+    pub fn has_keys(&self) -> bool {
+        !self.client.is_empty() || !self.upstream.is_empty()
+    }
+}
+
+/// A request prepared for its upstream: its body - decrypted with the key of the client side,
+/// encrypted with the one of the upstream side - and how its answer goes back.
+pub struct PreparedRequest {
     pub body: Vec<u8>,
-    /// The `Content-Encoding` the upstream gets: what the client wrote, without `aes128gcm` - a
-    /// compression applied before the encryption stays. `None`: no header.
+    /// The `Content-Encoding` the upstream gets. `None`: no header.
     pub content_encoding: Option<String>,
-    /// The key the answer is encrypted with. `None`: it goes as it comes.
-    pub answer_key: Option<BodyEncryptionKey>,
+    pub answer: AnswerPlan,
+}
+
+/// What is done to the answer of a request on its way back.
+#[derive(Clone, Default)]
+pub struct AnswerPlan {
+    /// The keys of the upstream side: an answer the upstream encrypted is decrypted with them.
+    /// Empty: an encrypted answer is not opened here.
+    pub upstream_keys: Vec<String>,
+    /// The key of the client side the answer is encrypted with: the one which opened the request
+    /// body, or the first of the endpoint. `None`: the answer goes as it is - decrypted, if it was.
+    pub client_key: Option<BodyEncryptionKey>,
+}
+
+impl AnswerPlan {
+    /// What is done to an answer with `content_encoding`, which has a body or not: `(decrypt,
+    /// encrypt)`. An answer the upstream encrypted is decrypted when the upstream side has keys,
+    /// and is not encrypted again over its own encryption; a plain one, or a decrypted one, is
+    /// encrypted when the client side has a key.
+    pub fn steps(&self, content_encoding: Option<&str>, has_body: bool) -> (bool, bool) {
+        if !has_body {
+            return (false, false);
+        }
+
+        let encrypted = is_encrypted(content_encoding);
+        let decrypt = encrypted && !self.upstream_keys.is_empty();
+        let encrypt = self.client_key.is_some() && (!encrypted || decrypt);
+
+        (decrypt, encrypt)
+    }
+
+    /// Whether the answer has to be taken whole: to be decrypted, or encrypted.
+    pub fn takes_answer_whole(&self, content_encoding: Option<&str>, has_body: bool) -> bool {
+        let (decrypt, encrypt) = self.steps(content_encoding, has_body);
+        decrypt || encrypt
+    }
+
+    /// The answer body, taken whole, with the steps done: its new `Content-Encoding`, and whether
+    /// it is encrypted for the client - which wants `Cache-Control: no-store`. `Err`: the
+    /// upstream's encrypted answer opens with no key of the location, for the log.
+    pub async fn transform(
+        &self,
+        content_encoding: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<TransformedAnswer, String> {
+        let (decrypt, encrypt) = self.steps(content_encoding, true);
+
+        let mut content_encoding = content_encoding.map(str::to_string);
+        let mut body = body;
+
+        if decrypt {
+            let pool = crate::app::APP_CTX.secure.network_key_pool.clone();
+            let ids = self.upstream_keys.clone();
+
+            body = run_cpu(body.len(), move || pool.decrypt_with(&ids, &body))
+                .await
+                .ok_or_else(|| {
+                    "the encrypted answer of the upstream opens with no key of the location"
+                        .to_string()
+                })?;
+
+            content_encoding = content_encoding
+                .as_deref()
+                .and_then(before_aes128gcm)
+                .and_then(non_empty);
+        }
+
+        let encrypted_for_client = match self.client_key.as_ref().filter(|_| encrypt) {
+            Some(key) => {
+                body = encrypt_answer(key, body).await;
+                content_encoding = Some(answer_content_encoding(content_encoding.as_deref()));
+                true
+            }
+            None => false,
+        };
+
+        Ok(TransformedAnswer {
+            body,
+            content_encoding,
+            encrypted_for_client,
+        })
+    }
+}
+
+/// An answer [`AnswerPlan::transform`] did its steps on.
+pub struct TransformedAnswer {
+    pub body: Vec<u8>,
+    pub content_encoding: Option<String>,
+    pub encrypted_for_client: bool,
 }
 
 /// Why a location with `network_key` refused a request: answered with `status` and `text`, as
@@ -62,17 +166,17 @@ impl EncryptedLocationRefusal {
         Self::new(
             415,
             format!(
-                "The request body has to come encrypted with a network key of this location (Content-Encoding: {AES128GCM_CONTENT_ENCODING}): FlUrl's encrypted(&key)"
+                "The request body has to come encrypted with a network key of this endpoint (Content-Encoding: {AES128GCM_CONTENT_ENCODING}): FlUrl's encrypted(&key)"
             ),
         )
     }
 
-    /// `503`: the store has none of the keys of the location - it is not initialized yet, or the
+    /// `503`: the pool has none of the keys of a side - the proxy is not initialized yet, or the
     /// keys are not loaded. The client is not told which keys.
-    fn no_key_installed() -> Self {
+    pub fn no_key_installed() -> Self {
         Self::new(
             503,
-            "Service Unavailable: the network key of this location is not installed in the proxy",
+            "Service Unavailable: the network key is not installed in the proxy",
         )
     }
 
@@ -80,16 +184,16 @@ impl EncryptedLocationRefusal {
     pub fn websocket_refused() -> Self {
         Self::new(
             400,
-            "Bad Request: a location with network_key does not pass a websocket on",
+            "Bad Request: a websocket is not passed on where the bodies are encrypted",
         )
     }
 
-    /// `502`: the answer of the upstream could not be taken whole to be encrypted. Why is for the
-    /// log: the client is told no more than that.
+    /// `502`: the answer of the upstream could not be taken whole, or does not open with a key of
+    /// the location. Why is for the log: the client is told no more than that.
     pub fn answer_not_encrypted() -> Self {
         Self::new(
             502,
-            "Bad Gateway: the answer of the upstream could not be encrypted",
+            "Bad Gateway: the answer of the upstream could not be passed on",
         )
     }
 
@@ -125,26 +229,26 @@ impl EncryptedLocationRefusal {
     }
 }
 
-/// The request to a location with `network_key: ids`, by its body and by `content_encoding` -
-/// every value of the header, joined with `, `. See the table of the module.
+/// A request whose sides do not pass the bodies as they are, prepared for its upstream by its body
+/// and `content_encoding` - every value of the header, joined with `, `. See the module.
 ///
 /// `location_id` and `ip` are for the log of the location, which every refusal goes to.
-pub async fn open_request(
+pub async fn prepare_request(
     location_id: i64,
     ip: Option<String>,
-    ids: &[String],
+    sides: EncryptionSides<'_>,
     content_encoding: Option<&str>,
     body: Vec<u8>,
-) -> Result<OpenedRequest, EncryptedLocationRefusal> {
-    let result = decide(ids, content_encoding, body).await;
+) -> Result<PreparedRequest, EncryptedLocationRefusal> {
+    let result = prepare(sides, content_encoding, body).await;
 
     if let Err(refusal) = &result {
         crate::app::APP_CTX.proxy_logs.write_location(
             location_id,
             ip,
             format!(
-                "network_key {ids:?}: the request is refused with {}: {}",
-                refusal.status, refusal.text
+                "network_key (endpoint {:?}, location {:?}): the request is refused with {}: {}",
+                sides.client, sides.upstream, refusal.status, refusal.text
             ),
         );
     }
@@ -152,69 +256,122 @@ pub async fn open_request(
     result
 }
 
-async fn decide(
-    ids: &[String],
+async fn prepare(
+    sides: EncryptionSides<'_>,
     content_encoding: Option<&str>,
     body: Vec<u8>,
-) -> Result<OpenedRequest, EncryptedLocationRefusal> {
-    let keys = crate::app::APP_CTX.secure.network_key_pool.clone();
+) -> Result<PreparedRequest, EncryptedLocationRefusal> {
+    let pool = crate::app::APP_CTX.secure.network_key_pool.clone();
 
-    // The standard has an empty body be empty bytes, encrypted or not: nothing is in it to open,
-    // and the header of one which says it is encrypted means nothing to the upstream.
-    if body.is_empty() {
-        let content_encoding = match content_encoding.and_then(before_aes128gcm) {
-            Some(before) => non_empty(before),
-            None => content_encoding.map(str::to_string),
-        };
+    let encrypted_by_the_client = !body.is_empty() && is_encrypted(content_encoding);
 
-        // Nothing to decrypt; the answer goes encrypted all the same.
-        let answer_key = keys
-            .first_of(ids)
-            .ok_or_else(EncryptedLocationRefusal::no_key_installed)?;
+    // The standard has an empty body be empty bytes, encrypted or not: the header of one which
+    // says it is encrypted means nothing to the upstream.
+    let mut content_encoding = match content_encoding {
+        Some(value) if body.is_empty() => before_aes128gcm(value)
+            .map(non_empty)
+            .unwrap_or_else(|| Some(value.to_string())),
+        other => other.map(str::to_string),
+    };
 
-        return Ok(OpenedRequest {
+    let mut body = body;
+    let mut sent_at = None;
+    let mut client_key = None;
+
+    if !sides.client.is_empty() {
+        if body.is_empty() {
+            // Nothing to decrypt: the answer goes encrypted all the same.
+            client_key = Some(
+                pool.first_of(sides.client)
+                    .ok_or_else(EncryptedLocationRefusal::no_key_installed)?,
+            );
+        } else if encrypted_by_the_client {
+            if pool.first_of(sides.client).is_none() {
+                return Err(EncryptedLocationRefusal::no_key_installed());
+            }
+
+            let ids = sides.client.to_vec();
+            let opened = {
+                let pool = pool.clone();
+                run_cpu(body.len(), move || pool.open_request_body(&ids, &body)).await
+            }
+            .map_err(|refusal| {
+                EncryptedLocationRefusal::new(refusal.status_code(), refusal.to_string())
+            })?;
+
+            sent_at = Some(opened.encryption_info.timestamp);
+            client_key = Some(opened.encryption_info.key);
+            body = opened.body;
+            content_encoding = content_encoding
+                .as_deref()
+                .and_then(before_aes128gcm)
+                .and_then(non_empty);
+        } else {
+            return Err(EncryptedLocationRefusal::must_come_encrypted());
+        }
+    } else if encrypted_by_the_client {
+        // The client side takes no key, and the client encrypted the body itself: it goes on as it
+        // came, and so does the answer.
+        return Ok(PreparedRequest {
             body,
             content_encoding,
-            answer_key: Some(answer_key),
+            answer: AnswerPlan::default(),
         });
     }
 
-    let Some(compressed_first) = content_encoding.and_then(before_aes128gcm) else {
-        return Err(EncryptedLocationRefusal::must_come_encrypted());
-    };
+    let mut upstream_keys = Vec::new();
 
-    if keys.first_of(ids).is_none() {
-        return Err(EncryptedLocationRefusal::no_key_installed());
+    if !sides.upstream.is_empty() {
+        let key = pool
+            .first_of(sides.upstream)
+            .ok_or_else(EncryptedLocationRefusal::no_key_installed)?;
+
+        if !body.is_empty() {
+            // The sender's clock of the client's body, or the proxy's own: the upstream checks it
+            // as the time the body was sent.
+            let sent_at = sent_at.unwrap_or_else(DateTimeAsMicroseconds::now);
+
+            body = run_cpu(body.len(), move || {
+                EncryptedBody {
+                    salt: EncryptedBody::random_salt(),
+                    timestamp: sent_at,
+                    body,
+                }
+                .encrypt(&key)
+            })
+            .await;
+
+            content_encoding = Some(answer_content_encoding(content_encoding.as_deref()));
+        }
+
+        upstream_keys = sides.upstream.to_vec();
     }
 
-    let opened = if body.len() >= BLOCKING_POOL_FROM {
-        let ids = ids.to_vec();
-        tokio::task::spawn_blocking(move || keys.open_request_body(&ids, &body))
-            .await
-            .map_err(|err| {
-                EncryptedLocationRefusal::new(
-                    500,
-                    format!("Internal Server Error: decrypting the body did not end: {err}"),
-                )
-            })?
-    } else {
-        keys.open_request_body(ids, &body)
-    };
-
-    let opened = opened.map_err(|refusal| {
-        EncryptedLocationRefusal::new(refusal.status_code(), refusal.to_string())
-    })?;
-
-    Ok(OpenedRequest {
-        body: opened.body,
-        content_encoding: non_empty(compressed_first),
-        answer_key: Some(opened.encryption_info.key),
+    Ok(PreparedRequest {
+        body,
+        content_encoding,
+        answer: AnswerPlan {
+            upstream_keys,
+            client_key,
+        },
     })
 }
 
-/// Whether an answer with `content_encoding` is encrypted already: the upstream encrypted it
-/// itself, and it goes as it is.
-pub fn is_encrypted_already(content_encoding: Option<&str>) -> bool {
+/// `work` on the blocking pool when `len` bytes of it are this many or more: it is CPU work. A
+/// panic inside goes on as a panic.
+async fn run_cpu<T: Send + 'static>(len: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
+    if len < BLOCKING_POOL_FROM {
+        return work();
+    }
+
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => std::panic::resume_unwind(err.into_panic()),
+    }
+}
+
+/// Whether a body with `content_encoding` is encrypted: `aes128gcm` is its last coding.
+pub fn is_encrypted(content_encoding: Option<&str>) -> bool {
     content_encoding.is_some_and(|value| before_aes128gcm(value).is_some())
 }
 
@@ -225,20 +382,11 @@ pub fn answer_has_body(is_head: bool, status: u16) -> bool {
 }
 
 /// `body` encrypted with `key`, the way my-http-server encrypts an answer (`encode`): plain
-/// aes128gcm, with no clock in it.
+/// aes128gcm, with no clock in it. The encryption panics only when the system gives no random
+/// bytes for the salt: the answer is never sent plain instead.
 pub async fn encrypt_answer(key: &BodyEncryptionKey, body: Vec<u8>) -> Vec<u8> {
-    if body.len() < BLOCKING_POOL_FROM {
-        return key.encrypt(&body);
-    }
-
     let key = key.clone();
-
-    match tokio::task::spawn_blocking(move || key.encrypt(&body)).await {
-        Ok(encrypted) => encrypted,
-        // The encryption panics only when the system gives no random bytes for the salt: the
-        // answer is never sent plain instead.
-        Err(err) => std::panic::resume_unwind(err.into_panic()),
-    }
+    run_cpu(body.len(), move || key.encrypt(&body)).await
 }
 
 /// The whole body of an answer of the hyper path or of an h2 upstream, to encrypt it: at most
@@ -271,33 +419,37 @@ pub async fn take_whole_answer(
     }
 }
 
-/// An answer of the hyper path, encrypted with `key` - when it has a body which the upstream did
-/// not encrypt itself; otherwise as it is. `Err`: its body could not be taken whole, and why.
-pub async fn encrypt_hyper_answer(
+/// An answer of the hyper path with the steps of `plan` done - decrypted, encrypted - or as it is
+/// when there is none to do. `Err`: its body could not be taken whole, or does not open, and why.
+pub async fn transform_hyper_answer(
     response: hyper::Response<BoxBody<Bytes, String>>,
-    key: &BodyEncryptionKey,
+    plan: &AnswerPlan,
     is_head: bool,
     read_timeout: std::time::Duration,
     max_body: usize,
 ) -> Result<hyper::Response<BoxBody<Bytes, String>>, String> {
-    if !answer_has_body(is_head, response.status().as_u16())
-        || is_encrypted_already(
-            header_values(response.headers(), hyper::header::CONTENT_ENCODING).as_deref(),
-        )
-    {
+    let content_encoding = header_values(response.headers(), hyper::header::CONTENT_ENCODING);
+    let has_body = answer_has_body(is_head, response.status().as_u16());
+
+    if !plan.takes_answer_whole(content_encoding.as_deref(), has_body) {
         return Ok(response);
     }
 
     let (mut parts, mut body) = response.into_parts();
 
-    let plain = take_whole_answer(&mut body, read_timeout, max_body).await?;
-    let encrypted = encrypt_answer(key, plain).await;
+    let whole = take_whole_answer(&mut body, read_timeout, max_body).await?;
+    let answer = plan.transform(content_encoding.as_deref(), whole).await?;
 
-    set_answer_headers(&mut parts.headers, encrypted.len());
+    set_answer_headers(
+        &mut parts.headers,
+        answer.content_encoding.as_deref(),
+        answer.encrypted_for_client,
+        answer.body.len(),
+    );
 
     Ok(hyper::Response::from_parts(
         parts,
-        Full::new(Bytes::from(encrypted))
+        Full::new(Bytes::from(answer.body))
             .map_err(crate::to_hyper_error)
             .boxed(),
     ))
@@ -401,18 +553,23 @@ pub fn h1_request_head(
     )
 }
 
-/// The compiled head of an answer whose body was encrypted: `aes128gcm` added to its
-/// `Content-Encoding`, the length of the encrypted body, and `Cache-Control: no-store` unless the
-/// answer has a `Cache-Control` of its own - what my-http-server's `encode` writes.
-pub fn h1_answer_head(head: &[u8], content_length: usize) -> Vec<u8> {
-    let content_encoding = h1_header_values(head, "content-encoding");
+/// The compiled head of an answer whose body was decrypted or encrypted here: its
+/// `Content-Encoding` and length replaced, and - for an answer encrypted for the client -
+/// `Cache-Control: no-store` unless it has a `Cache-Control` of its own, what my-http-server's
+/// `encode` writes.
+pub fn h1_answer_head(
+    head: &[u8],
+    content_encoding: Option<&str>,
+    encrypted_for_client: bool,
+    content_length: usize,
+) -> Vec<u8> {
+    let mut added = Vec::with_capacity(3);
 
-    let mut added = vec![(
-        "Content-Encoding",
-        answer_content_encoding(content_encoding.as_deref()),
-    )];
+    if let Some(content_encoding) = content_encoding {
+        added.push(("Content-Encoding", content_encoding.to_string()));
+    }
 
-    if h1_header_values(head, "cache-control").is_none() {
+    if encrypted_for_client && h1_header_values(head, "cache-control").is_none() {
         added.push(("Cache-Control", "no-store".to_string()));
     }
 
@@ -423,6 +580,38 @@ pub fn h1_answer_head(head: &[u8], content_length: usize) -> Vec<u8> {
         &["content-length", "transfer-encoding", "content-encoding"],
         &added,
     )
+}
+
+/// A whole HTTP/1.1 answer the proxy made itself - of a static or a files location - with its body
+/// encrypted with `key`, for an endpoint whose client side has keys. One with no body goes as it
+/// is.
+pub async fn encrypt_h1_response(response: Vec<u8>, key: &BodyEncryptionKey) -> Vec<u8> {
+    let Some(head_end) = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4)
+    else {
+        return response;
+    };
+
+    let has_body =
+        h1_status_of(&response[..head_end]).is_some_and(|status| answer_has_body(false, status));
+
+    if !has_body || head_end == response.len() {
+        return response;
+    }
+
+    let content_encoding = h1_header_values(&response[..head_end], "content-encoding");
+    let body = encrypt_answer(key, response[head_end..].to_vec()).await;
+
+    let mut out = h1_answer_head(
+        &response[..head_end],
+        Some(&answer_content_encoding(content_encoding.as_deref())),
+        true,
+        body.len(),
+    );
+    out.extend_from_slice(&body);
+    out
 }
 
 /// `head` with every header named in `dropped` (lower case) left out and `added` written at the
@@ -512,21 +701,24 @@ pub fn set_request_content_encoding(headers: &mut HeaderMap, content_encoding: O
     }
 }
 
-/// The headers of an answer whose body was encrypted: `aes128gcm` added to `Content-Encoding`,
-/// the length of the encrypted body, and `Cache-Control: no-store` unless there is one.
-pub fn set_answer_headers(headers: &mut HeaderMap, content_length: usize) {
-    let content_encoding =
-        answer_content_encoding(header_values(headers, hyper::header::CONTENT_ENCODING).as_deref());
-
+/// The headers of an answer whose body was decrypted or encrypted here: its `Content-Encoding`
+/// and length replaced, and `Cache-Control: no-store` for one encrypted for the client unless it
+/// has one.
+pub fn set_answer_headers(
+    headers: &mut HeaderMap,
+    content_encoding: Option<&str>,
+    encrypted_for_client: bool,
+    content_length: usize,
+) {
     headers.remove(hyper::header::CONTENT_ENCODING);
     headers.remove(hyper::header::CONTENT_LENGTH);
     headers.remove(hyper::header::TRANSFER_ENCODING);
 
-    if let Ok(value) = HeaderValue::from_str(&content_encoding) {
+    if let Some(value) = content_encoding.and_then(|value| HeaderValue::from_str(value).ok()) {
         headers.insert(hyper::header::CONTENT_ENCODING, value);
     }
 
-    if !headers.contains_key(hyper::header::CACHE_CONTROL) {
+    if encrypted_for_client && !headers.contains_key(hyper::header::CACHE_CONTROL) {
         headers.insert(
             hyper::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -554,9 +746,9 @@ mod tests {
         assert_eq!(before_aes128gcm("aes128gcm, gzip"), None);
         assert_eq!(before_aes128gcm(""), None);
 
-        assert!(is_encrypted_already(Some("gzip, aes128gcm")));
-        assert!(!is_encrypted_already(Some("gzip")));
-        assert!(!is_encrypted_already(None));
+        assert!(is_encrypted(Some("gzip, aes128gcm")));
+        assert!(!is_encrypted(Some("gzip")));
+        assert!(!is_encrypted(None));
     }
 
     #[test]
@@ -625,9 +817,12 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_answer_says_so() {
+    fn an_answer_head_tells_what_was_done_to_the_body() {
+        // Encrypted for the client.
         let head = h1_answer_head(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            Some("aes128gcm"),
+            true,
             100,
         );
 
@@ -636,9 +831,11 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: aes128gcm\r\nCache-Control: no-store\r\nContent-Length: 100\r\n\r\n"
         );
 
-        // A compressed answer is encrypted after; a Cache-Control of the upstream stays.
+        // A Cache-Control of the upstream stays.
         let head = h1_answer_head(
             b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nCache-Control: private\r\nContent-Length: 5\r\n\r\n",
+            Some("gzip, aes128gcm"),
+            true,
             39,
         );
 
@@ -646,6 +843,77 @@ mod tests {
             String::from_utf8(head).unwrap(),
             "HTTP/1.1 200 OK\r\nCache-Control: private\r\nContent-Encoding: gzip, aes128gcm\r\nContent-Length: 39\r\n\r\n"
         );
+
+        // Decrypted, and going on plain: no word of the encryption is left.
+        let head = h1_answer_head(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: aes128gcm\r\nCache-Control: no-store\r\nContent-Length: 40\r\n\r\n",
+            None,
+            false,
+            8,
+        );
+
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 8\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn the_sides_pass_the_bodies_as_they_are_with_the_same_keys() {
+        let ids = |list: &[&str]| -> Vec<String> { list.iter().map(|id| id.to_string()).collect() };
+
+        let (none, a, ab, ba, b) = (
+            ids(&[]),
+            ids(&["a"]),
+            ids(&["a", "b"]),
+            ids(&["b", "a"]),
+            ids(&["b"]),
+        );
+
+        let sides = |client: &[String], upstream: &[String]| {
+            EncryptionSides { client, upstream }.pass_as_they_are()
+        };
+
+        assert!(sides(&none, &none));
+        assert!(sides(&a, &a));
+        assert!(sides(&ab, &ba));
+
+        assert!(!sides(&a, &none));
+        assert!(!sides(&none, &a));
+        assert!(!sides(&a, &b));
+        assert!(!sides(&a, &ab));
+    }
+
+    #[test]
+    fn the_steps_of_an_answer() {
+        let key = BodyEncryptionKey::from_bytes("k", &[1; 32]).unwrap();
+
+        let client_only = AnswerPlan {
+            upstream_keys: Vec::new(),
+            client_key: Some(key.clone()),
+        };
+        let upstream_only = AnswerPlan {
+            upstream_keys: vec!["u".to_string()],
+            client_key: None,
+        };
+        let both = AnswerPlan {
+            upstream_keys: vec!["u".to_string()],
+            client_key: Some(key),
+        };
+
+        // A plain answer: encrypted for the client, as it is otherwise.
+        assert_eq!(client_only.steps(None, true), (false, true));
+        assert_eq!(upstream_only.steps(None, true), (false, false));
+        assert_eq!(both.steps(None, true), (false, true));
+
+        // An encrypted one: opened when the upstream side has keys, and not encrypted again over
+        // the upstream's own encryption.
+        assert_eq!(client_only.steps(Some("aes128gcm"), true), (false, false));
+        assert_eq!(upstream_only.steps(Some("aes128gcm"), true), (true, false));
+        assert_eq!(both.steps(Some("gzip, aes128gcm"), true), (true, true));
+
+        // No body: nothing.
+        assert_eq!(both.steps(Some("aes128gcm"), false), (false, false));
     }
 
     #[test]
@@ -675,7 +943,7 @@ mod tests {
             hyper::header::TRANSFER_ENCODING,
             HeaderValue::from_static("chunked"),
         );
-        set_answer_headers(&mut headers, 77);
+        set_answer_headers(&mut headers, Some("aes128gcm"), true, 77);
         assert_eq!(
             headers.get(hyper::header::CONTENT_ENCODING).unwrap(),
             "aes128gcm"
@@ -686,6 +954,11 @@ mod tests {
         );
         assert_eq!(headers.get(hyper::header::CONTENT_LENGTH).unwrap(), "77");
         assert!(headers.get(hyper::header::TRANSFER_ENCODING).is_none());
+
+        // Decrypted and going on plain.
+        set_answer_headers(&mut headers, None, false, 5);
+        assert!(headers.get(hyper::header::CONTENT_ENCODING).is_none());
+        assert_eq!(headers.get(hyper::header::CONTENT_LENGTH).unwrap(), "5");
     }
 
     #[test]

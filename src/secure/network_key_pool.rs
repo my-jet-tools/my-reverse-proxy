@@ -48,6 +48,14 @@ impl NetworkKeyPool {
         self.keys.decrypt(body).ok()
     }
 
+    /// A plain aes128gcm body - an answer the upstream of a location encrypted - decrypted with
+    /// the first of the keys `ids` names which opens it.
+    pub fn decrypt_with(&self, ids: &[String], body: &[u8]) -> Option<Vec<u8>> {
+        ids.iter()
+            .filter_map(|id| self.get(id))
+            .find_map(|key| key.decrypt(body).ok())
+    }
+
     /// The first of `ids` the pool has: the key a location answers a request which brought no
     /// encrypted body with.
     pub fn first_of(&self, ids: &[String]) -> Option<BodyEncryptionKey> {
@@ -104,28 +112,11 @@ pub struct GivenNetworkKey {
     pub key: String,
 }
 
-/// What `network_key:` says for no key at all: a location of an endpoint with a key which passes
-/// its bodies on as they come, or an endpoint which takes away the key of its template.
-pub const NO_NETWORK_KEY: &str = "none";
-
-/// Whether `value` is [`NO_NETWORK_KEY`].
-pub fn is_no_network_key(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case(NO_NETWORK_KEY)
-}
-
-/// The id of a network key of the pool: what `network_key:` of a location names. The rules of the
-/// ids of private keys - up to 64 characters, no control characters, not empty; whitespace around
-/// it is not part of it - and not `none`, which `network_key:` says for no key.
+/// The id of a network key of the pool: what `network_key:` of an endpoint or a location names.
+/// The rules of the ids of private keys: up to 64 characters, no control characters, not empty;
+/// whitespace around it is not part of it.
 pub fn check_network_key_id(id: &str) -> Result<&str, String> {
-    let id = super::check_private_key_id(id)?;
-
-    if is_no_network_key(id) {
-        return Err(format!(
-            "id '{NO_NETWORK_KEY}' is what network_key says for no key: take another id"
-        ));
-    }
-
-    Ok(id)
+    super::check_private_key_id(id)
 }
 
 /// The network keys the tests install: [`super::use_test_network_key`]. The keys of the proxy are

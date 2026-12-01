@@ -411,11 +411,17 @@ would take no call after. The pool is used three ways:
 - **the control API:** its calls are encrypted with the key `default` - no other key opens it;
 - **reading sources:** every key of the pool is tried - whichever opens an answer of ip-whitelister, a
   real-time configuration or a certificate, it is read;
-- **proxy-pass:** an endpoint or a location names the ids it takes with `network_key:` - any key of the pool,
-  `default` too. Such a location takes encrypted traffic only: a request body comes encrypted and is decrypted
-  before it goes upstream, and every answer with a body goes out encrypted - the way TLS is terminated. The
-  client encrypts as for a service on my-http-server - FlUrl's `encrypted(&key)` - and the upstream gets and
-  gives plain HTTP, with no key and no code of its own.
+- **proxy-pass:** two sides, each with keys of its own, named with `network_key:` - any key of the pool,
+  `default` too:
+  - **the endpoint** - the client side: the key the clients outside hold. A request body comes encrypted with it
+    and is decrypted; every answer with a body goes back encrypted with it.
+  - **the location** - the upstream side: the key the service at the other end holds. The request body goes to
+    it encrypted - with the clock the client sent its body at, or the proxy's own - and its encrypted answer is
+    decrypted.
+
+  The two are independent: a client does not care what is behind the endpoint, and each location speaks the key
+  of its own service. The scheme is my-http-server's and FlUrl's: a client encrypts with `encrypted(&key)`, a
+  service answers with `encode(&key)`.
 
 ```yaml
 hosts:
@@ -423,49 +429,47 @@ hosts:
     endpoint:
       type: https
       ssl_certificate: orders
-      network_key: orders-clients        # every location of the endpoint; a list while a key is rotated
+      network_key: clients               # the clients outside; a list while a key is rotated
     locations:
     - path: /api/
-      proxy_pass_to: http://orders:8080
-    - path: /reports/
-      proxy_pass_to: http://reports:8080
-      network_key: reports-clients       # a location's own keys, in place of the endpoint's
-    - path: /health
-      proxy_pass_to: http://orders:8080
-      network_key: none                  # as it comes, whatever the endpoint says
+      proxy_pass_to: http://orders:8080  # a service with no key: it gets plain HTTP
+    - path: /billing/
+      proxy_pass_to: http://billing:8080
+      network_key: billing               # the key of the billing service
 ```
 
-The `network_key` of the endpoint - or of its template - goes to every location which says nothing; `none` on the
-endpoint takes away the one of the template.
+| The client side (endpoint) | The upstream side (location) | The body of the request | The answer |
+|---|---|---|---|
+| a key | none | decrypted, goes upstream plain | encrypted for the client |
+| none | a key | encrypted for the upstream (the proxy's clock) | decrypted, goes to the client plain |
+| a key | another key | decrypted, encrypted again for the upstream with the client's clock | decrypted, encrypted again for the client |
+| the same keys | the same keys | as it is | as it is: nothing is decrypted to be encrypted again |
+| none | none | as it is | as it is |
 
-| The request | What goes upstream | The answer |
-|---|---|---|
-| a body with `Content-Encoding: ...aes128gcm` | the body decrypted; `aes128gcm` off `Content-Encoding` (a `gzip` before it stays), its own `Content-Length` | encrypted with the key which opened the body: `Content-Encoding: ..., aes128gcm`, `Cache-Control: no-store` unless the upstream set one |
-| no body | as it came | encrypted with the first key of the location the pool has |
-| a body which came plain | nothing | `415` |
-
-- A body which came plain is answered `415` (with `Accept-Encoding: aes128gcm`), one which no key of the
-  location opens - damaged, or encrypted with another key - `400`, a replay `403`: the sender's clock more than
-  10 s off the proxy's, or a body accepted already. These are my-http-server's own checks and texts
-  (`BodyEncryptionKeys::open_request_body`): a body is accepted and refused exactly as a service on it would
-  do it. All the keys share one replay guard, so a body is accepted once wherever it comes.
-- A location none of whose keys the pool has - before initialize, or before the key is loaded - answers `503`:
-  it can neither decrypt a body nor encrypt an answer. The client is not told which key.
-- A key of the pool is kept under one id: the key which opened a body names the location's id. A body
-  encrypted with a key of another location does not open here.
-- Bodies are held whole both ways - the encryption is of one buffer: a request body within
-  `max_buffered_request_body` and `max_request_body` (`413` above them), an answer within
-  `max_buffered_request_body` (`502` above it). `Expect: 100-continue` is answered by the proxy, which takes
-  the body itself. An answer the upstream encrypted itself (`Content-Encoding: ...aes128gcm`), an empty one,
-  one to a `HEAD`, a `204` or a `304` goes as it is.
-- A WebSocket is not passed on (`400`): its frames are neither decrypted nor encrypted.
-- The settings are refused at load time on an `mcp` / `mcp-h2` location (its answers are streamed), a
-  `static`, `drop` or files location (no upstream gets a body), and on a `type: tcp` or `type: mcp` endpoint or
-  any location of one (no HTTP layer). Such a location of an endpoint with `network_key` says `network_key:
-  none`.
-- An upstream which itself takes only encrypted bodies (an action answering `415` to a plain one) is not put
-  behind such a location: give it no `network_key`, and its encrypted bodies pass through untouched.
-- The control port takes the key `default` alone: a client with another key calls the locations which name it,
+- **The client side** takes a body encrypted with its keys only: a plain one is `415` (with `Accept-Encoding:
+  aes128gcm`), one which no key of the endpoint opens - damaged, or encrypted with another key - `400`, a replay
+  `403`: the sender's clock more than 10 s off the proxy's, or a body accepted already. These are
+  my-http-server's own checks and texts (`BodyEncryptionKeys::open_request_body`). All the keys of the pool share
+  one replay guard. Every answer with a body goes back encrypted - with the key which opened the request, or the
+  first of the endpoint for a request with no body: `Content-Encoding: ..., aes128gcm`, `Cache-Control: no-store`
+  unless the answer has one. What the proxy answers itself - a static or a files location - too.
+- **The upstream side** encrypts the body with the first key of the location the pool has, and opens an answer
+  which says it is encrypted (`Content-Encoding: ...aes128gcm`) with any key of the location; a plain answer goes
+  on as it is. Decrypted for a client side with no key, the answer goes without a word of the encryption.
+- A side none of whose keys the pool has - before initialize, or before the key is loaded - answers `503`. The
+  client is not told which key.
+- A compression applied before the encryption stays: `gzip, aes128gcm` goes upstream as `gzip`.
+- Bodies are held whole where they are decrypted or encrypted - the encryption is of one buffer: a request body
+  within `max_buffered_request_body` and `max_request_body` (`413` above them), an answer within
+  `max_buffered_request_body` (`502` above it). `Expect: 100-continue` is answered by the proxy, which takes the
+  body itself. An empty answer, one to a `HEAD`, a `204` or a `304` goes as it is; so does an answer the upstream
+  encrypted itself when the location has no key.
+- A WebSocket is not passed on (`400`) where a side has keys: its frames are neither decrypted nor encrypted.
+- Refused at load time: a key on an `mcp` / `mcp-h2`, `static`, `drop` or files location (no upstream gets a
+  body); a key on an endpoint with an `mcp` / `mcp-h2` location (every answer is encrypted whole, and those
+  stream); a key on a `type: tcp` or `type: mcp` endpoint or any location of one (no HTTP layer).
+- A client which encrypts a body itself for an endpoint with no key: the body and its answer pass as they are.
+- The control port takes the key `default` alone: a client with another key calls the endpoints which name it,
   and nothing of the proxy itself.
 
 ## Certificates provided at runtime
