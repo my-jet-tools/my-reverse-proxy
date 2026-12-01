@@ -19,7 +19,8 @@ pub enum ProxyPassError {
     ConnectionIsDisposed,
     Unauthorized,
     UserIsForbidden,
-    IpRestricted(String),
+    /// Refused by an IP or a country allow-list: the page tells neither that, nor the address.
+    IpRestricted,
     Disconnected,
     Timeout,
     /// The client went silent in the middle of a request body the proxy waits for whole -

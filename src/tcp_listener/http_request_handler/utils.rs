@@ -342,7 +342,7 @@ pub fn generate_tech_page(
             .body(
                 Full::from(crate::error_templates::generate_layout_body(
                     401,
-                    "Unauthorized request",
+                    crate::error_templates::UNAUTHORIZED_ACCESS,
                     second_line_error,
                 ))
                 .map_err(crate::to_hyper_error)
@@ -363,13 +363,13 @@ pub fn generate_tech_page(
             )
             .unwrap(),
 
-        ProxyPassError::IpRestricted(ip) => hyper::Response::builder()
+        ProxyPassError::IpRestricted => hyper::Response::builder()
             .status(hyper::StatusCode::UNAUTHORIZED)
             .body(
                 Full::from(crate::error_templates::generate_layout_body(
                     401,
-                    "Restricted by IP",
-                    Some(ip.as_str().into()),
+                    crate::error_templates::UNAUTHORIZED_ACCESS,
+                    second_line_error,
                 ))
                 .map_err(crate::to_hyper_error)
                 .boxed(),

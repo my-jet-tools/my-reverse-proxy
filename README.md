@@ -1794,8 +1794,8 @@ ssh:
 ## API keys
 
 An endpoint, or one of its locations, can take only requests which carry a key of a set in the `X-Api-Key`
-header. Any other request is answered **401** with the standard `NOT_AUTHORIZED_PAGE` body, and no upstream
-connection is opened.
+header. Any other request is answered **401** with the standard `NOT_AUTHORIZED_PAGE` body (`Unauthorized
+access` - the page of every refusal answered 401, an IP list's too), and no upstream connection is opened.
 
 ```yaml
 variables:
@@ -2056,6 +2056,8 @@ hosts:
 * A `whitelisted_ip` naming a list which `ip_white_lists` does not declare lets nobody in as well.
   The host loads all the same; the proxy prints that the list is not declared. A list taken out
   of the settings stops letting in whom it let in at the next reload.
+* A refused request is answered `401` with the page a refused api key gets, `Unauthorized access`:
+  it tells neither that a list refused it nor the address the endpoint listens on.
 
 ```yaml
 ip_white_lists:

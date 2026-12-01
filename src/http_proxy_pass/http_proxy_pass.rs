@@ -20,7 +20,6 @@ use super::{
 
 pub struct HttpProxyPass {
     pub inner: ArcSwapOption<HttpProxyPassInner>,
-    pub listening_port_info: HttpListenPortInfo,
     pub endpoint_info: Arc<HttpEndpointInfo>,
 }
 
@@ -35,10 +34,9 @@ impl HttpProxyPass {
             inner: ArcSwapOption::from(Some(Arc::new(HttpProxyPassInner::new(
                 client_cert,
                 locations,
-                listening_port_info.clone(),
+                listening_port_info,
             )))),
 
-            listening_port_info,
             endpoint_info,
         }
     }
@@ -82,9 +80,7 @@ impl HttpProxyPass {
             .await
             .is_some()
         {
-            return Err(ProxyPassError::IpRestricted(
-                self.listening_port_info.listen_host.to_string(),
-            ));
+            return Err(ProxyPassError::IpRestricted);
         }
 
         // An endpoint which was given an access setting it can not apply serves
@@ -191,9 +187,7 @@ impl HttpProxyPass {
                 .ip_is_allowed(&connection_ip)
                 .await
             {
-                return Err(ProxyPassError::IpRestricted(
-                    self.listening_port_info.listen_host.to_string(),
-                ));
+                return Err(ProxyPassError::IpRestricted);
             }
 
             // `rate_limit` of the endpoint and of the location - nginx's `limit_req`. Before

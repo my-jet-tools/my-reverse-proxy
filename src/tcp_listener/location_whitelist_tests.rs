@@ -602,6 +602,94 @@ async fn probe_guarded(endpoint: Endpoint, guard: &str, drop: bool) -> Outcome {
     outcome
 }
 
+/// A location `/` with a `whitelisted_ip` the client is not in.
+async fn probe_location_ip_list(endpoint: Endpoint) -> Outcome {
+    let upstream = Upstream::start().await;
+    let port = free_port().await;
+    let id = unique_id("refusal");
+
+    let yaml = format!(
+        "hosts:\n  localhost:{port}:\n    endpoint:\n      type: {endpoint_type}\n    locations:\n    - path: /\n      proxy_pass_to: {to}\n      whitelisted_ip: {id}_ips\nip_white_lists:\n  {id}_ips:{list}",
+        endpoint_type = endpoint.type_name(),
+        to = endpoint.proxy_pass_to(upstream.port),
+        list = yaml_list_value(CLIENT_IS_NOT_LISTED),
+    );
+
+    apply_settings(&yaml).await;
+    serve(port);
+
+    let reply = send(
+        endpoint.client(),
+        port,
+        "localhost",
+        &format!("localhost:{port}"),
+        &[],
+    )
+    .await;
+
+    let mut outcome = Outcome::new(reply, &upstream).await;
+    outcome.settings = yaml;
+    outcome
+}
+
+/// A request refused by an IP allow-list - of the location, or of a plain endpoint (a TLS one
+/// refuses at the handshake) - gets the page a refused api key gets: `Unauthorized access`, with
+/// neither the reason nor an address on it. A page which says `Restricted by IP`, or shows the
+/// address the endpoint listens on, tells whoever tries where to break in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_by_an_ip_list_tells_neither_why_nor_where() {
+    my_tls::install_default_crypto_providers();
+
+    let mut mismatches = Vec::new();
+
+    for endpoint in [
+        Endpoint::Http,
+        Endpoint::Https,
+        Endpoint::Http2,
+        Endpoint::Https2OverH2,
+        Endpoint::Https2OverHttp1,
+    ] {
+        let key_refused = probe_guarded(endpoint, "api_keys_auth", false).await;
+
+        let mut refused_by = vec![(
+            "the location's whitelisted_ip",
+            probe_location_ip_list(endpoint).await,
+        )];
+
+        if matches!(endpoint, Endpoint::Http | Endpoint::Http2) {
+            refused_by.push((
+                "the endpoint's whitelisted_ip",
+                probe_guarded(endpoint, "whitelisted_ip", false).await,
+            ));
+        }
+
+        for (guard, refused) in refused_by {
+            let tells = ["Restricted", "IP", "0.0.0.0", "127.0.0.1", "localhost"]
+                .into_iter()
+                .find(|word| refused.body.contains(word));
+
+            if refused.status != Some(401)
+                || !refused.body.contains("Unauthorized access")
+                || tells.is_some()
+                || refused.body != key_refused.body
+            {
+                mismatches.push(format!(
+                    "[{guard}] on {}: tells {tells:?}, the page of a refused key is {:?}\n{refused:#?}",
+                    endpoint.column(),
+                    key_refused.body,
+                ));
+            }
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "{} case(s) went wrong:\n\n{}",
+        mismatches.len(),
+        mismatches.join("\n\n")
+    );
+}
+
 /// A request of a drop location gets nothing - no status, no sign-in page: the connection is
 /// closed, as if nothing were behind it. Whatever else guards the endpoint is not asked first: an
 /// answer of it would tell that something is here, worth breaking into. The same request to a

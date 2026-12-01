@@ -196,7 +196,7 @@ async fn http2_the_locations_serve_as_they_did() {
     // The page of an error is a page: the head of the response is the one hyper makes, and
     // no second one stands at the start of the body.
     let page = String::from_utf8(response.body).unwrap();
-    assert!(page.contains("Unauthorized request"), "{page}");
+    assert!(page.contains("Unauthorized access"), "{page}");
     assert!(!page.contains("HTTP/1.1"), "{page}");
     assert!(!page.contains("content-length"), "{page}");
 

@@ -179,8 +179,11 @@ impl HttpsRequestsHandler {
                 self.connection_ip.get_ip_log(),
                 format!("Rejected request for host [{host}]: {refusal}"),
             );
-            let content =
-                crate::error_templates::generate_layout_body(401, "Restricted by IP", None);
+            let content = crate::error_templates::generate_layout_body(
+                401,
+                crate::error_templates::UNAUTHORIZED_ACCESS,
+                None,
+            );
             return Err(create_err_response(StatusCode::UNAUTHORIZED, content));
         }
 
@@ -198,7 +201,6 @@ impl HttpsRequestsHandler {
 
         let listening_port_info = HttpListenPortInfo {
             endpoint_type: http_endpoint_info.listen_endpoint_type,
-            listen_host: listen_port_config.listen_host.clone(),
         };
 
         // The connection's client-cert identity is scoped to endpoints that

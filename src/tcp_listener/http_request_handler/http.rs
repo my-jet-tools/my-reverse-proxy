@@ -146,7 +146,6 @@ impl HttpRequestHandler {
 
         let listening_port_info = HttpListenPortInfo {
             endpoint_type: http_endpoint_info.listen_endpoint_type,
-            listen_host: listen_port_config.listen_host.clone(),
         };
 
         let http_proxy_pass =

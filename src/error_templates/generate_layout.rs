@@ -49,8 +49,13 @@ pub static REQUEST_HEAD_TOO_LARGE: LazyLock<Vec<u8>> =
 pub static REQUEST_BODY_TOO_LARGE: LazyLock<Vec<u8>> =
     LazyLock::new(|| generate_layout_with_close(413, "Payload Too Large", None));
 
+/// The title of every refusal answered `401`, on both paths of the proxy: an IP allow-list, an
+/// api key, a sign-in. One page for all of them - which guard refused is not told, nor anything
+/// of the endpoint: that would tell whoever tries where to break in.
+pub const UNAUTHORIZED_ACCESS: &str = "Unauthorized access";
+
 pub static NOT_AUTHORIZED_PAGE: LazyLock<Vec<u8>> =
-    LazyLock::new(|| generate_layout(401, "Not authorized request", None));
+    LazyLock::new(|| generate_layout(401, UNAUTHORIZED_ACCESS, None));
 
 pub static PROXY_TO_HEADER_MISSING: LazyLock<Vec<u8>> = LazyLock::new(|| {
     build_layout_with_explicit_status(
