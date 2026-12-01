@@ -148,7 +148,11 @@ async fn start_endpoint_with_location_ids(
     host_yaml: &str,
     settings: &SettingsCompiled,
 ) -> (u16, Vec<i64>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A port no other test of the run was handed: the proxy never meets a configuration another
+    // test published for its port (src/test_ports.rs).
+    let listener = TcpListener::bind(("127.0.0.1", crate::test_ports::free_port().await))
+        .await
+        .unwrap();
     let listening_addr = listener.local_addr().unwrap();
 
     let host_yaml = host_yaml.replace("{type}", endpoint_type.as_str());

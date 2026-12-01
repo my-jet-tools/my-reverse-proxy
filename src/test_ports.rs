@@ -5,7 +5,9 @@
 //! system hands out again would meet that configuration in another test. Linux picks the port of
 //! a `bind` to port 0 at random, so it hands a port out again soon after it is free; macOS counts
 //! the ports up, so it does not within a run - which is why a run there never showed it.
-//! [`free_port`] never hands out a port twice in a run.
+//! [`free_port`] never hands out a port twice in a run: every proxy listener of a test harness
+//! takes its port from it - `start_endpoint_with_settings` among them. An upstream fixture may bind
+//! port 0: no configuration is looked up by its port.
 
 use std::{collections::BTreeSet, sync::Mutex};
 

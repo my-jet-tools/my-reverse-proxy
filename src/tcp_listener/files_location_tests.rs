@@ -701,7 +701,11 @@ async fn start_host(
     // What main() does before anything touches TLS.
     my_tls::install_default_crypto_providers();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A port no other test of the run was handed: the proxy never meets a configuration another
+    // test published for its port (src/test_ports.rs).
+    let listener = TcpListener::bind(("127.0.0.1", crate::test_ports::free_port().await))
+        .await
+        .unwrap();
     let listening_addr = listener.local_addr().unwrap();
 
     let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(&format!(
