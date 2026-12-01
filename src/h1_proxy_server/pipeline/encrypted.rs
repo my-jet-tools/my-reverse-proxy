@@ -206,14 +206,12 @@ pub(super) async fn open_h1_request(
     is_head: bool,
 ) -> Result<OpenedH1Request, EncryptedLocationRefusal> {
     let content_encoding = encrypted_location::h1_header_values(head, "content-encoding");
-    let accept_encoding = encrypted_location::h1_header_values(head, "accept-encoding");
 
     let opened = encrypted_location::open_request(
         location.id,
         ip,
         &location.network_keys,
         content_encoding.as_deref(),
-        accept_encoding.as_deref(),
         body,
     )
     .await?;

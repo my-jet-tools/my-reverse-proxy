@@ -1,21 +1,20 @@
-//! A location with `network_key:` - the request bodies it passes on are decrypted on the way in,
-//! and the answers to them encrypted on the way out, the way TLS is terminated: a client encrypts
-//! as for a service on my-http-server (FlUrl's `encrypted(&key)`, `Content-Encoding: aes128gcm`,
-//! RFC 8188), and the upstream gets and gives plain HTTP, with neither a key nor a line of code of
-//! its own for it.
+//! A location with `network_key:` - its own, or the one of its endpoint - takes encrypted
+//! traffic only: a request body comes encrypted and is decrypted on the way in, and every answer
+//! with a body goes out encrypted, the way TLS is terminated. A client encrypts as for a service on
+//! my-http-server (FlUrl's `encrypted(&key)`, `Content-Encoding: aes128gcm`, RFC 8188), and the
+//! upstream gets and gives plain HTTP, with neither a key nor a line of code of its own for it.
 //!
-//! The keys are the network keys of the secure store, loaded by id over the encrypted API
-//! (`/api/network-keys/v1/...`); the location names the ids it takes. Opening a body and refusing
-//! a replay are my-http-server's (`BodyEncryptionKeys::open_request_body`), so a body is accepted
-//! and refused exactly as a service on my-http-server would do it.
+//! The keys are the network keys of the pool of the secure store; the location names the ids it
+//! takes. Opening a body and refusing a replay are my-http-server's
+//! (`BodyEncryptionKeys::open_request_body`), so a body is accepted and refused exactly as a
+//! service on my-http-server would do it.
 //!
 //! What a request gets, by what it brings:
 //!
 //! | the request | what goes upstream | the answer |
 //! |---|---|---|
 //! | a body with `Content-Encoding: ...aes128gcm` | the body decrypted, `aes128gcm` off the header | encrypted with the key which opened the body |
-//! | no body, `Accept-Encoding: aes128gcm` | as it came | encrypted with the first key of the location the store has |
-//! | no body | as it came | as it came |
+//! | no body | as it came | encrypted with the first key of the location the pool has |
 //! | a body which came plain | nothing: `415` | |
 //!
 //! A body which does not open is `400`, a replay `403`, a location none of whose keys the store
@@ -126,8 +125,8 @@ impl EncryptedLocationRefusal {
     }
 }
 
-/// The request to a location with `network_key: ids`, by its body and by `content_encoding` and
-/// `accept_encoding` - every value of each header, joined with `, `. See the table of the module.
+/// The request to a location with `network_key: ids`, by its body and by `content_encoding` -
+/// every value of the header, joined with `, `. See the table of the module.
 ///
 /// `location_id` and `ip` are for the log of the location, which every refusal goes to.
 pub async fn open_request(
@@ -135,10 +134,9 @@ pub async fn open_request(
     ip: Option<String>,
     ids: &[String],
     content_encoding: Option<&str>,
-    accept_encoding: Option<&str>,
     body: Vec<u8>,
 ) -> Result<OpenedRequest, EncryptedLocationRefusal> {
-    let result = decide(ids, content_encoding, accept_encoding, body).await;
+    let result = decide(ids, content_encoding, body).await;
 
     if let Err(refusal) = &result {
         crate::app::APP_CTX.proxy_logs.write_location(
@@ -157,7 +155,6 @@ pub async fn open_request(
 async fn decide(
     ids: &[String],
     content_encoding: Option<&str>,
-    accept_encoding: Option<&str>,
     body: Vec<u8>,
 ) -> Result<OpenedRequest, EncryptedLocationRefusal> {
     let keys = crate::app::APP_CTX.secure.network_key_pool.clone();
@@ -170,19 +167,15 @@ async fn decide(
             None => content_encoding.map(str::to_string),
         };
 
-        let answer_key = if accept_encoding.is_some_and(accepts_aes128gcm) {
-            Some(
-                keys.first_of(ids)
-                    .ok_or_else(EncryptedLocationRefusal::no_key_installed)?,
-            )
-        } else {
-            None
-        };
+        // Nothing to decrypt; the answer goes encrypted all the same.
+        let answer_key = keys
+            .first_of(ids)
+            .ok_or_else(EncryptedLocationRefusal::no_key_installed)?;
 
         return Ok(OpenedRequest {
             body,
             content_encoding,
-            answer_key,
+            answer_key: Some(answer_key),
         });
     }
 
@@ -333,33 +326,6 @@ fn before_aes128gcm(content_encoding: &str) -> Option<&str> {
     last.trim()
         .eq_ignore_ascii_case(AES128GCM_CONTENT_ENCODING)
         .then_some(before)
-}
-
-/// Whether `Accept-Encoding` takes `aes128gcm` - and does not refuse it with `;q=0`.
-fn accepts_aes128gcm(accept_encoding: &str) -> bool {
-    accept_encoding.split(',').any(|item| {
-        let mut parts = item.split(';');
-
-        let coding = parts.next().unwrap_or_default().trim();
-
-        if !coding.eq_ignore_ascii_case(AES128GCM_CONTENT_ENCODING) {
-            return false;
-        }
-
-        !parts.any(|param| {
-            let param = param.trim();
-
-            let Some(name) = param.get(..2) else {
-                return false;
-            };
-
-            name.eq_ignore_ascii_case("q=")
-                && param[2..]
-                    .trim()
-                    .parse::<f32>()
-                    .is_ok_and(|weight| weight <= 0.0)
-        })
-    })
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -591,18 +557,6 @@ mod tests {
         assert!(is_encrypted_already(Some("gzip, aes128gcm")));
         assert!(!is_encrypted_already(Some("gzip")));
         assert!(!is_encrypted_already(None));
-    }
-
-    #[test]
-    fn accept_encoding_takes_aes128gcm_unless_its_weight_is_zero() {
-        assert!(accepts_aes128gcm("aes128gcm"));
-        assert!(accepts_aes128gcm("gzip, AES128GCM"));
-        assert!(accepts_aes128gcm("gzip;q=1.0, aes128gcm;q=0.5"));
-
-        assert!(!accepts_aes128gcm("gzip, br"));
-        assert!(!accepts_aes128gcm("aes128gcm;q=0"));
-        assert!(!accepts_aes128gcm("aes128gcm; Q=0.000"));
-        assert!(!accepts_aes128gcm(""));
     }
 
     #[test]

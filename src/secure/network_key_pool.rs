@@ -7,16 +7,17 @@ use my_http_server::{
 
 use super::SecureKey;
 
-/// The pool of network keys, by their ids: the default keys given with `/api/initialize` and the
-/// keys loaded over the encrypted API of the control port (`/api/network-keys/v1/...`), together.
-/// Kept in the secure store, and here from initialize on.
+/// The pool of network keys, by their ids: the snapshot `POST /api/initialize` gives - an array
+/// of `{id, key}` which replaces the whole pool - and what the encrypted API of the control port
+/// (`/api/network-keys/v1/...`) changes since. Kept in the secure store, and here from initialize
+/// on.
 ///
 /// - Sources are read with all of them: whichever opens the data, it is read.
 /// - A location names any of them with `network_key:`: it decrypts the request bodies it passes on
 ///   with them (`Content-Encoding: aes128gcm`, RFC 8188), and encrypts the answers to them.
-/// - The encrypted calls of the control port take the default keys alone
-///   ([`super::NetworkKeys`]): a client which holds a key loaded by id calls the locations which
-///   name it, and nothing of the proxy itself.
+/// - The one with the id [`DEFAULT_NETWORK_KEY_ID`] opens the encrypted calls of the control port
+///   ([`super::NetworkKeys`]); no other key does: a client which holds one calls the locations
+///   which name it, and nothing of the proxy itself.
 ///
 /// One list of my-http-server for all of them, and so one replay guard: a body one location
 /// accepted is a replay to every other. The opening and the replay check are my-http-server's
@@ -91,8 +92,11 @@ impl NetworkKeyPool {
     }
 }
 
-/// A network key given to `POST /api/initialize`: `{"id": "default", "key": "<base64 of 32 bytes>"}`.
-/// No `Debug`: the key is a secret.
+/// The id of the network key of the pool the encrypted control API takes.
+pub const DEFAULT_NETWORK_KEY_ID: &str = "default";
+
+/// A network key of the snapshot `POST /api/initialize` gives: `{"id": "default", "key": "<base64
+/// of 32 bytes>"}`. No `Debug`: the key is a secret.
 #[derive(serde::Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GivenNetworkKey {
@@ -100,19 +104,36 @@ pub struct GivenNetworkKey {
     pub key: String,
 }
 
+/// What `network_key:` says for no key at all: a location of an endpoint with a key which passes
+/// its bodies on as they come, or an endpoint which takes away the key of its template.
+pub const NO_NETWORK_KEY: &str = "none";
+
+/// Whether `value` is [`NO_NETWORK_KEY`].
+pub fn is_no_network_key(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(NO_NETWORK_KEY)
+}
+
 /// The id of a network key of the pool: what `network_key:` of a location names. The rules of the
-/// ids of private keys: up to 64 characters, no control characters, not empty; whitespace around
-/// it is not part of it.
+/// ids of private keys - up to 64 characters, no control characters, not empty; whitespace around
+/// it is not part of it - and not `none`, which `network_key:` says for no key.
 pub fn check_network_key_id(id: &str) -> Result<&str, String> {
-    super::check_private_key_id(id)
+    let id = super::check_private_key_id(id)?;
+
+    if is_no_network_key(id) {
+        return Err(format!(
+            "id '{NO_NETWORK_KEY}' is what network_key says for no key: take another id"
+        ));
+    }
+
+    Ok(id)
 }
 
 /// The network keys the tests install: [`super::use_test_network_key`]. The keys of the proxy are
 /// shared by the tests which run at the same time, so every test which installs keys installs all
-/// of these - the default one of the control port first.
+/// of these - `default`, the one of the control port, first.
 #[cfg(test)]
 pub const TEST_POOL_NETWORK_KEYS: [(&str, [u8; super::SECURE_KEY_LEN]); 3] = [
-    ("test", super::TEST_NETWORK_KEY),
+    (DEFAULT_NETWORK_KEY_ID, super::TEST_NETWORK_KEY),
     ("orders", [0x11; super::SECURE_KEY_LEN]),
     ("billing", [0x22; super::SECURE_KEY_LEN]),
 ];

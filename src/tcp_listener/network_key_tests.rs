@@ -17,7 +17,7 @@ use rust_extensions::date_time::DateTimeAsMicroseconds;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
-use super::ambiguous_path_tests::start_endpoint_with_locations;
+use super::ambiguous_path_tests::{start_endpoint_with_locations, start_endpoint_with_settings};
 use super::h1_to_h2_upstream_tests::{answer, Client, H2Upstream, Response, Seen};
 use crate::configurations::ListenHttpEndpointType;
 use crate::secure::{use_test_network_key, TEST_NETWORK_KEY, TEST_POOL_NETWORK_KEYS};
@@ -97,7 +97,7 @@ impl H1Upstream {
 }
 
 /// `/orders/` and `/h2orders/` take the key `orders` - to the h1 and to the h2 upstream;
-/// `/rotated/` takes `billing` and `orders`; `/control/` the default key of the tests, `test`;
+/// `/rotated/` takes `billing` and `orders`; `/control/` the key `default` of the tests;
 /// `/missing/` names a key the pool does not have; `/plain/` has none.
 fn locations(h1_port: u16, h2_port: u16) -> String {
     let h1 = format!("'http://127.0.0.1:{h1_port}'");
@@ -107,7 +107,7 @@ fn locations(h1_port: u16, h2_port: u16) -> String {
         "- path: /orders/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: orders\n\
          - path: /h2orders/\n  type: http2\n  proxy_pass_to: {h2}\n  network_key: orders\n\
          - path: /rotated/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: [billing, orders]\n\
-         - path: /control/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: test\n\
+         - path: /control/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: default\n\
          - path: /missing/\n  type: http\n  proxy_pass_to: {h1}\n  network_key: not-installed\n\
          - path: /plain/\n  type: http\n  proxy_pass_to: {h1}\n"
     )
@@ -262,8 +262,8 @@ async fn http_a_location_takes_each_of_its_keys_and_answers_with_the_one_which_o
     assert_eq!(proxy.h1.seen().len(), 2);
 }
 
-/// The pool is one: a location names a default key - the one the control port takes - as it names
-/// any other.
+/// The pool is one: a location names `default` - the key of the control port - as it names any
+/// other.
 #[tokio::test]
 async fn http_a_location_takes_a_default_key_of_the_pool_as_well() {
     let proxy = start(ListenHttpEndpointType::Http1).await;
@@ -295,7 +295,7 @@ async fn http_a_location_takes_a_default_key_of_the_pool_as_well() {
 }
 
 #[tokio::test]
-async fn http_a_location_whose_key_is_not_installed_answers_503_to_what_needs_it() {
+async fn http_a_location_whose_key_is_not_installed_answers_503() {
     let proxy = start(ListenHttpEndpointType::Http1).await;
     let mut client = Client::connect(proxy.port).await;
 
@@ -309,39 +309,33 @@ async fn http_a_location_whose_key_is_not_installed_answers_503_to_what_needs_it
     assert_eq!(response.status, 503);
     assert!(!plain_text(&response).contains("not-installed"));
 
-    client
-        .send_head("GET", "/missing/x", "Accept-Encoding: aes128gcm\r\n")
-        .await;
-    assert_eq!(client.read_response().await.status, 503);
-
-    // Nothing to decrypt and nothing asked to be encrypted: it goes as it comes.
+    // A request with no body as well: its answer has to go encrypted, and there is nothing to
+    // encrypt it with.
     let response = client.get("/missing/x").await;
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, b"/missing/x");
+    assert_eq!(response.status, 503);
 
-    assert_eq!(proxy.h1.seen().len(), 1);
+    assert!(proxy.h1.seen().is_empty());
 }
 
+/// Every answer with a body goes encrypted: to a request with no body, with the first key of the
+/// location - whatever the request asks for.
 #[tokio::test]
-async fn http_a_request_without_a_body_is_answered_encrypted_when_it_asks() {
+async fn http_the_answer_to_a_request_without_a_body_goes_encrypted() {
     let proxy = start(ListenHttpEndpointType::Http1).await;
     let mut client = Client::connect(proxy.port).await;
 
     for target in ["/orders/report", "/h2orders/report"] {
-        client
-            .send_head("GET", target, "Accept-Encoding: gzip, aes128gcm\r\n")
-            .await;
-        let response = client.read_response().await;
-
+        let response = client.get(target).await;
         assert_eq!(response.status, 200, "{target}");
         assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+        assert_eq!(response.header("cache-control"), Some("no-store"));
         assert_eq!(orders().decrypt(&response.body).unwrap(), target.as_bytes());
-
-        let response = client.get(target).await;
-        assert_eq!(response.status, 200);
-        assert_eq!(response.header("content-encoding"), None);
-        assert_eq!(response.body, target.as_bytes());
     }
+
+    // A location without the setting answers as it did.
+    let response = client.get("/plain/report").await;
+    assert_eq!(response.header("content-encoding"), None);
+    assert_eq!(response.body, b"/plain/report");
 }
 
 #[tokio::test]
@@ -651,4 +645,69 @@ async fn http2_what_does_not_open_or_needs_a_missing_key_is_refused() {
 
     assert_eq!(proxy.h2.seen().len(), 1);
     assert_eq!(proxy.h1.seen().len(), 1);
+}
+
+/// `network_key` of the endpoint goes to every location of it: one without its own takes it, one
+/// with its own takes that one, one with `none` passes bodies on as they come.
+#[tokio::test]
+async fn http_the_network_key_of_the_endpoint_goes_to_its_locations() {
+    use_test_network_key();
+
+    let h1 = H1Upstream::start().await;
+    let to = format!("'http://127.0.0.1:{}'", h1.port);
+
+    let port = start_endpoint_with_settings(
+        ListenHttpEndpointType::Http1,
+        "  network_key: orders\n",
+        &format!(
+            "- path: /own/\n  type: http\n  proxy_pass_to: {to}\n  network_key: billing\n\
+             - path: /open/\n  type: http\n  proxy_pass_to: {to}\n  network_key: none\n\
+             - path: /\n  type: http\n  proxy_pass_to: {to}\n"
+        ),
+    )
+    .await;
+
+    let mut client = Client::connect(port).await;
+
+    // The endpoint's key.
+    let response = post(
+        &mut client,
+        "/api/x",
+        ENCRYPTED_JSON,
+        &encrypted(&orders(), JSON),
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(orders().decrypt(&response.body).unwrap(), JSON);
+
+    let response = post(&mut client, "/api/x", "", JSON).await;
+    assert_eq!(response.status, 415);
+
+    // The location's own key, and not the endpoint's.
+    let response = post(
+        &mut client,
+        "/own/x",
+        ENCRYPTED_JSON,
+        &encrypted(&billing(), JSON),
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(billing().decrypt(&response.body).unwrap(), JSON);
+
+    let response = post(
+        &mut client,
+        "/own/x",
+        ENCRYPTED_JSON,
+        &encrypted(&orders(), JSON),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+
+    // `none`: as it comes, both ways.
+    let response = post(&mut client, "/open/x", "", JSON).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, JSON);
+    assert_eq!(response.header("content-encoding"), None);
+
+    assert_eq!(h1.seen().len(), 3);
 }

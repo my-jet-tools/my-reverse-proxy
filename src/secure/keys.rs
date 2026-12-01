@@ -39,11 +39,9 @@ pub fn same_secure_key(a: &[u8; SECURE_KEY_LEN], b: &[u8; SECURE_KEY_LEN]) -> bo
         == 0
 }
 
-/// The default network keys: the ones given with `POST /api/initialize`, by their ids - what the
-/// encrypted calls of the control port are encrypted with. Several at once - an old one and a new
-/// one while a key is rotated - and each is tried until one opens the body. They live in the secure
-/// store, in the pool of network keys ([`super::NetworkKeyPool`]), which has them as well: sources
-/// are read with all the keys of the pool.
+/// The key the encrypted calls of the control port are encrypted with: the network key `default`
+/// of the pool ([`super::NetworkKeyPool`]) - the snapshot of `POST /api/initialize` gives it, and
+/// `/api/network-keys/v1/set` replaces it.
 ///
 /// One list of my-http-server for the control port's servers (its TCP address and its unix
 /// socket): they decrypt requests with it and refuse replays against the salts it keeps. The
@@ -66,7 +64,7 @@ impl NetworkKeys {
         self.keys.clone()
     }
 
-    /// Replaces the keys: `(id, key)`, the ids of the pool.
+    /// Replaces the keys: `(id, key)`.
     pub fn set(&self, keys: Vec<(String, SecureKey)>) {
         let keys = keys
             .into_iter()
@@ -129,8 +127,7 @@ pub fn read_source(
     if count == 0 {
         return Err(format!(
             "the answer is encrypted (Content-Encoding: {AES128GCM_CONTENT_ENCODING}) and the \
-             proxy has no network keys: POST /api/initialize with network_keys, or \
-             /api/network-keys/v1/set"
+             proxy has no network keys: load them with /api/network-keys/v1/set"
         ));
     }
 
@@ -148,16 +145,17 @@ pub fn read_source(
 #[cfg(test)]
 pub const TEST_NETWORK_KEY: [u8; SECURE_KEY_LEN] = [0x5a; SECURE_KEY_LEN];
 
-/// The proxy's network keys are those of the tests: [`TEST_NETWORK_KEY`] the default one, under the
-/// id `test` - the control port takes it - and the pool [`super::TEST_POOL_NETWORK_KEYS`], which
-/// has it too. Every test installs all of them, so tests which run at the same time agree.
+/// The proxy's network keys are those of the tests: the pool [`super::TEST_POOL_NETWORK_KEYS`],
+/// and its `default` - [`TEST_NETWORK_KEY`] - the key the control port takes. Every test installs
+/// all of them, so tests which run at the same time agree.
 #[cfg(test)]
 pub fn use_test_network_key() {
     let secure = &crate::app::APP_CTX.secure;
 
-    secure
-        .network_keys
-        .set(vec![("test".to_string(), Zeroizing::new(TEST_NETWORK_KEY))]);
+    secure.network_keys.set(vec![(
+        super::DEFAULT_NETWORK_KEY_ID.to_string(),
+        Zeroizing::new(TEST_NETWORK_KEY),
+    )]);
 
     secure.network_key_pool.set_all(
         super::TEST_POOL_NETWORK_KEYS
@@ -271,7 +269,7 @@ mod tests {
 
         let err = keys.read(body.clone(), Some("aes128gcm")).unwrap_err();
         assert!(err.contains("no network keys"), "{err}");
-        assert!(err.contains("/api/initialize"), "{err}");
+        assert!(err.contains("/api/network-keys/v1/set"), "{err}");
 
         keys.set(vec![named(1), named(2)]);
         let err = keys.read(body.clone(), Some(" AES128GCM ")).unwrap_err();

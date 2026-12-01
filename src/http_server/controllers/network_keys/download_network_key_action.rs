@@ -7,7 +7,7 @@ use super::{key_of_encrypted_request, parse_call, EncryptedJsonHttpInput, Networ
     method: "POST",
     route: "/api/network-keys/v1/download",
     summary: "The network key itself, for the clients of the locations which name it",
-    description: "Encrypted with a default network key (Content-Encoding: aes128gcm), and answered encrypted with the same key - the only way a network key leaves the secure store; MCP never gives one. Body: JSON `{\"id\": \"orders-clients\"}`. The answer is `{\"id\", \"key\"}`: `key` is base64 of the 32 bytes, what a client encrypts its requests to the location with - FlUrl's `encrypted(&HttpBodyEncryptionKey::from_base64(key)?)`.",
+    description: "Encrypted with the network key `default` (Content-Encoding: aes128gcm), and answered encrypted with the same key - the only way a network key leaves the secure store; MCP never gives one. Body: JSON `{\"id\": \"orders-clients\"}`. The answer is `{\"id\", \"key\"}`: `key` is base64 of the 32 bytes, what a client encrypts its requests to the location with - FlUrl's `encrypted(&HttpBodyEncryptionKey::from_base64(key)?)`.",
     controller: "NetworkKeys",
     input_data: EncryptedJsonHttpInput,
     result:[

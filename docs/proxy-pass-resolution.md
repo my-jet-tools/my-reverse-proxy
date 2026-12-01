@@ -206,8 +206,12 @@ After match, the request is filtered/transformed by:
   The hyper path only: the h1 pipeline does not read it. Do not enable
   for `type: mcp` — see `docs/mcp.md`.
 - `network_key` — the ids of network keys of the pool of the secure store
-  (one, or a list while a key is rotated) - a default key of
-  `/api/initialize` as well as one loaded by id. The location decrypts the request bodies it
+  (one, or a list while a key is rotated) - `default` as well as any
+  other; absent - the one of the endpoint (or of its template), `none` -
+  no key. Such a location takes encrypted traffic only: a request body
+  has to come encrypted (`415` otherwise), and every answer with a body
+  goes encrypted - to a request without a body with the first key of the
+  location. The location decrypts the request bodies it
   passes on (`Content-Encoding: aes128gcm`) and encrypts the answers to them
   with the key which opened the request (`src/encrypted_location.rs`). Bodies
   are held whole both ways:
@@ -224,7 +228,9 @@ After match, the request is filtered/transformed by:
     `modify_resp_headers` (`encrypt_hyper_answer`).
 
   Refused at load time on `mcp` / `mcp-h2`, `static`, `drop` and files
-  locations, and on every location of a `type: mcp` or `type: tcp` endpoint.
+  locations - one of an endpoint with `network_key` says `network_key:
+  none` - and on a `type: mcp` or `type: tcp` endpoint and every location
+  of one.
 - `trace_payload` — read from the settings, but not used: the hyper
   path's websocket pump traces payloads when the location's runtime debug
   flag is on (`src/http_proxy_pass/http_proxy_pass.rs:311`).

@@ -100,10 +100,11 @@ pub struct LocationSettings {
     pub rate_limit: Option<String>,
     /// The requests of `rate_limit` a client may make at once. Absent: the number of the rate.
     pub rate_limit_burst: Option<u32>,
-    /// The network keys of the secure store, by their ids, this location decrypts the request
-    /// bodies it passes on with (`Content-Encoding: aes128gcm`, what FlUrl's `encrypted(&key)`
-    /// sends), and encrypts the answers to them with: one id, or several while a key is rotated.
-    /// See [`crate::encrypted_location`].
+    /// The network keys of the pool, by their ids, this location decrypts the request bodies it
+    /// passes on with (`Content-Encoding: aes128gcm`, what FlUrl's `encrypted(&key)` sends), and
+    /// encrypts the answers to them with: one id, or several while a key is rotated. Absent: the
+    /// one of the endpoint; `none`: no key, whatever the endpoint says. See
+    /// [`crate::encrypted_location`].
     pub network_key: Option<NetworkKeySettings>,
     #[serde(flatten)]
     pub timeouts: TimeoutsSettings,
@@ -141,41 +142,31 @@ impl LocationSettings {
         self.strip_path.unwrap_or(false)
     }
 
-    /// The ids `network_key` names, in its order, each once. None: the location passes bodies on
-    /// as they come.
-    pub fn get_network_keys(&self) -> Result<Vec<String>, String> {
-        let Some(network_key) = self.network_key.as_ref() else {
-            return Ok(Vec::new());
-        };
-
-        let ids: &[String] = match network_key {
-            NetworkKeySettings::Single(id) => std::slice::from_ref(id),
-            NetworkKeySettings::List(ids) => ids.as_slice(),
-        };
-
-        if ids.is_empty() {
-            return Err(
-                "network_key is an empty list: name the id of a network key, or leave it out"
-                    .to_string(),
-            );
+    /// What `network_key` of the location says: nothing - the one of its endpoint goes; `none` -
+    /// bodies go on as they come; or the ids of its own keys.
+    pub fn get_network_key_choice(&self) -> Result<NetworkKeyChoice, String> {
+        match self.network_key.as_ref() {
+            None => Ok(NetworkKeyChoice::OfTheEndpoint),
+            Some(network_key) => match network_key.ids()? {
+                Some(ids) => Ok(NetworkKeyChoice::Own(ids)),
+                None => Ok(NetworkKeyChoice::Off),
+            },
         }
-
-        let mut result: Vec<String> = Vec::with_capacity(ids.len());
-
-        for id in ids {
-            let id = crate::secure::check_network_key_id(id)
-                .map_err(|err| format!("network_key: {err}"))?;
-
-            if !result.iter().any(|known| known == id) {
-                result.push(id.to_string());
-            }
-        }
-
-        Ok(result)
     }
 }
 
-/// `network_key:` of a location takes one id or a list of them.
+/// What `network_key` of a location says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkKeyChoice {
+    /// Nothing: the `network_key` of the endpoint - or of its template - goes.
+    OfTheEndpoint,
+    /// `none`: the location passes bodies on as they come, whatever its endpoint says.
+    Off,
+    /// The ids of the keys of the pool the location takes, in their order, each once.
+    Own(Vec<String>),
+}
+
+/// `network_key:` of a location or of an endpoint takes one id, a list of them, or `none`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum NetworkKeySettings {
@@ -184,6 +175,43 @@ pub enum NetworkKeySettings {
 }
 
 impl NetworkKeySettings {
+    /// The ids, in their order, each once - checked as ids of the pool. `None`: `none`, no key at
+    /// all.
+    pub fn ids(&self) -> Result<Option<Vec<String>>, String> {
+        let ids: &[String] = match self {
+            Self::Single(id) if crate::secure::is_no_network_key(id) => return Ok(None),
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::List(ids) => ids.as_slice(),
+        };
+
+        if ids.is_empty() {
+            return Err(format!(
+                "network_key is an empty list: name the id of a network key, '{}', or leave it out",
+                crate::secure::NO_NETWORK_KEY
+            ));
+        }
+
+        let mut result: Vec<String> = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            if crate::secure::is_no_network_key(id) {
+                return Err(format!(
+                    "network_key: '{}' stands alone - it is no key, and a list of keys does not take it",
+                    crate::secure::NO_NETWORK_KEY
+                ));
+            }
+
+            let id = crate::secure::check_network_key_id(id)
+                .map_err(|err| format!("network_key: {err}"))?;
+
+            if !result.iter().any(|known| known == id) {
+                result.push(id.to_string());
+            }
+        }
+
+        Ok(Some(result))
+    }
+
     /// The same ids, each with `apply` - the variables of the settings - applied to it.
     pub fn map_ids(
         self,

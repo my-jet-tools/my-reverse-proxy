@@ -9,7 +9,7 @@ use super::{
     method: "POST",
     route: "/api/network-keys/v1/generate",
     summary: "Generate a network key in the pool of the secure store",
-    description: "Encrypted with a default network key (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"orders-clients\"}`. A new random key is kept in the pool under `id`; an id which has a key is refused - delete it first. The answer is `{\"id\"}`: `/api/network-keys/v1/download` gives the key itself, for the clients of the locations which name it.",
+    description: "Encrypted with the network key `default` (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"orders-clients\"}`. A new random key is kept in the pool under `id`; an id which has a key is refused - delete it first. The answer is `{\"id\"}`: `/api/network-keys/v1/download` gives the key itself, for the clients of the locations which name it.",
     controller: "NetworkKeys",
     input_data: EncryptedJsonHttpInput,
     result:[

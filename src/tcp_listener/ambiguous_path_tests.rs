@@ -358,11 +358,22 @@ pub(super) async fn start_endpoint_with_locations(
     endpoint_type: ListenHttpEndpointType,
     locations: &str,
 ) -> u16 {
+    start_endpoint_with_settings(endpoint_type, "", locations).await
+}
+
+/// The proxy under test: one endpoint on a free port with more settings of its own and the
+/// locations given. `endpoint`: lines of the `endpoint:` block, each indented by two spaces and
+/// ended with a line break.
+pub(super) async fn start_endpoint_with_settings(
+    endpoint_type: ListenHttpEndpointType,
+    endpoint: &str,
+    locations: &str,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listening_addr = listener.local_addr().unwrap();
 
     let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(&format!(
-        "endpoint:\n  type: {}\nlocations:\n{locations}",
+        "endpoint:\n  type: {}\n{endpoint}locations:\n{locations}",
         endpoint_type.as_str(),
     ))
     .unwrap();

@@ -1005,15 +1005,12 @@ async fn open_body_for_location(
 
     let content_encoding =
         crate::encrypted_location::header_values(headers, hyper::header::CONTENT_ENCODING);
-    let accept_encoding =
-        crate::encrypted_location::header_values(headers, hyper::header::ACCEPT_ENCODING);
 
     let opened = crate::encrypted_location::open_request(
         location.config.id,
         ip,
         &location.config.network_keys,
         content_encoding.as_deref(),
-        accept_encoding.as_deref(),
         Vec::from(bytes),
     )
     .await

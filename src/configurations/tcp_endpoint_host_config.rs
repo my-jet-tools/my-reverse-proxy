@@ -58,6 +58,14 @@ impl TcpEndpointHostConfig {
             ));
         }
 
+        if !crate::scripts::get_endpoint_network_keys(settings_model, host_settings)?.is_empty() {
+            return Err(format!(
+                "Endpoint '{}' is 'type: tcp', a forward of bytes with no HTTP layer, so its \
+                 'network_key' has no meaning - there is no body to decrypt. Remove 'network_key'",
+                host_endpoint.as_str()
+            ));
+        }
+
         if let Some(location) = host_settings
             .locations
             .iter()
@@ -232,6 +240,29 @@ mod tests {
         compile("- proxy_pass_to: 127.0.0.1:9000\n  strip_path: false\n")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_key_of_a_tcp_endpoint_is_refused() {
+        let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(
+            "endpoint:\n  type: tcp\n  network_key: orders\nlocations:\n- proxy_pass_to: 127.0.0.1:9000\n",
+        )
+        .unwrap();
+
+        let Err(err) = TcpEndpointHostConfig::new(
+            &SettingsCompiled::default(),
+            EndpointHttpHostString::new("8000".to_string()).unwrap(),
+            &host_settings,
+        )
+        .await
+        else {
+            panic!("network_key of a tcp endpoint is accepted");
+        };
+
+        assert!(
+            err.contains("'type: tcp'") && err.contains("'network_key'"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

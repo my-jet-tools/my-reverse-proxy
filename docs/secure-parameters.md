@@ -23,7 +23,7 @@ store.
 | Key | What it encrypts | Where it lives |
 |---|---|---|
 | files key | the store on the proxy's disk, and nothing else | nowhere: it is given to `POST /api/initialize` after every start and kept in memory until the process stops |
-| network keys - one pool, by their ids | every request and answer that carries secrets. The **default** keys, given with `POST /api/initialize`: the operator's calls of the encrypted control API, which take them alone. Every key of the pool: the data the proxy reads from services, and the bodies a location with `network_key:` passes on and its answers | in the store: the default ones given with initialize, the others loaded over the encrypted API (`/api/network-keys/v1/...`) |
+| network keys - one pool, by their ids | every request and answer that carries secrets. The key `default`: the operator's calls of the encrypted control API, which take it alone. Every key of the pool: the data the proxy reads from services, and the bodies a location with `network_key:` passes on and its answers | in the store: the snapshot `POST /api/initialize` gives, changed over the encrypted API (`/api/network-keys/v1/...`) |
 
 - Every key is 32 random bytes written as standard base64, 44 characters:
   `openssl rand -base64 32`.
@@ -48,25 +48,23 @@ The answer is text, exactly `True` or `False`. The call takes no key.
 ```
 curl -X POST --unix-socket /var/run/my-reverse-proxy/control.sock http://localhost/api/initialize \
      -H 'Content-Type: application/json' \
-     -d '{"key": "<files key>", "network_keys": [{"id": "default", "key": "<network key>"}, {"id": "default-next", "key": "<another network key>"}]}'
+     -d '{"key": "<files key>", "network_keys": [{"id": "default", "key": "<network key>"}, {"id": "orders", "key": "<another network key>"}]}'
 ```
 
 `network_keys` is optional.
 
 | Answer | |
 |---|---|
-| `200 Created` | There was no store yet. The proxy created it, encrypted with this key, and saved `network_keys` as the default keys if they were given. |
+| `200 Created` | There was no store yet. The proxy created it, encrypted with this key, and saved the snapshot `network_keys` if it was given. |
 | `200 Initialized` | The store opened with this key and is now in use. Also the answer when the proxy was already opened with this same key. |
-| `400` | `key` or a key of `network_keys` is not base64 of 32 bytes, an id is empty or given twice, a key is given twice or is in the pool under another id, or `network_keys` is an empty list. |
+| `400` | `key` or a key of `network_keys` is not base64 of 32 bytes, an id is empty or given twice, a key is given twice, or `network_keys` is an empty list. |
 | `401 Invalid Key` | A store exists and this key does not open it, or the proxy is already initialized with another key. Nothing changed. |
 | `500` | The store could not be read or written. The message names the file and the reason. |
 
 - Once the store exists, it is the check for the key. The proxy keeps no hash of the key.
-- `network_keys` is a list of `{id, key}`. When given, they are the default keys from now on: they replace
-  the default keys of the pool, and a key of the pool under one of their ids. The keys loaded by id stay.
-  Without it, the pool stays as it is.
-- A store written before the keys had ids (tag 1, positional): its keys are moved into the pool as the
-  default keys `default`, `default-2`, ... when it opens, and the store is written so.
+- `network_keys` is the snapshot of the pool: a list of `{id, key}` which replaces the whole pool - a key it
+  does not list is gone. Without it, the pool stays as it is. `default` is the key of the encrypted control
+  API: a snapshot without it leaves that API without a key until `/api/initialize` gives one again.
 - Only one initialize runs at a time. Whitespace around a key is ignored.
 - The keys travel in plain text, so they are taken only over the control unix socket
   (`global_settings.control_unix_socket`) or over TCP from this host's own loopback, where nobody
@@ -108,11 +106,11 @@ curl -X POST --unix-socket /var/run/my-reverse-proxy/control.sock http://localho
     signed by a private key of the store, by their ids. See "Gateways" below;
   - the public keys the gateway server lets in - built: by their ids, besides the
     `authorized_keys` files. See "Gateways" below;
-  - the pool of network keys - built: the default keys with `POST /api/initialize`; more with
+  - the pool of network keys - built: a snapshot with `POST /api/initialize`; changed with
     `POST /api/network-keys/v1/set` (or `.../generate`, given out with `.../download`), removed with
-    `.../delete`, listed (ids and the default mark) with `.../list`; sources are read with all of
-    them, and a location names the ones it takes with `network_key: <id>`. See "The pool of network
-    keys" below;
+    `.../delete`, listed (ids) with `.../list`; `default` encrypts the control API, sources are read
+    with all of them, and a location names the ones it takes with `network_key: <id>`. See "The pool
+    of network keys" below;
   - IP whitelists.
 - Everything in the store survives a restart. Today, uploaded certificates and SSH pass keys are
   held in memory only.
@@ -143,9 +141,9 @@ encrypted, with the network keys. Body encryption is supported by FlUrl and my-h
 works - the body decrypted before the action runs, a replayed body refused, the answer encrypted -
 is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy adds:
 
-- The control port's servers get the default network keys (`set_body_encryption_keys`): one list for
-  its TCP address and its unix socket, replaced on each initialize. The keys loaded by id do not open
-  the control port.
+- The control port's servers get the network key `default` (`set_body_encryption_keys`): one list for
+  its TCP address and its unix socket, replaced whenever `default` changes. No other key of the pool
+  opens the control port.
 - An action refuses with `415` a body which did not come encrypted, and answers with the key that
   decrypted the request (`HttpResultBuilder::encode(&info.key)`).
 - The operator encrypts the calls with a tool kept in this repository (like `gateway_keygen`). The
@@ -194,22 +192,23 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 
 | Route (encrypted, `POST`) | Body | Answer |
 |---|---|---|
-| `/api/network-keys/v1/set` | `{id, key}` - `key` base64 of 32 bytes | `{id}`; `409` when the pool has this key under another id, or the id is of a default key |
+| `/api/network-keys/v1/set` | `{id, key}` - `key` base64 of 32 bytes | `{id}`; `409` when the pool has this key under another id |
 | `/api/network-keys/v1/generate` | `{id}` | `{id}`; `409` when the id has a key |
 | `/api/network-keys/v1/download` | `{id}` | `{id, key}`; `404` when there is none |
-| `/api/network-keys/v1/delete` | `{id}` | `{id, deleted}`; `409` for a default key |
-| `/api/network-keys/v1/list` | `{}` | `{network_keys: [{id, default}]}` |
+| `/api/network-keys/v1/delete` | `{id}` | `{id, deleted}`; `409` for `default` |
+| `/api/network-keys/v1/list` | `{}` | `{network_keys: [{id}]}` |
 
-- One pool, kept in the store as `network_key_pool` (tag 7): `{id (1), key (2), is_default (3)}`.
-  The default keys are given with `POST /api/initialize`; this API neither replaces nor removes one.
+- One pool, kept in the store as `network_key_pool` (tag 7): `{id (1), key (2)}`. `/api/initialize`
+  gives a snapshot of it; `set` of `default` replaces the key of the control API from the next call
+  on, and `delete` of `default` is refused - this API is encrypted with it.
 - In memory: every key of the pool in one `BodyEncryptionKeys` of my-http-server
   (`NetworkKeyPool`) - sources and locations, one replay guard for every location: a body accepted
-  by one is a replay to all - and the default ones in the list of the control port (`NetworkKeys`).
+  by one is a replay to all - and `default` in the list of the control port (`NetworkKeys`).
 - A key is kept under one id: the key which opens a body names the id, and a location takes the
   body only when that id is one of its own - a body of another location's key is refused as one no
   key opens.
-- The control port decrypts with the default keys alone: a client holding a key loaded by id calls
-  the locations which name it, and nothing of the proxy itself. `download` is the only answer which
+- The control port decrypts with `default` alone: a client holding another key calls the locations
+  which name it, and nothing of the proxy itself. `download` is the only answer which
   carries a key; MCP has no tool for them.
 - Sources are read with every key of the pool (see "Reading data from services").
 - A location with `network_key: <id>` (or a list of ids) decrypts the request bodies it passes on

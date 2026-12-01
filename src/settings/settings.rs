@@ -182,6 +182,7 @@ mod tests {
                     template_id: None,
                     allowed_users: None,
                     api_keys_auth: None,
+                    network_key: None,
                     keep_alive: None,
                     track_metrics_by_all_domains: None,
                     hsts: None,

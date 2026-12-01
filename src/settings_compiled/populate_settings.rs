@@ -433,6 +433,12 @@ impl SettingsCompiled {
                         whitelisted_country: variables
                             .apply_variables_opt(itm.whitelisted_country)?,
                         api_keys_auth: variables.apply_variables_opt(itm.api_keys_auth)?,
+                        network_key: itm
+                            .network_key
+                            .map(|network_key| {
+                                network_key.map_ids(|id| variables.apply_variables(id))
+                            })
+                            .transpose()?,
                     },
                 );
             }
@@ -645,6 +651,11 @@ pub fn compile_host(
             template_id: variables.apply_variables_opt(host_settings.endpoint.template_id)?,
             allowed_users: variables.apply_variables_opt(host_settings.endpoint.allowed_users)?,
             api_keys_auth: variables.apply_variables_opt(host_settings.endpoint.api_keys_auth)?,
+            network_key: host_settings
+                .endpoint
+                .network_key
+                .map(|network_key| network_key.map_ids(|id| variables.apply_variables(id)))
+                .transpose()?,
             keep_alive: host_settings.endpoint.keep_alive,
             track_metrics_by_all_domains: host_settings.endpoint.track_metrics_by_all_domains,
             hsts: host_settings.endpoint.hsts,

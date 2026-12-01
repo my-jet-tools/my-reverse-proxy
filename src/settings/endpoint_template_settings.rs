@@ -1,6 +1,6 @@
 use serde::*;
 
-use super::ModifyHttpHeadersSettings;
+use super::{ModifyHttpHeadersSettings, NetworkKeySettings};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct EndpointTemplateSettings {
@@ -14,4 +14,6 @@ pub struct EndpointTemplateSettings {
     pub whitelisted_country: Option<String>,
     /// `api_keys_auth` of the endpoints of the template - an endpoint's own one takes its place.
     pub api_keys_auth: Option<String>,
+    /// `network_key` of the endpoints of the template - an endpoint's own one takes its place.
+    pub network_key: Option<NetworkKeySettings>,
 }

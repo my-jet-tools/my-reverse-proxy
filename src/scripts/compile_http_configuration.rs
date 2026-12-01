@@ -101,6 +101,10 @@ pub async fn compile_http_configuration(
     // Each location is guarded by it, unless the location names a set of its own, or `none`.
     let endpoint_api_keys_auth = super::get_endpoint_api_keys_auth(settings_model, host_settings)?;
 
+    // The keys every location of the endpoint takes, unless it names its own or `none`.
+    let endpoint_network_keys = super::get_endpoint_network_keys(settings_model, host_settings)
+        .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
+
     let listen_host = host_endpoint.as_str().to_string();
     for (location_index, location_settings) in host_settings.locations.iter().enumerate() {
         let resolved = endpoint_timeouts
@@ -123,6 +127,7 @@ pub async fn compile_http_configuration(
             &listen_host,
             &resolved,
             endpoint_api_keys_auth,
+            &endpoint_network_keys,
         )
         .await?;
 
@@ -192,10 +197,17 @@ pub async fn compile_http_configuration(
         // opened here.
         if !proxy_pass_to.network_keys.is_empty() {
             if let Some(reason) = network_key_has_no_meaning(http_type, &proxy_pass_to) {
+                // Of the endpoint: the location says it takes none.
+                let fix = if location_settings.network_key.is_none() {
+                    "The 'network_key' of the endpoint goes to every location of it: give this one \
+                     'network_key: none'"
+                } else {
+                    "Remove 'network_key'"
+                };
+
                 return Err(format!(
-                    "Endpoint '{}', location '{}': 'network_key' has no meaning here - {}. Remove \
-                     'network_key'",
-                    listen_host, proxy_pass_to.path, reason
+                    "Endpoint '{}', location '{}': 'network_key' has no meaning here - {}. {}",
+                    listen_host, proxy_pass_to.path, reason, fix
                 ));
             }
         }
@@ -938,6 +950,161 @@ mod tests {
             };
 
             assert!(err.contains("network_key"), "{location}: {err}");
+        }
+    }
+
+    /// An endpoint with `network_key` and the given lines of locations.
+    async fn compile_with_endpoint_key(
+        endpoint_type: &str,
+        network_key: &str,
+        locations: &str,
+    ) -> Result<HttpEndpointInfo, String> {
+        let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(&format!(
+            "endpoint:\n  type: {endpoint_type}\n  network_key: {network_key}\nlocations:\n{locations}"
+        ))
+        .unwrap();
+
+        let listen_type = match endpoint_type {
+            "http" => ListenHttpEndpointType::Http1,
+            "http2" => ListenHttpEndpointType::Http2,
+            "mcp" => ListenHttpEndpointType::Mcp,
+            other => panic!("no endpoint type {other} in these tests"),
+        };
+
+        compile_http_configuration(
+            &SettingsCompiled::default(),
+            EndpointHttpHostString::new("localhost:8000".to_string()).unwrap(),
+            &host_settings,
+            listen_type,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_network_key_of_the_endpoint_goes_to_every_location_but_its_own_or_none() {
+        let endpoint_info = compile_with_endpoint_key(
+            "http",
+            "[orders, old-orders]",
+            "- path: /a/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n\
+             - path: /b/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n  network_key: billing\n\
+             - path: /c/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n  network_key: NONE\n",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            endpoint_info.locations[0].network_keys,
+            ["orders", "old-orders"]
+        );
+        assert_eq!(endpoint_info.locations[1].network_keys, ["billing"]);
+        assert!(endpoint_info.locations[2].network_keys.is_empty());
+
+        // `none` on the endpoint: no key - and nothing else to say.
+        let endpoint_info = compile_with_endpoint_key(
+            "http2",
+            "none",
+            "- path: /a/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n",
+        )
+        .await
+        .unwrap();
+        assert!(endpoint_info.locations[0].network_keys.is_empty());
+    }
+
+    /// A location which can not take the key of its endpoint has to say `none`.
+    #[tokio::test]
+    async fn a_location_which_can_not_take_the_key_of_its_endpoint_says_none() {
+        for location in [
+            "- path: /s/\n  type: static\n",
+            "- path: /mcp\n  type: mcp\n  proxy_pass_to: 'http://127.0.0.1:8000/mcp'\n",
+            "- path: /d/\n  type: drop\n",
+        ] {
+            let Err(err) = compile_with_endpoint_key("http", "orders", location).await else {
+                panic!("{location}: the key of the endpoint is taken");
+            };
+
+            assert!(
+                err.contains("give this one 'network_key: none'"),
+                "{location}: {err}"
+            );
+
+            compile_with_endpoint_key(
+                "http",
+                "orders",
+                &format!("{location}  network_key: none\n"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{location}: {err}"));
+        }
+
+        // A byte bridge has no HTTP layer at all.
+        let Err(err) = compile_with_endpoint_key(
+            "mcp",
+            "orders",
+            "- path: /\n  type: http\n  proxy_pass_to: 'http://127.0.0.1:8000'\n",
+        )
+        .await
+        else {
+            panic!("a byte bridge takes network_key");
+        };
+        assert!(err.contains("'network_key' has no meaning here"), "{err}");
+
+        // `none` stands alone, and is no id.
+        for network_key in ["[orders, none]", "[]"] {
+            let Err(err) = compile_with_endpoint_key(
+                "http",
+                network_key,
+                "- path: /a/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n",
+            )
+            .await
+            else {
+                panic!("{network_key}: accepted");
+            };
+            assert!(err.contains("network_key"), "{network_key}: {err}");
+        }
+    }
+
+    /// The template gives its endpoints a key; an endpoint's `none` takes it away.
+    #[tokio::test]
+    async fn the_network_key_of_a_template_goes_to_its_endpoints() {
+        let settings = SettingsCompiled {
+            endpoint_templates: std::collections::HashMap::from([(
+                "tpl".to_string(),
+                crate::settings::EndpointTemplateSettings {
+                    ssl_certificate: None,
+                    client_certificate_ca: None,
+                    google_auth: None,
+                    oauth: None,
+                    modify_http_headers: None,
+                    whitelisted_ip: None,
+                    whitelisted_country: None,
+                    api_keys_auth: None,
+                    network_key: Some(crate::settings::NetworkKeySettings::Single(
+                        "orders".to_string(),
+                    )),
+                },
+            )]),
+            ..Default::default()
+        };
+
+        for (endpoint_key, expected) in [("", vec!["orders"]), ("  network_key: none\n", vec![])] {
+            let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(&format!(
+                "endpoint:\n  type: http\n  template_id: tpl\n{endpoint_key}locations:\n- path: /a/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n"
+            ))
+            .unwrap();
+
+            let endpoint_info = compile_http_configuration(
+                &settings,
+                EndpointHttpHostString::new("localhost:8000".to_string()).unwrap(),
+                &host_settings,
+                ListenHttpEndpointType::Http1,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                endpoint_info.locations[0].network_keys, expected,
+                "{endpoint_key:?}"
+            );
         }
     }
 }
