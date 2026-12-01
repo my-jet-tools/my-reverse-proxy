@@ -35,6 +35,10 @@ pub struct ProxyPassLocationConfig {
     pub strip_path: bool,
     /// `rate_limit` of the location: on top of the one of its endpoint.
     pub rate_limit: Option<std::sync::Arc<crate::types::RateLimiter>>,
+    /// `network_key` of the settings: the ids of the network keys of the secure store this
+    /// location decrypts the request bodies it passes on with, and encrypts the answers to them
+    /// with. Empty: bodies go on as they come. See [`crate::encrypted_location`].
+    pub network_keys: Vec<String>,
     /// The upstream of an h2 location as the h1 pipeline sends to it - built at the first
     /// request and kept for as long as these settings are. See [`Self::h2_upstream`].
     h2_upstream: tokio::sync::OnceCell<std::sync::Arc<HttpProxyPassContentSource>>,
@@ -81,6 +85,7 @@ impl ProxyPassLocationConfig {
             ),
             strip_path: location_settings.get_strip_path(),
             rate_limit,
+            network_keys: Vec::new(),
             h2_upstream: tokio::sync::OnceCell::new(),
         }
     }

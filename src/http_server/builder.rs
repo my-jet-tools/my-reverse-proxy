@@ -36,6 +36,22 @@ pub fn build_controllers() -> ControllersMiddleware {
     ));
 
     result.register_post_action(Arc::new(
+        super::controllers::network_keys::SetNetworkKeyAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::network_keys::GenerateNetworkKeyAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::network_keys::DownloadNetworkKeyAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::network_keys::DeleteNetworkKeyAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::network_keys::ListNetworkKeysAction,
+    ));
+
+    result.register_post_action(Arc::new(
         super::controllers::gateway_connections::SetGatewayConnectionAction,
     ));
     result.register_post_action(Arc::new(

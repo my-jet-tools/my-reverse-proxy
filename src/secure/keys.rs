@@ -39,15 +39,16 @@ pub fn same_secure_key(a: &[u8; SECURE_KEY_LEN], b: &[u8; SECURE_KEY_LEN]) -> bo
         == 0
 }
 
-/// The network keys: what every packet of the standard is encrypted with - the data the proxy reads
-/// from services, and the operator's calls to the control port. Several at once - one per service,
-/// an old one and a new one while a key is rotated - and each is tried until one opens the body.
-/// They come with `POST /api/initialize` and live in the secure store.
+/// The default network keys: the ones given with `POST /api/initialize`, by their ids - what the
+/// encrypted calls of the control port are encrypted with. Several at once - an old one and a new
+/// one while a key is rotated - and each is tried until one opens the body. They live in the secure
+/// store, in the pool of network keys ([`super::NetworkKeyPool`]), which has them as well: sources
+/// are read with all the keys of the pool.
 ///
-/// One list of my-http-server for everything: the control port's servers (its TCP address and its
-/// unix socket) decrypt requests with it and refuse replays against the salts it keeps, and the
-/// proxy decrypts what it reads with it. The encryption itself is my-http-utils' - RFC 8188,
-/// `Content-Encoding: aes128gcm`, see docs/encrypted-service-data.md.
+/// One list of my-http-server for the control port's servers (its TCP address and its unix
+/// socket): they decrypt requests with it and refuse replays against the salts it keeps. The
+/// encryption itself is my-http-utils' - RFC 8188, `Content-Encoding: aes128gcm`, see
+/// docs/encrypted-service-data.md.
 pub struct NetworkKeys {
     keys: Arc<BodyEncryptionKeys>,
 }
@@ -65,78 +66,80 @@ impl NetworkKeys {
         self.keys.clone()
     }
 
-    /// Replaces the keys. The id of each is its place in the list: `0` is the current key.
-    pub fn set(&self, keys: Vec<SecureKey>) {
+    /// Replaces the keys: `(id, key)`, the ids of the pool.
+    pub fn set(&self, keys: Vec<(String, SecureKey)>) {
         let keys = keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                BodyEncryptionKey::from_bytes(index.to_string(), &key[..])
-                    .expect("a network key is 32 bytes")
+            .into_iter()
+            .map(|(id, key)| {
+                BodyEncryptionKey::from_bytes(id, &key[..]).expect("a network key is 32 bytes")
             })
             .collect();
 
         self.keys.set(keys);
     }
 
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.keys.len()
     }
 
     /// The body decrypted with the first key which opens it.
+    #[cfg(test)]
     pub fn try_open(&self, body: &[u8]) -> Option<Vec<u8>> {
         self.keys.decrypt(body).ok()
     }
 
-    /// What a source gave, the way the proxy reads it: decrypted if one of the keys opens it, as
-    /// it is otherwise.
-    ///
-    /// docs/encrypted-service-data.md puts it the other way round: parse it as it is, and
-    /// decrypt it if that fails. The outcome is the same - AES-GCM never opens data which was not
-    /// encrypted with the key, so a plain body is always read as it is - and this way it is done
-    /// in one place for every source, rather than once in the parser of each.
-    pub fn open_if_encrypted(&self, body: Vec<u8>) -> Vec<u8> {
-        match self.try_open(&body) {
-            Some(plain) => plain,
-            None => body,
-        }
-    }
-
-    /// An answer which says it is encrypted (`Content-Encoding: aes128gcm`): one of the keys has
-    /// to open it, and the error tells which way it did not.
-    pub fn open_marked(&self, body: &[u8]) -> Result<Vec<u8>, String> {
-        let count = self.count();
-
-        if count == 0 {
-            return Err(format!(
-                "the answer is encrypted (Content-Encoding: {AES128GCM_CONTENT_ENCODING}) and the \
-                 proxy has no network keys: POST /api/initialize with network_keys"
-            ));
-        }
-
-        self.try_open(body).ok_or_else(|| {
-            format!(
-                "the answer is encrypted (Content-Encoding: {AES128GCM_CONTENT_ENCODING}) and none \
-                 of the {count} network keys opens it"
-            )
+    /// What was read with `content_encoding` (the header of an HTTP answer, `None` for a file),
+    /// with these keys alone: see [`read_source`].
+    #[cfg(test)]
+    pub fn read(&self, body: Vec<u8>, content_encoding: Option<&str>) -> Result<Vec<u8>, String> {
+        read_source(body, content_encoding, self.count(), |body| {
+            self.try_open(body)
         })
     }
+}
 
-    /// What was read with `content_encoding` (the header of an HTTP answer, `None` for a file):
-    /// see [`Self::open_marked`] and [`Self::open_if_encrypted`].
-    pub fn read(&self, body: Vec<u8>, content_encoding: Option<&str>) -> Result<Vec<u8>, String> {
-        let is_marked = content_encoding.is_some_and(|value| {
-            value
-                .trim()
-                .eq_ignore_ascii_case(AES128GCM_CONTENT_ENCODING)
-        });
+/// What a source gave - with `content_encoding`, the header of an HTTP answer, `None` for a file -
+/// the way the proxy reads it with `count` network keys, `try_open` trying each of them:
+///
+/// - an answer which says it is encrypted (`Content-Encoding: aes128gcm`) has to open with one of
+///   them, and the error tells which way it did not;
+/// - anything else is decrypted if one of them opens it, and taken as it is otherwise.
+///
+/// docs/encrypted-service-data.md puts the second the other way round: parse it as it is, and
+/// decrypt it if that fails. The outcome is the same - AES-GCM never opens data which was not
+/// encrypted with the key, so a plain body is always read as it is - and this way it is done in
+/// one place for every source, rather than once in the parser of each.
+pub fn read_source(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+    count: usize,
+    try_open: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let is_marked = content_encoding.is_some_and(|value| {
+        value
+            .trim()
+            .eq_ignore_ascii_case(AES128GCM_CONTENT_ENCODING)
+    });
 
-        if is_marked {
-            self.open_marked(&body)
-        } else {
-            Ok(self.open_if_encrypted(body))
-        }
+    if !is_marked {
+        return Ok(try_open(&body).unwrap_or(body));
     }
+
+    if count == 0 {
+        return Err(format!(
+            "the answer is encrypted (Content-Encoding: {AES128GCM_CONTENT_ENCODING}) and the \
+             proxy has no network keys: POST /api/initialize with network_keys, or \
+             /api/network-keys/v1/set"
+        ));
+    }
+
+    try_open(&body).ok_or_else(|| {
+        format!(
+            "the answer is encrypted (Content-Encoding: {AES128GCM_CONTENT_ENCODING}) and none \
+             of the {count} network keys opens it"
+        )
+    })
 }
 
 /// The network key of the tests. The proxy's keys are shared by the tests which run at the same
@@ -145,13 +148,23 @@ impl NetworkKeys {
 #[cfg(test)]
 pub const TEST_NETWORK_KEY: [u8; SECURE_KEY_LEN] = [0x5a; SECURE_KEY_LEN];
 
-/// The proxy's network keys are [`TEST_NETWORK_KEY`] alone.
+/// The proxy's network keys are those of the tests: [`TEST_NETWORK_KEY`] the default one, under the
+/// id `test` - the control port takes it - and the pool [`super::TEST_POOL_NETWORK_KEYS`], which
+/// has it too. Every test installs all of them, so tests which run at the same time agree.
 #[cfg(test)]
 pub fn use_test_network_key() {
-    crate::app::APP_CTX
-        .secure
+    let secure = &crate::app::APP_CTX.secure;
+
+    secure
         .network_keys
-        .set(vec![Zeroizing::new(TEST_NETWORK_KEY)]);
+        .set(vec![("test".to_string(), Zeroizing::new(TEST_NETWORK_KEY))]);
+
+    secure.network_key_pool.set_all(
+        super::TEST_POOL_NETWORK_KEYS
+            .iter()
+            .map(|(id, key)| (id.to_string(), Zeroizing::new(*key)))
+            .collect(),
+    );
 }
 
 /// `plain` encrypted with `key`, the way a service of the standard encrypts its answer.
@@ -168,6 +181,11 @@ mod tests {
 
     fn key(byte: u8) -> SecureKey {
         Zeroizing::new([byte; SECURE_KEY_LEN])
+    }
+
+    /// The key of `byte`, under the id of it.
+    fn named(byte: u8) -> (String, SecureKey) {
+        (format!("key-{byte}"), key(byte))
     }
 
     fn base64_of(key: &SecureKey) -> String {
@@ -198,9 +216,10 @@ mod tests {
     #[test]
     fn the_vector_of_the_standard_opens() {
         let keys = NetworkKeys::new();
-        keys.set(vec![Zeroizing::new(core::array::from_fn(|index| {
-            index as u8
-        }))]);
+        keys.set(vec![(
+            "default".to_string(),
+            Zeroizing::new(core::array::from_fn(|index| index as u8)),
+        )]);
 
         let body = base64::engine::general_purpose::STANDARD
             .decode("oKGio6SlpqeoqaqrrK2urwAAEAAAd4lQdR25LBqmiaRlRbryiJTYDikv7OAMtydV1zSRPu4Fy70/BNOmc0q8RjUIqwznMD1/D9zqlMc=")
@@ -219,31 +238,28 @@ mod tests {
 
         assert_eq!(keys.try_open(&body), None);
 
-        keys.set(vec![key(1), key(2), key(3)]);
+        keys.set(vec![named(1), named(2), named(3)]);
         assert_eq!(keys.try_open(&body).unwrap(), b"hosts: {}\n");
         assert_eq!(keys.count(), 3);
 
-        // The id of a key is its place in the list: `0` is the current one.
-        assert!(keys.body_encryption_keys().get_by_id("0").is_some());
-        assert!(keys.body_encryption_keys().get_by_id("2").is_some());
-        assert!(keys.body_encryption_keys().get_by_id("3").is_none());
+        // A key is known by the id it was given with.
+        assert!(keys.body_encryption_keys().get_by_id("key-2").is_some());
+        assert!(keys.body_encryption_keys().get_by_id("key-4").is_none());
 
-        keys.set(vec![key(1), key(3)]);
+        keys.set(vec![named(1), named(3)]);
         assert_eq!(keys.try_open(&body), None);
     }
 
     #[test]
     fn plain_data_is_read_as_it_is() {
         let keys = NetworkKeys::new();
-        keys.set(vec![key(1)]);
+        keys.set(vec![named(1)]);
 
         let plain = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec();
-        assert_eq!(keys.open_if_encrypted(plain.clone()), plain);
         assert_eq!(keys.read(plain.clone(), None).unwrap(), plain);
         assert_eq!(keys.read(plain.clone(), Some("gzip")).unwrap(), plain);
 
         let body = encrypt_for_tests(&key(1), b"data");
-        assert_eq!(keys.open_if_encrypted(body.clone()), b"data");
         assert_eq!(keys.read(body, None).unwrap(), b"data");
     }
 
@@ -257,11 +273,11 @@ mod tests {
         assert!(err.contains("no network keys"), "{err}");
         assert!(err.contains("/api/initialize"), "{err}");
 
-        keys.set(vec![key(1), key(2)]);
+        keys.set(vec![named(1), named(2)]);
         let err = keys.read(body.clone(), Some(" AES128GCM ")).unwrap_err();
         assert!(err.contains("none of the 2 network keys"), "{err}");
 
-        keys.set(vec![key(1), key(5)]);
+        keys.set(vec![named(1), named(5)]);
         assert_eq!(keys.read(body, Some("aes128gcm")).unwrap(), b"data");
 
         let err = keys.read(b"plain".to_vec(), Some("aes128gcm")).unwrap_err();

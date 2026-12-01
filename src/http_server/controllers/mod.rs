@@ -8,6 +8,7 @@ pub mod initialize;
 pub mod ip_blocklist;
 pub mod logs;
 pub mod mcp_admin_mode;
+pub mod network_keys;
 pub mod private_keys;
 pub mod secure_settings;
 pub mod prometheus;

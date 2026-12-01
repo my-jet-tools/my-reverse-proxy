@@ -32,6 +32,9 @@ pub struct TransformedRequest {
     /// What the body held in memory takes of all request bodies held: given back once the
     /// upstream answered. Nothing for a body which is streamed, or for no body.
     pub held_body: BufferedBodyShare,
+    /// The key of a location with `network_key` the answer is encrypted with: the one which
+    /// opened the request body. `None`: the answer goes as it comes.
+    pub answer_key: Option<my_http_server::BodyEncryptionKey>,
 }
 
 /// The upstream request, in the only two shapes an upstream can take it.
@@ -217,6 +220,17 @@ impl HttpRequestBuilder {
         proxy_pass: &HttpProxyPass,
         location: &ProxyPassLocation,
     ) -> Result<TransformedRequest, ProxyPassError> {
+        // A location with `network_key` passes on only what it can decrypt and encrypt - a
+        // websocket's frames are neither.
+        if !location.config.network_keys.is_empty()
+            && (is_h2_websocket_connect(&self.parts)
+                || self.parts.headers.contains_key("sec-websocket-key"))
+        {
+            return Err(ProxyPassError::EncryptedLocation(
+                crate::encrypted_location::EncryptedLocationRefusal::websocket_refused(),
+            ));
+        }
+
         let client_uri = strip_location_path(&mut self.parts.uri, location);
 
         self.body_idle_timeout = proxy_pass.endpoint_info.timeouts.read_timeout;
@@ -262,13 +276,14 @@ impl HttpRequestBuilder {
         }
 
         if dest_http1.is_none() {
-            let (parts, body, held_body) = self.build_request(location, ip).await?;
+            let (parts, body, held_body, answer_key) = self.build_request(location, ip).await?;
 
             return Ok(TransformedRequest {
                 req_parts: parts.clone(),
                 request: body.into_transformed(parts),
                 web_socket_upgrade: None,
                 held_body,
+                answer_key,
             });
         }
 
@@ -278,7 +293,7 @@ impl HttpRequestBuilder {
             return self.http2_to_http1(location, ip).await;
         }
 
-        let (parts, body, held_body) = self.build_request(location, ip.clone()).await?;
+        let (parts, body, held_body, answer_key) = self.build_request(location, ip.clone()).await?;
 
         let mut web_socket_upgrade = None;
         // A handshake is never streamed (see build_request), so it is always the
@@ -313,6 +328,7 @@ impl HttpRequestBuilder {
 
             web_socket_upgrade,
             held_body,
+            answer_key,
         })
         //return Ok((location_index, ));
     }
@@ -396,6 +412,7 @@ impl HttpRequestBuilder {
         Ok(TransformedRequest {
             req_parts,
             request: TransformedRequestBody::Buffered(request),
+            answer_key: None,
             web_socket_upgrade: Some(WebSocketUpgrade::H2 {
                 upgrade_response,
                 on_upgrade,
@@ -506,6 +523,7 @@ impl HttpRequestBuilder {
         Ok(TransformedRequest {
             req_parts,
             request: TransformedRequestBody::Buffered(request),
+            answer_key: None,
             web_socket_upgrade: Some(WebSocketUpgrade::H2 {
                 upgrade_response,
                 on_upgrade,
@@ -515,10 +533,29 @@ impl HttpRequestBuilder {
     }
 
     async fn http2_to_http1(
-        self,
+        mut self,
         location: &ProxyPassLocation,
         ip: Option<String>,
     ) -> Result<TransformedRequest, ProxyPassError> {
+        let (bytes, held_body) = collect_client_body(
+            self.body,
+            self.body_idle_timeout,
+            self.body_limits,
+            &BUFFERED_REQUEST_BODIES,
+        )
+        .await?;
+
+        let req_parts = self.parts.clone();
+
+        let (bytes, answer_key) = open_body_for_location(
+            location,
+            &self.parts.method,
+            &mut self.parts.headers,
+            bytes,
+            ip.clone(),
+        )
+        .await?;
+
         let path_and_query = if let Some(path_and_query) = self.parts.uri.path_and_query() {
             path_and_query.as_str()
         } else {
@@ -552,16 +589,6 @@ impl HttpRequestBuilder {
             builder = builder.header(header.0, header.1);
         }
 
-        let (bytes, held_body) = collect_client_body(
-            self.body,
-            self.body_idle_timeout,
-            self.body_limits,
-            &BUFFERED_REQUEST_BODIES,
-        )
-        .await?;
-
-        let req_parts = self.parts.clone();
-
         let body_len = bytes.len();
         let body = into_full_body(bytes, location.config.id, ip.clone());
 
@@ -590,6 +617,7 @@ impl HttpRequestBuilder {
             request: TransformedRequestBody::Buffered(request),
             web_socket_upgrade: None,
             held_body,
+            answer_key,
         })
     }
 
@@ -640,13 +668,22 @@ impl HttpRequestBuilder {
     }
     */
 
-    /// The parts and the body of the upstream request - and what its body, when it is held in
-    /// memory, takes of all bodies held.
+    /// The parts and the body of the upstream request - what its body, when it is held in memory,
+    /// takes of all bodies held - and, for a location with `network_key`, the key the answer is
+    /// encrypted with.
     async fn build_request(
         self,
         location: &ProxyPassLocation,
         ip: Option<String>,
-    ) -> Result<(Parts, BuiltBody, BufferedBodyShare), ProxyPassError> {
+    ) -> Result<
+        (
+            Parts,
+            BuiltBody,
+            BufferedBodyShare,
+            Option<my_http_server::BodyEncryptionKey>,
+        ),
+        ProxyPassError,
+    > {
         use http_body_util::BodyExt;
 
         let compress = location.compress;
@@ -670,11 +707,13 @@ impl HttpRequestBuilder {
         // stream: the client's frames go out as they arrive and nothing is held in
         // memory, whatever the size of the upload. Ruled out when the body itself
         // has to be handled right here — gzip needs it whole, a websocket
-        // handshake is replayed from it — and when there is provably no body,
+        // handshake is replayed from it, `network_key` decrypts it whole — and when
+        // there is provably no body,
         // which keeps a bodyless request on the buffered path that still has
         // upstream failover.
         let stream_the_body = location.content_source.can_stream_request_body()
             && !compress
+            && location.config.network_keys.is_empty()
             && parts.headers.get("sec-websocket-key").is_none()
             && content_size != Some(0)
             && !hyper::body::Body::is_end_stream(&self.body);
@@ -721,6 +760,7 @@ impl HttpRequestBuilder {
                 parts,
                 BuiltBody::Streamed { body, content_size },
                 BUFFERED_REQUEST_BODIES.share(),
+                None,
             ));
         }
 
@@ -729,6 +769,15 @@ impl HttpRequestBuilder {
             self.body_idle_timeout,
             self.body_limits,
             &BUFFERED_REQUEST_BODIES,
+        )
+        .await?;
+
+        let (bytes, answer_key) = open_body_for_location(
+            location,
+            &parts.method,
+            &mut parts.headers,
+            bytes,
+            ip.clone(),
         )
         .await?;
 
@@ -778,7 +827,7 @@ impl HttpRequestBuilder {
                 ),
             );
         }
-        Ok((parts, body, held_body))
+        Ok((parts, body, held_body, answer_key))
     }
 
     /// `identity`: who the request is of.
@@ -940,6 +989,51 @@ fn apply_cf_ip_country(
 ///
 /// An empty body gets a `content-length` only if the client sent one: a request without a body
 /// is framed by having none.
+/// A location with `network_key`: the body held whole is opened - [`crate::encrypted_location`] -
+/// and `headers` say what the upstream gets, its `Content-Encoding` without `aes128gcm`; the key
+/// the answer is encrypted with comes back. A location without it: the body as it is, no key.
+async fn open_body_for_location(
+    location: &ProxyPassLocation,
+    method: &hyper::Method,
+    headers: &mut HeaderMap,
+    bytes: Bytes,
+    ip: Option<String>,
+) -> Result<(Bytes, Option<my_http_server::BodyEncryptionKey>), ProxyPassError> {
+    if location.config.network_keys.is_empty() {
+        return Ok((bytes, None));
+    }
+
+    let content_encoding =
+        crate::encrypted_location::header_values(headers, hyper::header::CONTENT_ENCODING);
+    let accept_encoding =
+        crate::encrypted_location::header_values(headers, hyper::header::ACCEPT_ENCODING);
+
+    let opened = crate::encrypted_location::open_request(
+        location.config.id,
+        ip,
+        &location.config.network_keys,
+        content_encoding.as_deref(),
+        accept_encoding.as_deref(),
+        Vec::from(bytes),
+    )
+    .await
+    .map_err(ProxyPassError::EncryptedLocation)?;
+
+    crate::encrypted_location::set_request_content_encoding(
+        headers,
+        opened.content_encoding.as_deref(),
+    );
+
+    // A `HEAD` is answered with no body: there is nothing to encrypt.
+    let answer_key = if method == hyper::Method::HEAD {
+        None
+    } else {
+        opened.answer_key
+    };
+
+    Ok((Bytes::from(opened.body), answer_key))
+}
+
 fn frame_whole_body(headers: &mut HeaderMap, body_len: usize) {
     // Every value of each: two `content-length`s are framing of their own.
     let had_content_length = headers.remove(CONTENT_LENGTH).is_some();

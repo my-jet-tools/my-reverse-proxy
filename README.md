@@ -347,9 +347,10 @@ Two keys, each 32 random bytes in base64 (`openssl rand -base64 32`), each with 
 
 - the **files key** encrypts the secure store on the proxy's disk and nothing else. The proxy writes it nowhere:
   it is given after every start and kept in memory until the process stops;
-- the **network keys** encrypt every packet of the standard: what the proxy reads from services, and the
-  encrypted calls to the control port. There may be several - one per service, an old and a new one while a key
-  is rotated - and each is tried until one opens the data. They are kept in the secure store.
+- the **network keys** encrypt every packet of the standard. They are one pool, by their ids, kept in the secure
+  store: the **default** ones given here encrypt the calls of the encrypted control API, and more are loaded by
+  id over that API ([network keys by id](#network-keys-by-id-and-locations)). Sources are read with every key
+  of the pool, and a location names any of them with `network_key:`.
 
 The keys go in plain text, so `POST /api/initialize` is taken only over the control unix socket
 (`global_settings.control_unix_socket`) or over TCP from the host's own loopback:
@@ -359,33 +360,97 @@ S=/var/run/my-reverse-proxy/control.sock
 curl --unix-socket $S http://localhost/api/initialize      # True / False
 curl --unix-socket $S -X POST http://localhost/api/initialize \
      -H 'Content-Type: application/json' \
-     -d '{"key": "<files key>", "network_keys": ["<network key>"]}'
+     -d '{"key": "<files key>", "network_keys": [{"id": "default", "key": "<network key>"}]}'
 ```
 
 | Answer | |
 |---|---|
 | `200 Created` | There was no store: it is created, encrypted with this key. |
 | `200 Initialized` | The store opened with this key - or it already was, with this same key. |
-| `400` | A key is not base64 of 32 bytes, `network_keys` is an empty list, or the body is not this JSON. |
+| `400` | A key is not base64 of 32 bytes, an id or a key is given twice, a key is in the pool under another id, `network_keys` is an empty list, or the body is not this JSON. |
 | `401 Invalid Key` | The store is there and this key does not open it, or the proxy is initialized with another key. |
 | `403` | The request came over the network, or through a proxy (`X-Forwarded-For`): the keys go over the control unix socket or the loopback. |
 | `500` | The store can not be read or written - the message names the file. |
 
-- `network_keys` is optional; given, it replaces the whole list the store has. The store is the check for the
-  files key: no hash of it is kept anywhere.
+- `network_keys` is optional: `{id, key}` each. Given, they are the default keys from now on, in place of the
+  default keys the pool had; the keys loaded by id stay. The store is the check for the files key: no hash of it
+  is kept anywhere. The keys of a store written before the keys had ids are the default keys `default`,
+  `default-2`, ... from the first initialize on.
 - The store is `~/.my-reverse-proxy-secure`, or the file `global_settings.secure_store_file` names. In a
   container, put it on a volume the proxy can write to.
 - **What is read with the network keys:** the answers of the urls of `real_time_configurations`, and every
   certificate, private key, CA and revocation list loaded from a source - a file, `http(s)://`, over ssh. An
   answer with `Content-Encoding: aes128gcm` has to open with one of the keys; anything else is decrypted if a
-  key opens it and read as it is if none does. The proxy asks with `Accept-Encoding: aes128gcm`.
+  key opens it and read as it is if none does. The proxy asks with `Accept-Encoding: aes128gcm`. Every key of
+  the pool is tried - the default ones and those loaded by id: whichever opens it, it is read.
 - **Encrypted calls to the control port:** body encryption is supported by FlUrl and my-http-server - how it
   works is in my-http-server's `docs/http-actions/encrypted-requests.md`. The control port decrypts with the
-  network keys, and a replayed body is refused.
+  default network keys alone, and a replayed body is refused.
 - **Until initialize** nothing encrypted can be read: a certificate or CA from an encrypted source is not
   loaded, so its endpoints cut their TLS handshakes, and an encrypted real-time answer is a failed read (what
   the url gave before stays). Right after initialize the urls are read and every certificate and CA which is
   not loaded is loaded from its source again.
+
+## Network keys by id and locations
+
+The network keys are one pool, by their ids: the default ones given with `/api/initialize`, and more loaded over
+the encrypted API of the control port - the calls encrypted with a default key, as the other calls of the store
+are (`bin/encrypted_call`):
+
+| Route (encrypted, `POST`) | Body | Answer |
+|---|---|---|
+| `/api/network-keys/v1/set` | `{"id": "orders-clients", "key": "<openssl rand -base64 32>"}` | `{id}`; `409` when the pool has this key under another id, or the id is of a default key |
+| `/api/network-keys/v1/generate` | `{id}` | `{id}`; `409` when the id has a key |
+| `/api/network-keys/v1/download` | `{id}` | `{id, key}`: the only answer which carries one; `404` when there is none |
+| `/api/network-keys/v1/delete` | `{id}` | `{id, deleted}`; `409` for a default key |
+| `/api/network-keys/v1/list` | `{}` | `{network_keys: [{id, default}]}` |
+
+A default key is neither replaced nor removed here: `/api/initialize` gives them. The pool is used three ways:
+
+- **the control API:** its calls are encrypted with a default key - only those open it;
+- **reading sources:** every key of the pool is tried - whichever opens an answer of ip-whitelister, a
+  real-time configuration or a certificate, it is read;
+- **proxy-pass:** a location names the ids it takes with `network_key:` - any key of the pool, a default one
+  too. It decrypts the request bodies it
+  passes on and encrypts the answers to them, the way TLS is terminated: the client encrypts as for a service on
+  my-http-server - FlUrl's `encrypted(&key)` - and the upstream gets and gives plain HTTP, with no key and no
+  code of its own.
+
+```yaml
+    locations:
+    - path: /api/
+      proxy_pass_to: http://orders:8080
+      network_key: orders-clients          # or a list while a key is rotated: [orders-2026-12, orders-2026-06]
+```
+
+| The request | What goes upstream | The answer |
+|---|---|---|
+| a body with `Content-Encoding: ...aes128gcm` | the body decrypted; `aes128gcm` off `Content-Encoding` (a `gzip` before it stays), its own `Content-Length` | encrypted with the key which opened the body: `Content-Encoding: ..., aes128gcm`, `Cache-Control: no-store` unless the upstream set one |
+| no body, `Accept-Encoding: aes128gcm` | as it came | encrypted with the first key of the location the store has |
+| no body | as it came | as it came |
+
+- A body which came plain is answered `415` (with `Accept-Encoding: aes128gcm`), one which no key of the
+  location opens - damaged, or encrypted with another key - `400`, a replay `403`: the sender's clock more than
+  10 s off the proxy's, or a body accepted already. These are my-http-server's own checks and texts
+  (`BodyEncryptionKeys::open_request_body`): a body is accepted and refused exactly as a service on it would
+  do it. All the keys share one replay guard, so a body is accepted once wherever it comes.
+- A location none of whose keys the store has - before initialize, or before the key is loaded - answers `503`
+  to what has to be decrypted or encrypted. The client is not told which key.
+- A key of the pool is kept under one id: the key which opened a body names the location's id. A body
+  encrypted with a key of another location does not open here.
+- Bodies are held whole both ways - the encryption is of one buffer: a request body within
+  `max_buffered_request_body` and `max_request_body` (`413` above them), an answer within
+  `max_buffered_request_body` (`502` above it). `Expect: 100-continue` is answered by the proxy, which takes
+  the body itself. An answer the upstream encrypted itself (`Content-Encoding: ...aes128gcm`), an empty one,
+  one to a `HEAD`, a `204` or a `304` goes as it is.
+- A WebSocket is not passed on (`400`): its frames are neither decrypted nor encrypted.
+- The settings are refused at load time on an `mcp` / `mcp-h2` location (its answers are streamed), a
+  `static`, `drop` or files location (no upstream gets a body), and on any location of a `type: tcp` or
+  `type: mcp` endpoint (no HTTP layer).
+- An upstream which itself takes only encrypted bodies (an action answering `415` to a plain one) is not put
+  behind such a location: give it no `network_key`, and its encrypted bodies pass through untouched.
+- The control port takes the default keys alone: a client with a key loaded by id calls the locations which
+  name it, and nothing of the proxy itself.
 
 ## Certificates provided at runtime
 

@@ -33,6 +33,7 @@ mod tcp_utils;
 mod scripts;
 mod secure;
 
+mod encrypted_location;
 mod error_templates;
 mod h1_proxy_server;
 mod h1_utils;

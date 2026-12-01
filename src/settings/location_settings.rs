@@ -100,6 +100,11 @@ pub struct LocationSettings {
     pub rate_limit: Option<String>,
     /// The requests of `rate_limit` a client may make at once. Absent: the number of the rate.
     pub rate_limit_burst: Option<u32>,
+    /// The network keys of the secure store, by their ids, this location decrypts the request
+    /// bodies it passes on with (`Content-Encoding: aes128gcm`, what FlUrl's `encrypted(&key)`
+    /// sends), and encrypts the answers to them with: one id, or several while a key is rotated.
+    /// See [`crate::encrypted_location`].
+    pub network_key: Option<NetworkKeySettings>,
     #[serde(flatten)]
     pub timeouts: TimeoutsSettings,
 }
@@ -134,5 +139,61 @@ impl LocationSettings {
 
     pub fn get_strip_path(&self) -> bool {
         self.strip_path.unwrap_or(false)
+    }
+
+    /// The ids `network_key` names, in its order, each once. None: the location passes bodies on
+    /// as they come.
+    pub fn get_network_keys(&self) -> Result<Vec<String>, String> {
+        let Some(network_key) = self.network_key.as_ref() else {
+            return Ok(Vec::new());
+        };
+
+        let ids: &[String] = match network_key {
+            NetworkKeySettings::Single(id) => std::slice::from_ref(id),
+            NetworkKeySettings::List(ids) => ids.as_slice(),
+        };
+
+        if ids.is_empty() {
+            return Err(
+                "network_key is an empty list: name the id of a network key, or leave it out"
+                    .to_string(),
+            );
+        }
+
+        let mut result: Vec<String> = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let id = crate::secure::check_network_key_id(id)
+                .map_err(|err| format!("network_key: {err}"))?;
+
+            if !result.iter().any(|known| known == id) {
+                result.push(id.to_string());
+            }
+        }
+
+        Ok(result)
+    }
+}
+
+/// `network_key:` of a location takes one id or a list of them.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum NetworkKeySettings {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl NetworkKeySettings {
+    /// The same ids, each with `apply` - the variables of the settings - applied to it.
+    pub fn map_ids(
+        self,
+        mut apply: impl FnMut(String) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        match self {
+            Self::Single(id) => Ok(Self::Single(apply(id)?)),
+            Self::List(ids) => Ok(Self::List(
+                ids.into_iter().map(apply).collect::<Result<_, _>>()?,
+            )),
+        }
     }
 }

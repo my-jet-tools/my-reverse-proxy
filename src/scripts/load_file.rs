@@ -23,8 +23,7 @@ pub async fn load_file(
 
     crate::app::APP_CTX
         .secure
-        .network_keys
-        .read(content, content_encoding.as_deref())
+        .read_source(content, content_encoding.as_deref())
         .map_err(|err| format!("{}: {err}", content_source.remote_resource_string.as_str()))
 }
 

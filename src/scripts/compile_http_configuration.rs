@@ -187,6 +187,19 @@ pub async fn compile_http_configuration(
             }
         }
 
+        // A location which can not decrypt what it gets, or encrypt what it answers, refuses
+        // `network_key` rather than passing the bodies on as they come: the operator expects them
+        // opened here.
+        if !proxy_pass_to.network_keys.is_empty() {
+            if let Some(reason) = network_key_has_no_meaning(http_type, &proxy_pass_to) {
+                return Err(format!(
+                    "Endpoint '{}', location '{}': 'network_key' has no meaning here - {}. Remove \
+                     'network_key'",
+                    listen_host, proxy_pass_to.path, reason
+                ));
+            }
+        }
+
         {
             locations.push(Arc::new(proxy_pass_to));
         }
@@ -301,6 +314,32 @@ fn sends_to_a_unix_socket(proxy_pass_to: &crate::configurations::ProxyPassToConf
             Some(rust_extensions::remote_endpoint::Scheme::UnixSocket)
         ),
         _ => false,
+    }
+}
+
+/// Why a location with `network_key` can not have it, if it can not: there is no HTTP layer to
+/// decrypt in, no upstream to pass a body on to, or answers which can not be held whole.
+fn network_key_has_no_meaning(
+    http_type: ListenHttpEndpointType,
+    location: &ProxyPassLocationConfig,
+) -> Option<&'static str> {
+    use crate::configurations::ProxyPassToConfig;
+
+    if matches!(http_type, ListenHttpEndpointType::Mcp) {
+        return Some(
+            "the endpoint is 'type: mcp', a raw bridge with no HTTP layer, so there is no body to \
+             decrypt",
+        );
+    }
+
+    match &location.proxy_pass_to {
+        ProxyPassToConfig::McpHttp1(_) | ProxyPassToConfig::McpHttp2(_) => {
+            Some("an mcp location streams its answers, and an answer is encrypted whole")
+        }
+        ProxyPassToConfig::Static(_) => Some("a static location answers by itself"),
+        ProxyPassToConfig::FilesPath(_) => Some("a files location answers by itself"),
+        ProxyPassToConfig::Drop => Some("a drop location closes the connection"),
+        _ => None,
     }
 }
 
@@ -797,5 +836,108 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A location with `network_key`, of the type and to the upstream given.
+    fn location_with_network_key(
+        location_type: &str,
+        proxy_pass_to: &str,
+        network_key: &str,
+    ) -> String {
+        format!(
+            "- path: /api/\n  type: {location_type}\n  proxy_pass_to: '{proxy_pass_to}'\n  network_key: {network_key}\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn network_key_is_taken_by_a_location_which_passes_bodies_on() {
+        for (endpoint_type, location_type, proxy_pass_to) in [
+            ("http", "http", "http://127.0.0.1:8000"),
+            ("http", "http2", "http://127.0.0.1:8000"),
+            ("http2", "http", "https://127.0.0.1:8000"),
+            ("http2", "http2", "gateway:gw->http://127.0.0.1:8000"),
+            (
+                "http",
+                "http",
+                "ssh:user@127.0.0.1:22->http://127.0.0.1:8000",
+            ),
+        ] {
+            let location = location_with_network_key(location_type, proxy_pass_to, "orders");
+
+            let endpoint_info = compile_locations(endpoint_type, &location)
+                .await
+                .unwrap_or_else(|err| panic!("{endpoint_type}: {location}: {err}"));
+
+            assert_eq!(endpoint_info.locations[0].network_keys, ["orders"]);
+        }
+
+        // Several ids, in their order, each once; whitespace around an id is not part of it.
+        let endpoint_info = compile_locations(
+            "http",
+            &location_with_network_key("http", "http://127.0.0.1:8000", "[' new ', old, new]"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(endpoint_info.locations[0].network_keys, ["new", "old"]);
+
+        // Not set: bodies go on as they come.
+        let endpoint_info = compile_locations(
+            "http",
+            "- path: /api/\n  proxy_pass_to: 'http://127.0.0.1:8000'\n",
+        )
+        .await
+        .unwrap();
+        assert!(endpoint_info.locations[0].network_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_key_is_refused_where_there_is_nothing_to_decrypt() {
+        for (endpoint_type, location) in [
+            (
+                "http",
+                location_with_network_key("mcp", "http://127.0.0.1:8000/mcp", "orders"),
+            ),
+            (
+                "http2",
+                location_with_network_key("mcp-h2", "http://127.0.0.1:8000/mcp", "orders"),
+            ),
+            (
+                "http",
+                "- path: /api/\n  type: static\n  network_key: orders\n".to_string(),
+            ),
+            (
+                "http",
+                "- path: /api/\n  type: drop\n  network_key: orders\n".to_string(),
+            ),
+            (
+                "http2",
+                "- path: /api/\n  proxy_pass_to: '/srv/www'\n  network_key: orders\n".to_string(),
+            ),
+            // A byte bridge: no HTTP layer at all.
+            (
+                "mcp",
+                location_with_network_key("http", "http://127.0.0.1:8000", "orders"),
+            ),
+        ] {
+            let Err(err) = compile_locations(endpoint_type, &location).await else {
+                panic!("{endpoint_type}: {location}: network_key is accepted");
+            };
+
+            assert!(
+                err.contains("'network_key' has no meaning here"),
+                "{endpoint_type}: {location}: {err}"
+            );
+        }
+
+        // An id which is no id, and a list of none.
+        for network_key in ["''", "[]", "\"a\\tb\""] {
+            let location = location_with_network_key("http", "http://127.0.0.1:8000", network_key);
+
+            let Err(err) = compile_locations("http", &location).await else {
+                panic!("{location}: network_key is accepted");
+            };
+
+            assert!(err.contains("network_key"), "{location}: {err}");
+        }
     }
 }

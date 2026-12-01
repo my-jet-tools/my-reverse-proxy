@@ -28,24 +28,24 @@ const BIG_FRAME: usize = 64 * 1024;
 
 /// A request as the h2 upstream got it.
 #[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    target: String,
-    headers: http::HeaderMap,
-    body: Vec<u8>,
+pub(super) struct Seen {
+    pub(super) method: String,
+    pub(super) target: String,
+    pub(super) headers: http::HeaderMap,
+    pub(super) body: Vec<u8>,
 }
 
 /// An h2c upstream. `/sse` sends one event, waits for [`H2Upstream::release`], sends another;
 /// `/big` sends [`BIG_FRAMES`] frames; anything else answers the request body - or the target
 /// when there is none - with its length.
-struct H2Upstream {
-    port: u16,
+pub(super) struct H2Upstream {
+    pub(super) port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
     release: Arc<Notify>,
 }
 
 impl H2Upstream {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -82,12 +82,12 @@ impl H2Upstream {
         }
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(super) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 }
 
-async fn answer(
+pub(super) async fn answer(
     request: hyper::Request<hyper::body::Incoming>,
     seen: Arc<Mutex<Vec<Seen>>>,
     release: Arc<Notify>,
@@ -171,14 +171,14 @@ async fn start_proxy(upstream_port: u16) -> u16 {
     .await
 }
 
-struct Response {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
+pub(super) struct Response {
+    pub(super) status: u16,
+    pub(super) head: String,
+    pub(super) body: Vec<u8>,
 }
 
 impl Response {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.head.lines().find_map(|line| {
             let (header, value) = line.split_once(':')?;
             header.eq_ignore_ascii_case(name).then(|| value.trim())
@@ -187,14 +187,14 @@ impl Response {
 }
 
 /// A raw h1 client: it sends what it is given and reads responses framed either way.
-struct Client {
+pub(super) struct Client {
     stream: TcpStream,
     port: u16,
     received: Vec<u8>,
 }
 
 impl Client {
-    async fn connect(port: u16) -> Self {
+    pub(super) async fn connect(port: u16) -> Self {
         Self {
             stream: TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
             port,
@@ -203,7 +203,7 @@ impl Client {
     }
 
     /// `headers`: more header lines, each one with its `\r\n`.
-    async fn send_head(&mut self, method: &str, target: &str, headers: &str) {
+    pub(super) async fn send_head(&mut self, method: &str, target: &str, headers: &str) {
         let head = format!(
             "{method} {target} HTTP/1.1\r\nHost: localhost:{}\r\n{headers}\r\n",
             self.port
@@ -211,11 +211,11 @@ impl Client {
         self.send(head.as_bytes()).await;
     }
 
-    async fn send(&mut self, bytes: &[u8]) {
+    pub(super) async fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).await.unwrap();
     }
 
-    async fn get(&mut self, target: &str) -> Response {
+    pub(super) async fn get(&mut self, target: &str) -> Response {
         self.send_head("GET", target, "").await;
         self.read_response().await
     }
@@ -244,7 +244,7 @@ impl Client {
         }
     }
 
-    async fn read_head(&mut self) -> (u16, String) {
+    pub(super) async fn read_head(&mut self) -> (u16, String) {
         self.wait_for(b"\r\n\r\n").await;
 
         let end = find(&self.received, b"\r\n\r\n").unwrap() + 4;
@@ -254,7 +254,7 @@ impl Client {
         (status, head)
     }
 
-    async fn read_response(&mut self) -> Response {
+    pub(super) async fn read_response(&mut self) -> Response {
         let (status, head) = self.read_head().await;
         let mut response = Response {
             status,

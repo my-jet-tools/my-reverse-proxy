@@ -284,6 +284,81 @@ async fn the_private_keys_are_read_and_installed_encrypted_only() {
     }
 }
 
+/// The pool of network keys over the encrypted API: only an encrypted call is taken, it is
+/// answered encrypted with its key, and a key given is never repeated. The store of the tests is
+/// never opened: what needs it is refused for that.
+#[tokio::test]
+async fn the_network_keys_are_listed_and_set_encrypted_only() {
+    use my_http_server::{EncryptedBody, HttpBodyEncryptionKey};
+    use rust_extensions::date_time::DateTimeAsMicroseconds;
+
+    crate::secure::use_test_network_key();
+    let key = HttpBodyEncryptionKey::from_bytes(&crate::secure::TEST_NETWORK_KEY).unwrap();
+
+    let port = start_control_port().await;
+    let headers = "Content-Encoding: aes128gcm\r\n";
+
+    let encrypted = |json: &str| {
+        EncryptedBody {
+            salt: EncryptedBody::random_salt(),
+            timestamp: DateTimeAsMicroseconds::now(),
+            body: json.as_bytes().to_vec(),
+        }
+        .encrypt(&key)
+    };
+
+    // The list, answered encrypted with the key of the call: the ids, never a key.
+    let response = post_bytes(port, "/api/network-keys/v1/list", headers, &encrypted("{}")).await;
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let answer = key.decrypt(&response.body).unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert!(answer["network_keys"].is_array(), "{answer}");
+
+    // A key which is base64 of 32 bytes reaches the store, which is not open in the tests.
+    let call = r#"{"id": "orders", "key": "ERERERERERERERERERERERERERERERERERERERERERE="}"#;
+    let response = post_bytes(port, "/api/network-keys/v1/set", headers, &encrypted(call)).await;
+    assert_eq!(
+        response.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+
+    for route in [
+        "/api/network-keys/v1/generate",
+        "/api/network-keys/v1/download",
+        "/api/network-keys/v1/delete",
+    ] {
+        let response = post_bytes(port, route, headers, &encrypted(r#"{"id": "orders"}"#)).await;
+        assert_eq!(response.status, 503, "{route}");
+    }
+
+    // A key which is not one is refused for what it is - and not repeated.
+    let call = r#"{"id": "orders", "key": "c2VjcmV0LWJ1dC1zaG9ydA=="}"#;
+    let response = post_bytes(port, "/api/network-keys/v1/set", headers, &encrypted(call)).await;
+    assert_eq!(response.status, 400);
+    let text = String::from_utf8_lossy(&response.body);
+    assert!(!text.contains("c2VjcmV0LWJ1dC1zaG9ydA"), "{text}");
+    assert!(text.contains("openssl rand -base64 32"), "{text}");
+
+    // In plain text: refused, whatever it says.
+    for route in [
+        "/api/network-keys/v1/set",
+        "/api/network-keys/v1/generate",
+        "/api/network-keys/v1/download",
+        "/api/network-keys/v1/delete",
+        "/api/network-keys/v1/list",
+    ] {
+        let response = post(port, route, "", r#"{"id": "orders"}"#).await;
+        assert_eq!(response.status, 415, "{route}");
+    }
+}
+
 /// One POST with a JSON body on a connection of its own; the response is read up to the close.
 /// `headers` are more header lines, each ended with `\r\n`.
 async fn post(port: u16, target: &str, headers: &str, body: &str) -> Response {

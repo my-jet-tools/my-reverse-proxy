@@ -55,6 +55,9 @@ mod slow_client_tests;
 mod h1_to_h2_upstream_tests;
 
 #[cfg(test)]
+mod network_key_tests;
+
+#[cfg(test)]
 mod plain_http_tests;
 
 #[cfg(all(test, unix))]

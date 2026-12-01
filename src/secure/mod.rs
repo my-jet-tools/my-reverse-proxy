@@ -24,5 +24,8 @@ pub use authorized_keys::*;
 mod gateway_connections;
 pub use gateway_connections::*;
 
+mod network_key_pool;
+pub use network_key_pool::*;
+
 #[cfg(test)]
 mod reading_tests;

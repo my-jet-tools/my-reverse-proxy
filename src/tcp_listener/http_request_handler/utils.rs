@@ -401,6 +401,9 @@ pub fn generate_tech_page(
                 )
                 .unwrap()
         }
+        // A location with `network_key` answers its refusals as my-http-server does: plain text,
+        // which the client - an API client, not a browser - can read.
+        ProxyPassError::EncryptedLocation(refusal) => refusal.hyper_response(),
         ProxyPassError::ProxyToHostNotAllowed => hyper::Response::builder()
             .status(hyper::StatusCode::FORBIDDEN)
             .body(

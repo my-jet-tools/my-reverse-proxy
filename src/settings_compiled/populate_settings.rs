@@ -735,6 +735,10 @@ fn compile_locations(
             strip_path: location.strip_path,
             rate_limit: variables.apply_variables_opt(location.rate_limit)?,
             rate_limit_burst: location.rate_limit_burst,
+            network_key: location
+                .network_key
+                .map(|network_key| network_key.map_ids(|id| variables.apply_variables(id)))
+                .transpose()?,
             timeouts: location.timeouts,
         });
     }

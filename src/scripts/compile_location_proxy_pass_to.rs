@@ -184,7 +184,11 @@ pub async fn compile_location_proxy_pass_to(
         None => None,
     };
 
-    let result = ProxyPassLocationConfig::new(
+    let network_keys = location_settings
+        .get_network_keys()
+        .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?;
+
+    let mut result = ProxyPassLocationConfig::new(
         path,
         location_settings,
         proxy_pass_to,
@@ -193,6 +197,8 @@ pub async fn compile_location_proxy_pass_to(
         whitelisted_country,
         rate_limit,
     );
+
+    result.network_keys = network_keys;
 
     Ok(result)
 }

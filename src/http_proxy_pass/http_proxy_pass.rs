@@ -420,6 +420,35 @@ impl HttpProxyPass {
             &connection_ip,
         );
 
+        // A location with `network_key` answers an encrypted request encrypted, with the key which
+        // opened it: the body is taken whole first, so a failure is still an error page.
+        if let Some(key) = request.answer_key.as_ref() {
+            response = match crate::encrypted_location::encrypt_hyper_answer(
+                response,
+                key,
+                request.req_parts.method == hyper::Method::HEAD,
+                self.endpoint_info.timeouts.read_timeout,
+                self.endpoint_info.buffered_body_limits.max_body,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(reason) => {
+                    crate::app::APP_CTX.proxy_logs.write_returned_5xx(
+                        endpoint,
+                        Some(location_index.id),
+                        ip,
+                        502,
+                        format!(
+                            "the answer of the upstream is not encrypted for network_key: {reason}"
+                        ),
+                    );
+                    crate::encrypted_location::EncryptedLocationRefusal::answer_not_encrypted()
+                        .hyper_response()
+                }
+            };
+        }
+
         Ok(Ok(response))
     }
 

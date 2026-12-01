@@ -7,6 +7,11 @@ use super::*;
 
 /// The secure side of the proxy: whether it is initialized, the store it opened, the network keys
 /// and the private keys. See docs/secure-parameters.md.
+///
+/// The network keys are one pool, by their ids ([`NetworkKeyPool`]): the default ones given with
+/// `/api/initialize` - the encrypted calls of the control port take them alone ([`NetworkKeys`]) -
+/// and the ones loaded over the encrypted API. Sources are read with all of them, and a location
+/// names any of them with `network_key:`.
 pub struct SecureState {
     /// Held by whatever writes the store - an initialize, a private key installed or removed - one
     /// at a time.
@@ -19,6 +24,10 @@ pub struct SecureState {
     /// The public keys of the store the gateway server lets in. An `Arc` of its own: the server
     /// looks at them at every handshake.
     pub gateway_authorized_keys: Arc<AuthorizedKeys>,
+    /// The pool of network keys, the default ones too: sources are read with them, and a location
+    /// with `network_key:` decrypts the request bodies it passes on with them. Read at every such
+    /// read and request.
+    pub network_key_pool: Arc<NetworkKeyPool>,
 }
 
 /// The store `POST /api/initialize` opened, and the files key it opened it with: kept in memory
@@ -94,7 +103,24 @@ impl SecureState {
             network_keys: NetworkKeys::new(),
             private_keys: Arc::new(PrivateKeys::new()),
             gateway_authorized_keys: Arc::new(AuthorizedKeys::new()),
+            network_key_pool: Arc::new(NetworkKeyPool::new()),
         }
+    }
+
+    /// What a source gave - a file, an answer with `content_encoding` - read with every key of the
+    /// pool of network keys: the default ones of `/api/initialize` and those loaded by id. Whichever
+    /// key opens it, it is read; see [`read_source`].
+    pub fn read_source(
+        &self,
+        body: Vec<u8>,
+        content_encoding: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        read_source(
+            body,
+            content_encoding,
+            self.network_key_pool.count(),
+            |body| self.network_key_pool.try_open(body),
+        )
     }
 
     /// Whether `POST /api/initialize` has succeeded since the proxy started.
@@ -103,16 +129,17 @@ impl SecureState {
     }
 
     /// `POST /api/initialize`: opens the store at `store_file` with `key` - or creates it, if
-    /// there is none - and takes its network keys. `network_keys`, when given, replaces the whole
-    /// list the store has.
+    /// there is none - and takes its network keys. `network_keys`, when given, are the default
+    /// keys from now on - `{id, key}` each - in place of the default keys the pool had (and of a
+    /// key of the pool under one of their ids); the keys loaded by id stay.
     ///
     /// Once initialized, the store stays where it was opened: the same key answers `Initialized`
-    /// (and may change the network keys), any other is `InvalidKey`.
+    /// (and may change the default keys), any other is `InvalidKey`.
     pub async fn initialize(
         &self,
         store_file: &str,
         key: &str,
-        network_keys: Option<&[String]>,
+        network_keys: Option<&[GivenNetworkKey]>,
     ) -> Result<InitializeOutcome, InitializeError> {
         let files_key = parse_secure_key(key, "key").map_err(InitializeError::BadRequest)?;
 
@@ -131,12 +158,14 @@ impl SecureState {
             if let Some(network_keys) = network_keys {
                 // Everything else the store holds stays as it is.
                 let mut model = opened.model.lock().clone();
-                model.network_keys = to_bytes(&network_keys);
+                take_default_network_keys(&mut model, &network_keys)?;
+                let pool = network_key_pool_of(&opened.path, &model.network_key_pool)
+                    .map_err(InitializeError::Failed)?;
                 write_store(opened.path.clone(), files_key, model.clone())
                     .await
                     .map_err(InitializeError::Failed)?;
                 *opened.model.lock() = model;
-                self.network_keys.set(network_keys);
+                self.set_network_keys(pool);
             }
 
             return Ok(InitializeOutcome::Initialized);
@@ -158,18 +187,22 @@ impl SecureState {
         let (outcome, model) = match lookup {
             SecureStoreLookup::WrongKey => return Err(InitializeError::InvalidKey),
             SecureStoreLookup::Missing => {
-                let model = SecureStoreModel {
-                    network_keys: to_bytes(network_keys.as_deref().unwrap_or_default()),
-                    ..Default::default()
-                };
+                let mut model = SecureStoreModel::default();
+                if let Some(network_keys) = network_keys.as_ref() {
+                    take_default_network_keys(&mut model, network_keys)?;
+                }
                 write_store(path.clone(), files_key.clone(), model.clone())
                     .await
                     .map_err(InitializeError::Failed)?;
                 (InitializeOutcome::Created, model)
             }
             SecureStoreLookup::Opened(mut model) => {
+                let mut changed = move_keys_without_ids_into_the_pool(&mut model);
                 if let Some(network_keys) = network_keys.as_ref() {
-                    model.network_keys = to_bytes(network_keys);
+                    take_default_network_keys(&mut model, network_keys)?;
+                    changed = true;
+                }
+                if changed {
                     write_store(path.clone(), files_key.clone(), model.clone())
                         .await
                         .map_err(InitializeError::Failed)?;
@@ -178,13 +211,14 @@ impl SecureState {
             }
         };
 
-        let network_keys = from_bytes(&path, &model.network_keys)?;
+        let pool =
+            network_key_pool_of(&path, &model.network_key_pool).map_err(InitializeError::Failed)?;
         let private_keys =
             private_keys_of(&path, &model.private_keys).map_err(InitializeError::Failed)?;
         let authorized_keys = authorized_keys_of(&path, &model.gateway_authorized_keys)
             .map_err(InitializeError::Failed)?;
 
-        self.network_keys.set(network_keys);
+        self.set_network_keys(pool);
         self.private_keys.set_all(private_keys);
         self.gateway_authorized_keys.set_all(authorized_keys);
         self.opened.store(Some(Arc::new(OpenedStore {
@@ -194,6 +228,20 @@ impl SecureState {
         })));
 
         Ok(outcome)
+    }
+
+    /// The keys of the pool in memory: all of them for reading and the locations, the default ones
+    /// for the control port.
+    fn set_network_keys(&self, pool: Vec<PoolKey>) {
+        let defaults = pool
+            .iter()
+            .filter(|key| key.is_default)
+            .map(|key| (key.id.clone(), key.key.clone()))
+            .collect();
+
+        self.network_keys.set(defaults);
+        self.network_key_pool
+            .set_all(pool.into_iter().map(|key| (key.id, key.key)).collect());
     }
 
     /// Installs `key` under `id` - in place of the key the id had, if it had one - and writes the
@@ -246,6 +294,118 @@ impl SecureState {
             Ok(model.private_keys.len() != before)
         })
         .await
+    }
+
+    /// Installs `key` in the pool under `id` - in place of the key the id had, if it had one - and
+    /// writes the store. Sources are read with it, and the locations which name `id` decrypt with
+    /// it, from the next request on.
+    ///
+    /// A default key - given with `/api/initialize` - is not replaced here, and a key the pool has
+    /// under another id is refused: a key is kept under one id, the one a location names.
+    pub async fn set_network_key(&self, id: &str, key: SecureKey) -> Result<(), SecureStoreError> {
+        self.change_store(|model| {
+            if model
+                .network_key_pool
+                .iter()
+                .any(|itm| itm.id == id && itm.is_default)
+            {
+                return Err(default_key_is_given_with_initialize(id));
+            }
+
+            if let Some(other) = model
+                .network_key_pool
+                .iter()
+                .find(|itm| itm.id != id && same_stored_key(&itm.key, &key))
+            {
+                return Err(SecureStoreError::Conflict(format!(
+                    "This key is in the store already, as the network key '{}': a key is kept under one id",
+                    other.id
+                )));
+            }
+
+            model.network_key_pool.retain(|itm| itm.id != id);
+            model.network_key_pool.push(StoredNetworkKey {
+                id: id.to_string(),
+                key: key.to_vec(),
+                is_default: false,
+            });
+            model.network_key_pool.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(true)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// A new random key in the pool under `id`, and the store written. An id which has a key is
+    /// refused: the clients which encrypt with that key would be cut off.
+    pub async fn generate_network_key(&self, id: &str) -> Result<(), SecureStoreError> {
+        let key = generate_secure_key();
+
+        self.change_store(|model| {
+            if model.network_key_pool.iter().any(|itm| itm.id == id) {
+                return Err(SecureStoreError::Conflict(format!(
+                    "There is a network key '{id}' already: delete it first, or take another id"
+                )));
+            }
+
+            model.network_key_pool.push(StoredNetworkKey {
+                id: id.to_string(),
+                key: key.to_vec(),
+                is_default: false,
+            });
+            model.network_key_pool.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(true)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Removes the key `id` from the pool and writes the store. `false`: there was no such key, and
+    /// nothing is written. A default key is not removed here: `/api/initialize` gives them.
+    pub async fn delete_network_key(&self, id: &str) -> Result<bool, SecureStoreError> {
+        self.change_store(|model| {
+            if model
+                .network_key_pool
+                .iter()
+                .any(|itm| itm.id == id && itm.is_default)
+            {
+                return Err(default_key_is_given_with_initialize(id));
+            }
+
+            let before = model.network_key_pool.len();
+            model.network_key_pool.retain(|itm| itm.id != id);
+            Ok(model.network_key_pool.len() != before)
+        })
+        .await
+    }
+
+    /// The keys of the pool - their ids, and whether each is a default one - in order: none before
+    /// initialize.
+    pub fn network_key_list(&self) -> Vec<(String, bool)> {
+        match self.opened.load().as_ref() {
+            Some(opened) => opened
+                .model
+                .lock()
+                .network_key_pool
+                .iter()
+                .map(|itm| (itm.id.clone(), itm.is_default))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The key `id` of the pool, as standard base64 - what a client is configured with. `None`:
+    /// the pool has no such key, or the store is not opened.
+    pub fn network_key_base64(&self, id: &str) -> Option<zeroize::Zeroizing<String>> {
+        use base64::Engine;
+
+        let opened = self.opened.load_full()?;
+        let model = opened.model.lock();
+        let stored = model.network_key_pool.iter().find(|itm| itm.id == id)?;
+
+        Some(zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(&stored.key),
+        ))
     }
 
     /// The connections to gateways of the store, by their ids in order: none before initialize.
@@ -418,6 +578,8 @@ impl SecureState {
             private_keys_of(&opened.path, &model.private_keys).map_err(SecureStoreError::Failed)?;
         let authorized_keys = authorized_keys_of(&opened.path, &model.gateway_authorized_keys)
             .map_err(SecureStoreError::Failed)?;
+        let pool = network_key_pool_of(&opened.path, &model.network_key_pool)
+            .map_err(SecureStoreError::Failed)?;
 
         write_store(opened.path.clone(), opened.files_key.clone(), model.clone())
             .await
@@ -426,6 +588,7 @@ impl SecureState {
         *opened.model.lock() = model;
         self.private_keys.set_all(private_keys);
         self.gateway_authorized_keys.set_all(authorized_keys);
+        self.set_network_keys(pool);
 
         Ok(true)
     }
@@ -481,9 +644,136 @@ fn authorized_keys_of(
         .collect()
 }
 
-/// `network_keys` of the request: at least one, each base64 of 32 bytes. A key given twice is
-/// kept once, where it is first.
-fn parse_network_keys(list: &[String]) -> Result<Vec<SecureKey>, InitializeError> {
+/// A key of the pool, read from the store.
+struct PoolKey {
+    id: String,
+    key: SecureKey,
+    is_default: bool,
+}
+
+/// The keys of the pool of the store, by their ids.
+fn network_key_pool_of(path: &str, keys: &[StoredNetworkKey]) -> Result<Vec<PoolKey>, String> {
+    keys.iter()
+        .map(|itm| {
+            let bytes: [u8; SECURE_KEY_LEN] = itm.key.as_slice().try_into().map_err(|_| {
+                format!(
+                    "the secure store {path} has a network key '{}' of {} bytes",
+                    itm.id,
+                    itm.key.len()
+                )
+            })?;
+            Ok(PoolKey {
+                id: itm.id.clone(),
+                key: zeroize::Zeroizing::new(bytes),
+                is_default: itm.is_default,
+            })
+        })
+        .collect()
+}
+
+/// `network_keys` of `/api/initialize` - checked - as the default keys of the pool: in place of
+/// the default keys it had, and of a key under one of their ids. A key the pool keeps under
+/// another id is refused: a key is kept under one id. Nothing is written here.
+fn take_default_network_keys(
+    model: &mut SecureStoreModel,
+    given: &[(String, SecureKey)],
+) -> Result<(), InitializeError> {
+    model
+        .network_key_pool
+        .retain(|itm| !itm.is_default && !given.iter().any(|(id, _)| *id == itm.id));
+
+    if let Some(other) = model
+        .network_key_pool
+        .iter()
+        .find(|itm| given.iter().any(|(_, key)| same_stored_key(&itm.key, key)))
+    {
+        return Err(InitializeError::BadRequest(format!(
+            "network_keys: a key given is in the store already, as the network key '{}' - a key is kept under one id",
+            other.id
+        )));
+    }
+
+    model
+        .network_key_pool
+        .extend(given.iter().map(|(id, key)| StoredNetworkKey {
+            id: id.clone(),
+            key: key.to_vec(),
+            is_default: true,
+        }));
+    model.network_key_pool.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // A store written before the keys had ids: its keys are replaced as well.
+    model.network_keys.clear();
+
+    Ok(())
+}
+
+/// The network keys of a store written before the keys had ids: moved into the pool as default
+/// keys - `default`, `default-2`, ... - skipping an id or a key the pool has already. `true`: the
+/// model changed, and is to be written.
+fn move_keys_without_ids_into_the_pool(model: &mut SecureStoreModel) -> bool {
+    if model.network_keys.is_empty() {
+        return false;
+    }
+
+    for (index, key) in std::mem::take(&mut model.network_keys)
+        .into_iter()
+        .enumerate()
+    {
+        let id = match index {
+            0 => "default".to_string(),
+            index => format!("default-{}", index + 1),
+        };
+
+        if model
+            .network_key_pool
+            .iter()
+            .any(|itm| itm.id == id || itm.key == key)
+        {
+            continue;
+        }
+
+        model.network_key_pool.push(StoredNetworkKey {
+            id,
+            key,
+            is_default: true,
+        });
+    }
+
+    model.network_key_pool.sort_by(|a, b| a.id.cmp(&b.id));
+    true
+}
+
+/// A default key is given with `/api/initialize`: the API of the pool neither replaces nor removes
+/// one.
+fn default_key_is_given_with_initialize(id: &str) -> SecureStoreError {
+    SecureStoreError::Conflict(format!(
+        "'{id}' is a default network key: the default keys are given with POST /api/initialize"
+    ))
+}
+
+/// Whether the bytes the store keeps are `key`.
+fn same_stored_key(stored: &[u8], key: &SecureKey) -> bool {
+    match <&[u8; SECURE_KEY_LEN]>::try_from(stored) {
+        Ok(stored) => same_secure_key(stored, key),
+        Err(_) => false,
+    }
+}
+
+/// A new key of 32 random bytes, out of the random source of the operating system.
+fn generate_secure_key() -> SecureKey {
+    use rand_core::RngCore;
+
+    let mut key = zeroize::Zeroizing::new([0u8; SECURE_KEY_LEN]);
+    rand_core::OsRng.fill_bytes(&mut *key);
+    key
+}
+
+/// `network_keys` of the request: at least one, each `{id, key}` - an id of the rules of the pool,
+/// given once, and a key of base64 of 32 bytes, given once.
+fn parse_network_keys(
+    list: &[GivenNetworkKey],
+) -> Result<Vec<(String, SecureKey)>, InitializeError> {
     if list.is_empty() {
         return Err(InitializeError::BadRequest(
             "network_keys is an empty list: leave it out to keep the network keys the store has"
@@ -491,36 +781,34 @@ fn parse_network_keys(list: &[String]) -> Result<Vec<SecureKey>, InitializeError
         ));
     }
 
-    let mut result: Vec<SecureKey> = Vec::with_capacity(list.len());
+    let mut result: Vec<(String, SecureKey)> = Vec::with_capacity(list.len());
 
-    for (index, text) in list.iter().enumerate() {
-        let key = parse_secure_key(text, &format!("network_keys[{index}]"))
+    for (index, given) in list.iter().enumerate() {
+        let id = check_network_key_id(&given.id)
+            .map_err(|err| InitializeError::BadRequest(format!("network_keys[{index}]: {err}")))?;
+
+        let key = parse_secure_key(&given.key, &format!("network_keys[{index}].key"))
             .map_err(InitializeError::BadRequest)?;
 
-        if !result.iter().any(|known| same_secure_key(known, &key)) {
-            result.push(key);
+        if result.iter().any(|(known, _)| known == id) {
+            return Err(InitializeError::BadRequest(format!(
+                "network_keys[{index}]: the id '{id}' is given twice"
+            )));
         }
+
+        if let Some((other, _)) = result
+            .iter()
+            .find(|(_, known)| same_secure_key(known, &key))
+        {
+            return Err(InitializeError::BadRequest(format!(
+                "network_keys[{index}]: the key of '{other}' is given again - a key is kept under one id"
+            )));
+        }
+
+        result.push((id.to_string(), key));
     }
 
     Ok(result)
-}
-
-fn to_bytes(keys: &[SecureKey]) -> Vec<Vec<u8>> {
-    keys.iter().map(|key| key.to_vec()).collect()
-}
-
-fn from_bytes(path: &str, keys: &[Vec<u8>]) -> Result<Vec<SecureKey>, InitializeError> {
-    keys.iter()
-        .map(|bytes| {
-            let key: [u8; SECURE_KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
-                InitializeError::Failed(format!(
-                    "the secure store {path} has a network key of {} bytes",
-                    bytes.len()
-                ))
-            })?;
-            Ok(zeroize::Zeroizing::new(key))
-        })
-        .collect()
 }
 
 async fn write_store(
@@ -541,6 +829,14 @@ mod tests {
 
     fn text(byte: u8) -> String {
         base64::engine::general_purpose::STANDARD.encode([byte; SECURE_KEY_LEN])
+    }
+
+    /// The network key of `byte`, as `/api/initialize` takes it: under the id `key-<byte>`.
+    fn given(byte: u8) -> GivenNetworkKey {
+        GivenNetworkKey {
+            id: format!("key-{byte}"),
+            key: text(byte),
+        }
     }
 
     fn temporary_path(name: &str) -> String {
@@ -568,7 +864,7 @@ mod tests {
         assert!(!state.is_initialized());
 
         let outcome = state
-            .initialize(&path, &text(1), Some(&[text(10), text(11)]))
+            .initialize(&path, &text(1), Some(&[given(10), given(11)]))
             .await
             .unwrap();
         assert_eq!(outcome, InitializeOutcome::Created);
@@ -602,7 +898,7 @@ mod tests {
 
         // network_keys replaces the whole list, and the store keeps the new one.
         restarted
-            .initialize(&path, &text(1), Some(&[text(12)]))
+            .initialize(&path, &text(1), Some(&[given(12)]))
             .await
             .unwrap();
         assert!(opens_with(&restarted, 12) && !opens_with(&restarted, 10));
@@ -633,7 +929,7 @@ mod tests {
         );
 
         state
-            .initialize(&path, &text(1), Some(&[text(10)]))
+            .initialize(&path, &text(1), Some(&[given(10)]))
             .await
             .unwrap();
 
@@ -649,7 +945,7 @@ mod tests {
 
         // New network keys: the private keys stay.
         state
-            .initialize(&path, &text(1), Some(&[text(11)]))
+            .initialize(&path, &text(1), Some(&[given(11)]))
             .await
             .unwrap();
 
@@ -859,10 +1155,22 @@ mod tests {
 
         let state = SecureState::new();
 
+        let with_key = |id: &str, key: String| GivenNetworkKey {
+            id: id.to_string(),
+            key,
+        };
+
         for (key, network_keys) in [
             ("not a key".to_string(), None),
             (text(1), Some(vec![])),
-            (text(1), Some(vec![text(2), "AAAA".to_string()])),
+            (
+                text(1),
+                Some(vec![given(2), with_key("short", "AAAA".to_string())]),
+            ),
+            // An id given twice, a key given twice, an id which is no id.
+            (text(1), Some(vec![given(2), with_key("key-2", text(3))])),
+            (text(1), Some(vec![given(2), with_key("other", text(2))])),
+            (text(1), Some(vec![with_key(" ", text(2))])),
         ] {
             let result = state.initialize(&path, &key, network_keys.as_deref()).await;
             assert!(
@@ -875,23 +1183,184 @@ mod tests {
         assert!(!std::path::Path::new(&path).exists());
     }
 
+    /// One pool: the default keys of initialize and the keys loaded by id are kept in the store
+    /// and given back after a restart, a key is kept under one id - and every one of them reads a
+    /// source. The control port takes the default ones alone.
     #[tokio::test]
-    async fn a_key_given_twice_is_kept_once() {
-        let path = temporary_path("twice");
+    async fn the_network_keys_are_one_pool_by_their_ids() {
+        let path = temporary_path("network-key-pool");
         let _ = std::fs::remove_file(&path);
 
+        let key = |byte: u8| zeroize::Zeroizing::new([byte; SECURE_KEY_LEN]);
+
         let state = SecureState::new();
+        assert_eq!(
+            state.set_network_key("orders", key(3)).await,
+            Err(SecureStoreError::NotInitialized)
+        );
+
         state
-            .initialize(
-                &path,
-                &text(1),
-                Some(&[text(3), format!(" {}\n", text(3)), text(4)]),
-            )
+            .initialize(&path, &text(1), Some(&[given(10)]))
             .await
             .unwrap();
 
+        state.set_network_key("orders", key(3)).await.unwrap();
+        state.generate_network_key("billing").await.unwrap();
+        assert!(matches!(
+            state.generate_network_key("billing").await,
+            Err(SecureStoreError::Conflict(_))
+        ));
+        // A key is kept under one id - a default key's too.
+        assert!(matches!(
+            state.set_network_key("other", key(3)).await,
+            Err(SecureStoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            state.set_network_key("other", key(10)).await,
+            Err(SecureStoreError::Conflict(_))
+        ));
+        // A default key is neither replaced nor removed by the API of the pool.
+        assert!(matches!(
+            state.set_network_key("key-10", key(5)).await,
+            Err(SecureStoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            state.delete_network_key("key-10").await,
+            Err(SecureStoreError::Conflict(_))
+        ));
+        // An id takes a new key in place of its old one.
+        state.set_network_key("orders", key(4)).await.unwrap();
+
+        assert_eq!(
+            state.network_key_list(),
+            vec![
+                ("billing".to_string(), false),
+                ("key-10".to_string(), true),
+                ("orders".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            state.network_key_base64("orders").unwrap().as_str(),
+            text(4)
+        );
+        assert_eq!(
+            state.network_key_base64("key-10").unwrap().as_str(),
+            text(10)
+        );
+        assert!(state.network_key_base64("missing").is_none());
+
+        // Every key of the pool reads a source.
+        for (byte, plain) in [(4u8, &b"by id"[..]), (10, b"default")] {
+            let body = encrypt_for_tests(&[byte; SECURE_KEY_LEN], plain);
+            assert_eq!(
+                state.read_source(body.clone(), Some("aes128gcm")).unwrap(),
+                plain
+            );
+            assert_eq!(state.read_source(body, None).unwrap(), plain);
+        }
+
+        let err = state
+            .read_source(
+                encrypt_for_tests(&[9; SECURE_KEY_LEN], b"x"),
+                Some("aes128gcm"),
+            )
+            .unwrap_err();
+        assert!(err.contains("none of the 3 network keys"), "{err}");
+
+        // The old key of an id opens nothing any more.
+        assert!(state
+            .read_source(
+                encrypt_for_tests(&[3; SECURE_KEY_LEN], b"x"),
+                Some("aes128gcm")
+            )
+            .is_err());
+
+        // The control port takes the default keys alone.
+        assert!(opens_with(&state, 10));
+        assert!(!opens_with(&state, 4));
+
+        // New default keys replace the default ones; the keys by id stay.
+        state
+            .initialize(&path, &text(1), Some(&[given(11)]))
+            .await
+            .unwrap();
+        assert!(opens_with(&state, 11) && !opens_with(&state, 10));
+        assert!(state.network_key_pool.get("orders").is_some());
+        assert!(state.network_key_pool.get("key-10").is_none());
+
+        // ... and a default key may not be a key the pool has by id.
+        let refused = state
+            .initialize(
+                &path,
+                &text(1),
+                Some(&[GivenNetworkKey {
+                    id: "control".to_string(),
+                    key: text(4),
+                }]),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(InitializeError::BadRequest(_))),
+            "{refused:?}"
+        );
+
+        // After a restart the store gives them back.
+        let restarted = SecureState::new();
+        restarted.initialize(&path, &text(1), None).await.unwrap();
+        assert_eq!(
+            restarted.network_key_list(),
+            vec![
+                ("billing".to_string(), false),
+                ("key-11".to_string(), true),
+                ("orders".to_string(), false),
+            ]
+        );
+        assert!(opens_with(&restarted, 11));
+
+        assert!(restarted.delete_network_key("orders").await.unwrap());
+        assert!(!restarted.delete_network_key("orders").await.unwrap());
+        assert!(restarted.network_key_pool.get("orders").is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store written before the keys had ids: its keys are default keys of the pool from the
+    /// first initialize on - `default`, `default-2` - and the store is written so.
+    #[tokio::test]
+    async fn the_keys_of_a_store_without_ids_become_default_keys() {
+        let path = temporary_path("keys-without-ids");
+        let _ = std::fs::remove_file(&path);
+
+        let files_key = [1u8; SECURE_KEY_LEN];
+        write_secure_store(
+            &path,
+            &files_key,
+            &SecureStoreModel {
+                network_keys: vec![vec![10u8; 32], vec![11u8; 32]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = SecureState::new();
+        state.initialize(&path, &text(1), None).await.unwrap();
+
+        assert_eq!(
+            state.network_key_list(),
+            vec![
+                ("default".to_string(), true),
+                ("default-2".to_string(), true),
+            ]
+        );
+        assert!(opens_with(&state, 10) && opens_with(&state, 11));
+
+        let SecureStoreLookup::Opened(model) = read_secure_store(&path, &files_key).unwrap() else {
+            panic!("the store does not open");
+        };
+
         std::fs::remove_file(&path).unwrap();
 
-        assert_eq!(state.network_keys.count(), 2);
+        assert!(model.network_keys.is_empty());
+        assert_eq!(model.network_key_pool.len(), 2);
     }
 }

@@ -58,6 +58,20 @@ impl TcpEndpointHostConfig {
             ));
         }
 
+        if let Some(location) = host_settings
+            .locations
+            .iter()
+            .find(|location| location.network_key.is_some())
+        {
+            return Err(format!(
+                "Endpoint '{}' is 'type: tcp', a forward of bytes with no HTTP layer, so \
+                 'network_key' of its location '{}' has no meaning - there is no body to \
+                 decrypt. Remove 'network_key'",
+                host_endpoint.as_str(),
+                location.path.as_deref().unwrap_or("/")
+            ));
+        }
+
         let ip_white_list_id =
             crate::scripts::get_endpoint_white_listed_ip(settings_model, host_settings).await?;
 
@@ -218,5 +232,22 @@ mod tests {
         compile("- proxy_pass_to: 127.0.0.1:9000\n  strip_path: false\n")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_key_on_any_location_of_a_tcp_endpoint_is_refused() {
+        for locations in [
+            "- proxy_pass_to: 127.0.0.1:9000\n  network_key: orders\n",
+            "- proxy_pass_to: 127.0.0.1:9000\n- path: /x/\n  proxy_pass_to: 127.0.0.1:9001\n  network_key: [orders]\n",
+        ] {
+            let Err(err) = compile(locations).await else {
+                panic!("{locations}: network_key is accepted");
+            };
+
+            assert!(
+                err.contains("'type: tcp'") && err.contains("'network_key'"),
+                "{locations}: {err}"
+            );
+        }
     }
 }

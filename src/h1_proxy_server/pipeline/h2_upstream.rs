@@ -53,6 +53,9 @@ pub struct H2UpstreamRequest {
     pub request_content_length: HttpContentLength,
     /// The request is a `HEAD`: its response has no body, whatever its headers say.
     pub is_head: bool,
+    /// The key of a location with `network_key` the answer is encrypted with: the one which
+    /// opened the request body. `None`: the answer goes as it comes.
+    pub answer_key: Option<my_http_server::BodyEncryptionKey>,
     pub body_rx: mpsc::Receiver<Vec<u8>>,
     pub response_tx: mpsc::Sender<ResponseEvent>,
 }
@@ -68,6 +71,7 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
         head,
         request_content_length,
         is_head,
+        answer_key,
         body_rx,
         response_tx,
     } = req;
@@ -171,13 +175,77 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
         }
     };
 
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
 
     let status = parts.status.as_u16();
     let has_body = !is_head && status >= 200 && status != 204 && status != 304;
+
+    // The same carve-out as the h1 worker: an MCP listening stream idles between messages for
+    // far longer than an ordinary response body would.
+    let read_timeout = if is_mcp {
+        crate::consts::DEFAULT_MCP_READ_TIMEOUT
+    } else {
+        end_point_info.timeouts.read_timeout
+    };
+
+    // A location with `network_key` answers an encrypted request encrypted, with the key which
+    // opened it: the body is taken whole while nothing has reached the client yet.
+    let encrypted_answer = match answer_key.as_ref() {
+        Some(key)
+            if has_body
+                && !crate::encrypted_location::is_encrypted_already(
+                    crate::encrypted_location::header_values(
+                        &parts.headers,
+                        http::header::CONTENT_ENCODING,
+                    )
+                    .as_deref(),
+                ) =>
+        {
+            match crate::encrypted_location::take_whole_answer(
+                &mut body,
+                read_timeout,
+                end_point_info.buffered_body_limits.max_body,
+            )
+            .await
+            {
+                Ok(plain) => {
+                    let encrypted = crate::encrypted_location::encrypt_answer(key, plain).await;
+                    crate::encrypted_location::set_answer_headers(
+                        &mut parts.headers,
+                        encrypted.len(),
+                    );
+                    Some(encrypted)
+                }
+                Err(reason) => {
+                    crate::app::APP_CTX.proxy_logs.write_returned_5xx(
+                        endpoint,
+                        Some(location_id),
+                        ip,
+                        502,
+                        format!(
+                            "the answer of h2 upstream {} is not encrypted for network_key: {}",
+                            location.proxy_pass_to, reason
+                        ),
+                    );
+                    fail(
+                        &response_tx,
+                        is_mcp,
+                        crate::error_templates::ERROR_GETTING_CONTENT_FROM_REMOTE_RESOURCE
+                            .as_slice(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+
     // h2 has no framing of its own in the headers: a response which does not say its length is
     // sent chunked, so the connection can serve the next request after it.
-    let chunked = has_body && !parts.headers.contains_key(http::header::CONTENT_LENGTH);
+    let chunked = encrypted_answer.is_none()
+        && has_body
+        && !parts.headers.contains_key(http::header::CONTENT_LENGTH);
 
     let raw_head = h1_response_head(parts.status, &parts.headers, chunked);
 
@@ -229,17 +297,19 @@ pub async fn run_h2_upstream_request(req: H2UpstreamRequest) {
         return;
     }
 
-    // The same carve-out as the h1 worker: an MCP listening stream idles between messages for
-    // far longer than an ordinary response body would.
-    let read_timeout = if is_mcp {
-        crate::consts::DEFAULT_MCP_READ_TIMEOUT
-    } else {
-        end_point_info.timeouts.read_timeout
-    };
-
     let mut bytes_to_client = 0u64;
 
-    if has_body {
+    if let Some(encrypted) = encrypted_answer {
+        bytes_to_client = encrypted.len() as u64;
+
+        if response_tx
+            .send(ResponseEvent::Chunk(encrypted))
+            .await
+            .is_err()
+        {
+            return; // writer/client gone
+        }
+    } else if has_body {
         loop {
             let frame = match tokio::time::timeout(read_timeout, body.frame()).await {
                 Ok(Some(Ok(frame))) => frame,
@@ -554,7 +624,7 @@ impl hyper::body::Body for RequestBody {
 /// of those pieces, with no copy. The reader has checked the framing on its way, so anything
 /// unexpected here is an error, not something to recover from.
 #[derive(Default)]
-struct Dechunker {
+pub(super) struct Dechunker {
     state: DechunkState,
 }
 
@@ -576,11 +646,15 @@ enum DechunkState {
 }
 
 impl Dechunker {
-    fn is_done(&self) -> bool {
+    pub(super) fn is_done(&self) -> bool {
         self.state == DechunkState::Done
     }
 
-    fn feed(&mut self, piece: &Bytes, out: &mut VecDeque<Bytes>) -> Result<(), &'static str> {
+    pub(super) fn feed(
+        &mut self,
+        piece: &Bytes,
+        out: &mut VecDeque<Bytes>,
+    ) -> Result<(), &'static str> {
         let mut pos = 0;
 
         while pos < piece.len() {

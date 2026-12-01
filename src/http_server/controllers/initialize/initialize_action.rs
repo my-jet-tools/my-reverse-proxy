@@ -12,13 +12,13 @@ const INVALID_KEY: &str = "Invalid Key";
 #[http_route(
     method: "POST",
     route: "/api/initialize",
-    summary: "Hand the proxy the files key, and the network keys",
-    description: "Body: JSON `{\"key\": \"<files key>\", \"network_keys\": [\"<network key>\", ...]}`, each key base64 of 32 random bytes (`openssl rand -base64 32`). `network_keys` is optional: given, it replaces the whole list the secure store has. The files key encrypts the secure store on the proxy's disk and nothing else; it is written nowhere and kept in memory until the process stops. The network keys encrypt every packet of the standard (`Content-Encoding: aes128gcm`): the data the proxy reads from services, and the encrypted calls to this control port. No store yet: it is created with this key, `Created`. A store this key opens: `Initialized` - also when the proxy was already opened with this same key. Right after a success the certificates and CAs which could not be loaded are read again from their sources, and so are the urls of `real_time_configurations`.  The keys travel in plain text, so they are taken only over the control unix socket (`global_settings.control_unix_socket`) or over TCP from this host's own loopback, never from the network, and never from a proxy (`X-Forwarded-For`). See docs/secure-parameters.md.",
+    summary: "Hand the proxy the files key, and the default network keys",
+    description: "Body: JSON `{\"key\": \"<files key>\", \"network_keys\": [{\"id\": \"default\", \"key\": \"<network key>\"}, ...]}`, each key base64 of 32 random bytes (`openssl rand -base64 32`). `network_keys` is optional: given, they are the default network keys from now on, in place of the default keys the store had; the keys loaded by id over `/api/network-keys/v1/...` stay. The files key encrypts the secure store on the proxy's disk and nothing else; it is written nowhere and kept in memory until the process stops. The network keys are one pool by their ids: the encrypted calls to this control port are encrypted with a default one, sources are read with any key of the pool, and a location names any of them with `network_key:`. No store yet: it is created with this key, `Created`. A store this key opens: `Initialized` - also when the proxy was already opened with this same key. Right after a success the certificates and CAs which could not be loaded are read again from their sources, and so are the urls of `real_time_configurations`.  The keys travel in plain text, so they are taken only over the control unix socket (`global_settings.control_unix_socket`) or over TCP from this host's own loopback, never from the network, and never from a proxy (`X-Forwarded-For`). See docs/secure-parameters.md.",
     controller: "Initialize",
     input_data: InitializeHttpInput,
     result:[
         {status_code: 200, description: "`Created` or `Initialized`"},
-        {status_code: 400, description: "A key is not base64 of 32 bytes, `network_keys` is an empty list, or the body is not the JSON above"},
+        {status_code: 400, description: "A key is not base64 of 32 bytes, an id is empty or given twice, a key is given twice or is in the store under another id, `network_keys` is an empty list, or the body is not the JSON above"},
         {status_code: 401, description: "`Invalid Key` - the store is there and this key does not open it, or the proxy is already initialized with another key. Nothing changed"},
         {status_code: 403, description: "The request came over the network or through a proxy: the keys go over the control unix socket, or the host's loopback"},
         {status_code: 500, description: "The secure store can not be read or written - the message names the file and the reason"},
@@ -86,7 +86,8 @@ fn is_local_source(addr: &SocketAddress) -> bool {
 /// type ("invalid type: string \"...\""), and a value here is a key: only a field missing or
 /// unknown, which names nothing but the field, is told as serde tells it.
 fn body_refusal(err: &serde_json::Error) -> String {
-    const EXPECTED: &str = "{\"key\": \"...\", \"network_keys\": [\"...\"]}";
+    const EXPECTED: &str =
+        "{\"key\": \"...\", \"network_keys\": [{\"id\": \"...\", \"key\": \"...\"}]}";
 
     let text = err.to_string();
 
@@ -111,7 +112,7 @@ fn body_refusal(err: &serde_json::Error) -> String {
 #[derive(MyHttpInput)]
 pub struct InitializeHttpInput {
     #[http_body_raw(
-        description = "JSON: {\"key\": \"<files key>\", \"network_keys\": [\"<network key>\"]} - network_keys is optional"
+        description = "JSON: {\"key\": \"<files key>\", \"network_keys\": [{\"id\": \"default\", \"key\": \"<network key>\"}]} - network_keys is optional"
     )]
     pub body: Vec<u8>,
 }
@@ -120,7 +121,7 @@ pub struct InitializeHttpInput {
 #[serde(deny_unknown_fields)]
 struct InitializeRequest {
     key: String,
-    network_keys: Option<Vec<String>>,
+    network_keys: Option<Vec<crate::secure::GivenNetworkKey>>,
 }
 
 #[cfg(test)]
@@ -184,5 +185,32 @@ mod tests {
         );
         assert!(refusal(r#"{"network_keys": []}"#).contains("missing field `key`"));
         assert!(refusal("not json").starts_with("The body is not JSON"));
+    }
+
+    /// A network key comes with its id. One without - the list of keys alone, as it was before
+    /// the pool - is refused, and the key is not quoted back.
+    #[test]
+    fn a_network_key_comes_with_its_id() {
+        let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+        let request: InitializeRequest = serde_json::from_str(&format!(
+            r#"{{"key": "x", "network_keys": [{{"id": "default", "key": "{secret}"}}]}}"#
+        ))
+        .unwrap();
+        let network_keys = request.network_keys.unwrap();
+        assert_eq!(network_keys[0].id, "default");
+        assert_eq!(network_keys[0].key, secret);
+
+        for body in [
+            format!(r#"{{"key": "x", "network_keys": ["{secret}"]}}"#),
+            format!(r#"{{"key": "x", "network_keys": [{{"key": "{secret}"}}]}}"#),
+            format!(
+                r#"{{"key": "x", "network_keys": [{{"id": "a", "key": "{secret}", "x": 1}}]}}"#
+            ),
+        ] {
+            let text = refusal(&body);
+            assert!(text.starts_with("The body is not {"), "{text}");
+            assert!(!text.contains(secret), "{text}");
+        }
     }
 }

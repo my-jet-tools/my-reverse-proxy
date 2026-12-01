@@ -44,6 +44,9 @@ pub struct UpstreamRequest {
     pub location_id: i64,
     /// Compiled request head (status line + headers), ready to write to upstream.
     pub head: Vec<u8>,
+    /// The key of a location with `network_key` the answer is encrypted with: the one which
+    /// opened the request body. `None`: the answer goes as it comes.
+    pub answer_key: Option<my_http_server::BodyEncryptionKey>,
     /// Request body chunks streamed from the reader; closed (sender dropped)
     /// when the body is fully forwarded.
     pub body_rx: mpsc::Receiver<Vec<u8>>,
@@ -189,6 +192,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         http_connection_info,
         location_id,
         head,
+        answer_key,
         body_rx,
         response_tx,
     } = req;
@@ -432,35 +436,118 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
 
     crate::app::APP_CTX.traffic.record_c2s(endpoint, body.total);
 
-    // From here on the client begins receiving the response — any failure must
-    // Abort (close the connection), never substitute an error page.
-    if response_tx
-        .send(ResponseEvent::Chunk(
-            resp_reader.h1_headers_builder.as_slice().to_vec(),
-        ))
-        .await
-        .is_err()
-    {
-        return; // writer/client gone
-    }
+    // A location with `network_key` answers an encrypted request encrypted, with the key which
+    // opened it. The body is taken whole first - nothing has reached the client yet, so a failure
+    // is still answered with an error page.
+    let encrypted_answer = match answer_key.as_ref() {
+        Some(key)
+            if !response_is_websocket
+                && super::encrypted::answer_is_encrypted_here(
+                    resp_reader.h1_headers_builder.as_slice(),
+                    response_content_length,
+                ) =>
+        {
+            let mut sink = super::encrypted::WholeBodySink::for_answer(
+                response_content_length,
+                end_point_info.buffered_body_limits.max_body,
+            );
 
-    if response_is_websocket {
-        // A non-upgrade request whose response unexpectedly upgrades cannot be
-        // tunneled on this path — close the connection.
-        let _ = response_tx.send(ResponseEvent::Abort).await;
-        return;
-    }
+            let transferred = resp_reader
+                .transfer_body(upstream.connection_id, &mut sink, response_content_length)
+                .await;
 
-    let mut sink = ChannelSink::new(response_tx.clone());
-    let bytes_to_client = match resp_reader
-        .transfer_body(upstream.connection_id, &mut sink, response_content_length)
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            // Response truncated mid-body — cannot recover, close the connection.
-            let _ = response_tx.send(ResponseEvent::Abort).await;
-            return;
+            let answer: Result<(Vec<u8>, Vec<u8>), String> = match (transferred, sink.into_body()) {
+                (Ok(_), Ok(plain)) => {
+                    let encrypted = crate::encrypted_location::encrypt_answer(key, plain).await;
+                    let head = crate::encrypted_location::h1_answer_head(
+                        resp_reader.h1_headers_builder.as_slice(),
+                        encrypted.len(),
+                    );
+                    Ok((head, encrypted))
+                }
+                (_, Err(super::encrypted::WholeBodyRefusal::TooLarge)) => {
+                    Err("it is larger than max_buffered_request_body".to_string())
+                }
+                (_, Err(refusal)) => Err(format!("{refusal:?}")),
+                (Err(err), Ok(_)) => Err(format!("its body broke: {err:?}")),
+            };
+
+            match answer {
+                Ok(answer) => Some(answer),
+                Err(reason) => {
+                    disconnect_trigger.store(true, Ordering::Relaxed);
+                    crate::app::APP_CTX.proxy_logs.write_returned_5xx(
+                        endpoint,
+                        Some(location_id),
+                        ip.clone(),
+                        502,
+                        format!(
+                            "the answer of upstream {} is not encrypted for network_key: {}",
+                            proxy_pass_to, reason
+                        ),
+                    );
+                    fail_request(
+                        &response_tx,
+                        is_mcp,
+                        crate::error_templates::ERROR_GETTING_CONTENT_FROM_REMOTE_RESOURCE
+                            .as_slice(),
+                        &mut body,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let bytes_to_client = match encrypted_answer {
+        Some((head, encrypted)) => {
+            let bytes = encrypted.len();
+
+            if response_tx.send(ResponseEvent::Chunk(head)).await.is_err()
+                || response_tx
+                    .send(ResponseEvent::Chunk(encrypted))
+                    .await
+                    .is_err()
+            {
+                return; // writer/client gone
+            }
+
+            bytes
+        }
+        None => {
+            // From here on the client begins receiving the response — any failure must
+            // Abort (close the connection), never substitute an error page.
+            if response_tx
+                .send(ResponseEvent::Chunk(
+                    resp_reader.h1_headers_builder.as_slice().to_vec(),
+                ))
+                .await
+                .is_err()
+            {
+                return; // writer/client gone
+            }
+
+            if response_is_websocket {
+                // A non-upgrade request whose response unexpectedly upgrades cannot be
+                // tunneled on this path — close the connection.
+                let _ = response_tx.send(ResponseEvent::Abort).await;
+                return;
+            }
+
+            let mut sink = ChannelSink::new(response_tx.clone());
+            match resp_reader
+                .transfer_body(upstream.connection_id, &mut sink, response_content_length)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    // Response truncated mid-body — cannot recover, close the connection.
+                    let _ = response_tx.send(ResponseEvent::Abort).await;
+                    return;
+                }
+            }
         }
     };
 

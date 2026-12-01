@@ -130,8 +130,7 @@ pub async fn read_real_time_configuration(
     // An encrypted answer - docs/encrypted-service-data.md - is decrypted with the network keys.
     let body = APP_CTX
         .secure
-        .network_keys
-        .read(body, content_encoding.as_deref())?;
+        .read_source(body, content_encoding.as_deref())?;
 
     RealTimeConfigurationModel::parse(&body)
 }

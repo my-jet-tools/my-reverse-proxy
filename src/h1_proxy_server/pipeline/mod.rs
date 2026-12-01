@@ -16,6 +16,7 @@
 
 mod body_collector_sink;
 pub use body_collector_sink::*;
+mod encrypted;
 mod files;
 pub use files::*;
 mod oauth_gate;

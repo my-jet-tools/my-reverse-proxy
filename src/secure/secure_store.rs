@@ -21,7 +21,9 @@ const HEADER_LEN: usize = MAGIC.len() + 1;
 /// What the secure store holds. Protobuf, encrypted with the files key.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SecureStoreModel {
-    /// The network keys, 32 bytes each, the current one first.
+    /// The network keys of a store written before the keys had ids: 32 bytes each, the current one
+    /// first. Read once, when the store opens, and moved into [`Self::network_key_pool`] as default
+    /// keys - `default`, `default-2`, ...; never written again.
     #[prost(bytes = "vec", repeated, tag = "1")]
     pub network_keys: Vec<Vec<u8>>,
     /// The private keys installed over the encrypted API, by their ids in order.
@@ -43,6 +45,25 @@ pub struct SecureStoreModel {
     /// settings file, from initialize on. Empty - none.
     #[prost(string, tag = "6")]
     pub settings_yaml: String,
+    /// The pool of network keys, by their ids in order: the default ones given with
+    /// `/api/initialize`, and those loaded over the encrypted API. Sources are read with all of
+    /// them, and a location names any of them with `network_key:`.
+    #[prost(message, repeated, tag = "7")]
+    pub network_key_pool: Vec<StoredNetworkKey>,
+}
+
+/// A network key of the pool.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredNetworkKey {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    /// The 32 bytes of the key: what `openssl rand -base64 32` writes, decoded.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// Given with `/api/initialize`: a default key, which the encrypted calls of the control port
+    /// are encrypted with.
+    #[prost(bool, tag = "3")]
+    pub is_default: bool,
 }
 
 /// A gateway server: what `gateway_server` of the settings says, with no `authorized_keys`
@@ -298,6 +319,18 @@ mod tests {
                 debug: false,
             }),
             settings_yaml: "hosts: {}\n".to_string(),
+            network_key_pool: vec![
+                StoredNetworkKey {
+                    id: "default".to_string(),
+                    key: vec![6u8; 32],
+                    is_default: true,
+                },
+                StoredNetworkKey {
+                    id: "orders-clients".to_string(),
+                    key: vec![5u8; 32],
+                    is_default: false,
+                },
+            ],
         }
     }
 

@@ -205,6 +205,26 @@ After match, the request is filtered/transformed by:
   2048 bytes or more (`src/http_proxy_pass/http_request_builder.rs:664`).
   The hyper path only: the h1 pipeline does not read it. Do not enable
   for `type: mcp` — see `docs/mcp.md`.
+- `network_key` — the ids of network keys of the pool of the secure store
+  (one, or a list while a key is rotated) - a default key of
+  `/api/initialize` as well as one loaded by id. The location decrypts the request bodies it
+  passes on (`Content-Encoding: aes128gcm`) and encrypts the answers to them
+  with the key which opened the request (`src/encrypted_location.rs`). Bodies
+  are held whole both ways:
+  - h1 pipeline: the reader reserves the slot, answers `100 Continue` itself,
+    takes the body whole (`WholeBodySink`, chunked framing taken off), opens
+    it and rewrites the compiled head (`h1_request_head`) before the worker is
+    spawned; the worker (h1 upstream) and `run_h2_upstream_request` (h2
+    upstream) take the answer whole and encrypt it before its head goes out
+    (`src/h1_proxy_server/pipeline/encrypted.rs`). Refusals go through the
+    request's own slot, and the connection goes on when the body was read.
+  - hyper path: such a location never streams the body (`build_request`);
+    `open_body_for_location` opens it after `collect_client_body` (and in
+    `http2_to_http1`), and `send_payload` encrypts the answer after
+    `modify_resp_headers` (`encrypt_hyper_answer`).
+
+  Refused at load time on `mcp` / `mcp-h2`, `static`, `drop` and files
+  locations, and on every location of a `type: mcp` or `type: tcp` endpoint.
 - `trace_payload` — read from the settings, but not used: the hyper
   path's websocket pump traces payloads when the location's runtime debug
   flag is on (`src/http_proxy_pass/http_proxy_pass.rs:311`).

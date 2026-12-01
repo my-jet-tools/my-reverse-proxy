@@ -873,6 +873,20 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     let location = location.clone();
     let conn_info = http_connection_info.clone();
 
+    // A location with `network_key` passes on only what it can decrypt and encrypt - a websocket's
+    // frames are neither.
+    if is_websocket && !location.network_keys.is_empty() {
+        return emit_own_response(
+            queue_tx,
+            write_timeout,
+            crate::encrypted_location::EncryptedLocationRefusal::websocket_refused().h1_response(),
+            is_head,
+            false,
+            http_connection_info.access.take(),
+        )
+        .await;
+    }
+
     if is_websocket {
         // Upgrade is terminal for the connection — hand a context back to the
         // connection entry, which reclaims the client write half and tunnels.
@@ -905,6 +919,36 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         return ReaderStep::Close;
     }
 
+    // A location with `network_key`: the body is taken whole and opened before anything goes
+    // upstream, and the worker gets the plain one - with the key to encrypt the answer with.
+    let (head, content_length, answer_key, whole_body) = if location.network_keys.is_empty() {
+        (head, content_length, None, None)
+    } else {
+        match super::encrypted::take_and_open_request(
+            h1_reader,
+            &location,
+            &end_point_info,
+            conn_info.connection_ip.get_ip_log(),
+            &response_tx,
+            head,
+            content_length,
+            is_head,
+        )
+        .await
+        {
+            Ok(opened) => (
+                opened.head,
+                opened.content_length,
+                opened.answer_key,
+                Some(opened.body),
+            ),
+            Err(super::encrypted::AnsweredByTheProxy::ConnectionGoesOn) if keep_alive => {
+                return ReaderStep::Continue
+            }
+            Err(_) => return ReaderStep::Close,
+        }
+    };
+
     // An h2 upstream gets the request through its h2 pool, everything before this point -
     // the head compiled, the body streamed - is the same as for an h1 one.
     if location.is_remote_content_http1() == Some(false) {
@@ -922,6 +966,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 head,
                 request_content_length: content_length,
                 is_head,
+                answer_key,
                 body_rx,
                 response_tx,
             }),
@@ -937,10 +982,24 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 http_connection_info: conn_info,
                 location_id,
                 head,
+                answer_key,
                 body_rx,
                 response_tx,
             }),
         );
+    }
+
+    // A body taken whole goes to the worker in one piece.
+    if let Some(body) = whole_body {
+        if !body.is_empty() && body_tx.send(body).await.is_err() {
+            return ReaderStep::Close;
+        }
+
+        return if keep_alive {
+            ReaderStep::Continue
+        } else {
+            ReaderStep::Close
+        };
     }
 
     // Stream the request body to the worker. When done, drop body_tx so the

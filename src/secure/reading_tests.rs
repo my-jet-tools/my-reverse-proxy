@@ -192,7 +192,8 @@ async fn a_marked_answer_none_of_the_keys_opens_is_an_error() {
         .await
         .unwrap_err();
 
-    assert!(err.contains("none of the 1 network keys"), "{err}");
+    // The pool of the tests has more keys than this one (`TEST_POOL_NETWORK_KEYS`).
+    assert!(err.contains("network keys opens it"), "{err}");
     assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
 }
 
@@ -226,7 +227,29 @@ async fn a_real_time_answer_is_decrypted_before_it_is_parsed() {
     .await
     .unwrap_err();
 
-    assert!(err.contains("none of the 1 network keys"), "{err}");
+    assert!(err.contains("network keys opens it"), "{err}");
+}
+
+/// A key loaded by id reads a source as a default one does: ip-whitelister may encrypt its answer
+/// with any key of the pool.
+#[tokio::test]
+async fn a_real_time_answer_encrypted_with_a_network_key_by_id_is_read() {
+    use_test_network_key();
+
+    let yaml = b"ip_white_lists:\n  office:\n  - 10.0.0.2\n";
+    let (_, key) = super::TEST_POOL_NETWORK_KEYS[1];
+
+    let (port, _) = serve(Some("aes128gcm"), encrypt_for_tests(&key, yaml)).await;
+
+    let model = crate::flows::read_real_time_configuration(
+        &format!("http://127.0.0.1:{port}/hosts"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(model.ip_white_lists["office"], ["10.0.0.2"]);
 }
 
 /// A source on a unix socket of this host - certbot-api or ca-api in `/root/system-sockets` - is

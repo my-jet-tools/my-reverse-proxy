@@ -213,6 +213,7 @@ mod tests {
                     strip_path: None,
                     rate_limit: None,
                     rate_limit_burst: None,
+                    network_key: None,
                     timeouts: TimeoutsSettings::default(),
                 }],
             },

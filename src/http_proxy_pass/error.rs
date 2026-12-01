@@ -44,6 +44,9 @@ pub enum ProxyPassError {
     ProxyToHeaderMissing,
     ProxyToHeaderInvalid,
     ProxyToHostNotAllowed,
+    /// A location with `network_key` refused the request - its body did not open, came plain, is
+    /// a replay, or the location's key is not installed. Answered with its status and text.
+    EncryptedLocation(crate::encrypted_location::EncryptedLocationRefusal),
 }
 
 impl ProxyPassError {
