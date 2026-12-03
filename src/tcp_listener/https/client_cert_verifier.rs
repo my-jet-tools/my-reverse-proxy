@@ -37,7 +37,7 @@ impl MyClientCertVerifier {
         // fallback so this can never end up with no algorithms (which would reject every client).
         let supported_algs = match rustls::crypto::CryptoProvider::get_default() {
             Some(provider) => provider.signature_verification_algorithms,
-            None => rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            None => ring_signature_verification_algorithms(),
         };
 
         Self {
@@ -130,4 +130,15 @@ impl ClientCertVerifier for MyClientCertVerifier {
             "Client certificate is not valid".to_string(),
         ))
     }
+}
+
+/// The signature algorithms of rustls' *ring* provider - what a peer's certificate is verified
+/// with when no provider is installed, and what the test clients accept.
+///
+/// rustls 0.23.48 deprecates `crypto::ring::default_provider` for its key exchange, which has no
+/// post-quantum group. Only the signature algorithms are taken from it here, and the deprecation
+/// says nothing of them.
+#[allow(deprecated)]
+pub fn ring_signature_verification_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
 }

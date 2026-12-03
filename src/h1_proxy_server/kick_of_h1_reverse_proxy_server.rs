@@ -31,6 +31,10 @@ pub struct HttpConnectionInfo {
     /// The line of the access log of the request being served, until its answer takes it
     /// (`ResponseSlot::access`). `None` while the log is off.
     pub access: Option<crate::access_log::AccessRecord>,
+    /// The `Origin` of the request being served when `allowed_origins` of its endpoint names it:
+    /// the answer of the upstream gets the CORS headers of it. Set for every request that goes
+    /// upstream. See [`crate::cross_origin`].
+    pub cors_origin: Option<String>,
 }
 
 impl HttpConnectionInfo {
@@ -50,6 +54,7 @@ impl HttpConnectionInfo {
             config_generation: crate::app::APP_CTX.current_configuration.generation(),
             requests: 0,
             access: None,
+            cors_origin: None,
         }
     }
 

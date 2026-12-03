@@ -381,6 +381,12 @@ pub fn compile_head(
     let required_headers = request_endpoint
         .map(|endpoint| &endpoint.request_with_header_only)
         .filter(|required| !required.is_empty());
+    // The answer of the upstream to a request of a site of `allowed_origins` gets the CORS
+    // headers of it.
+    let cors_origin = match &kind {
+        H1HeadersKind::Response(..) => http_connection_info.cors_origin.as_deref(),
+        H1HeadersKind::Request(..) => None,
+    };
 
     loop {
         let next_pos = data
@@ -426,11 +432,17 @@ pub fn compile_head(
         let is_required_header =
             required_headers.is_some_and(|required| required.covers(header_name.as_bytes()));
 
+        // The CORS headers of a request of a site of `allowed_origins` are the proxy's word,
+        // written below - never the upstream's.
+        let is_cors_answer_header = cors_origin.is_some()
+            && crate::cross_origin::is_cors_answer_header(header_name.as_bytes());
+
         if !skip_for_dynamic_proxy
             && !has_to_be_removed
             && !is_forwarded_user
             && !tells_who_the_client_is
             && !is_required_header
+            && !is_cors_answer_header
         {
             if inject_country_enabled && header_name.eq_ignore_ascii_case("cf-ipcountry") {
                 // drop client-supplied value; we'll write our own below
@@ -494,6 +506,12 @@ pub fn compile_head(
         if info.hsts && info.listen_endpoint_type.is_https() {
             out.push_header("Strict-Transport-Security", crate::consts::HSTS_VALUE);
         }
+    }
+
+    if let Some(origin) = cors_origin {
+        out.push_header(crate::cross_origin::ALLOW_ORIGIN, origin);
+        out.push_header(crate::cross_origin::ALLOW_CREDENTIALS, "true");
+        out.push_header("Vary", "Origin");
     }
 
     out.push_cl_cr();

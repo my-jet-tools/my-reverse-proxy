@@ -541,11 +541,13 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     }
 
     // A request of another site's page - a `POST`, a websocket - which `allowed_origins` does not
-    // let in: `403`, and nothing of it goes upstream. After the oauth gate: the proxy's own OAuth
-    // server is of no upstream. See `crate::cross_origin`.
-    let cross_site = {
+    // let in: `403`, and nothing of it goes upstream. A preflight of a site it names: answered by
+    // the proxy. Any other request of such a site: its answer gets the CORS headers of it. After
+    // the oauth gate: the proxy's own OAuth server is of no upstream. See `crate::cross_origin`.
+    let (cross_site, preflight_answer, cors_origin) = {
         let buf = h1_reader.loop_buffer.get_data();
         let (method, _) = request_headers.get_first_line(buf).get_verb_and_path();
+        let allowed_origins = &end_point_info.allowed_origins;
 
         let header = |position: &Option<crate::h1_utils::HeaderPosition>| {
             position
@@ -554,14 +556,25 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 .map(|position| &buf[position.start..position.end])
         };
 
-        end_point_info.allowed_origins.refuses(
+        let cross_site = allowed_origins.refuses(
             method.as_bytes(),
             header(&request_headers.upgrade_value)
                 .is_some_and(crate::cross_origin::upgrades_to_websocket),
             || request_headers.headers_of(buf),
             header(&request_headers.host_value),
             end_point_info.listen_endpoint_type.is_https_or_mcp(),
-        )
+        );
+
+        let preflight_answer = allowed_origins
+            .preflight(method.as_bytes(), || request_headers.headers_of(buf))
+            .map(|preflight| preflight.h1_answer(keep_alive));
+
+        // Checked to be visible ASCII by `listed_origin`.
+        let cors_origin = allowed_origins
+            .listed_origin(|| request_headers.headers_of(buf))
+            .map(|origin| String::from_utf8_lossy(origin).into_owned());
+
+        (cross_site, preflight_answer, cors_origin)
     };
 
     if cross_site {
@@ -573,6 +586,29 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         )
         .await;
     }
+
+    if let Some(answer) = preflight_answer {
+        // The head is still in the loop buffer, and a body - a preflight has none - comes off
+        // the connection before the answer.
+        h1_reader.loop_buffer.commit_read(request_headers.end);
+
+        let request_was_read = h1_reader
+            .transfer_body(0, &mut super::NullSink, request_headers.content_length)
+            .await
+            .is_ok();
+
+        return emit_own_response(
+            queue_tx,
+            write_timeout,
+            answer,
+            false,
+            keep_alive && request_was_read,
+            http_connection_info.access.take(),
+        )
+        .await;
+    }
+
+    http_connection_info.cors_origin = cors_origin;
 
     let location = match h1_reader
         .find_location(&request_headers, http_connection_info)

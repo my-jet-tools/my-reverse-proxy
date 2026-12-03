@@ -124,6 +124,18 @@ impl HttpProxyPass {
             return Err(ProxyPassError::CrossSiteRequest);
         }
 
+        // A preflight of a site `allowed_origins` names: answered by the proxy. Any other request
+        // of such a site: its answer gets the CORS headers of it.
+        if let Some(preflight) = self.endpoint_info.allowed_origins.preflight_hyper(&req) {
+            return Ok(Ok(preflight.hyper_answer()));
+        }
+
+        let cors_origin = self
+            .endpoint_info
+            .allowed_origins
+            .listed_origin_hyper(req.headers())
+            .and_then(|origin| hyper::header::HeaderValue::from_bytes(origin).ok());
+
         let mut req = HttpRequestBuilder::new(req, client);
 
         let (request, content_source, location_index, location_debug, identity) = {
@@ -430,6 +442,10 @@ impl HttpProxyPass {
             identity.as_ref(),
             &connection_ip,
         );
+
+        if let Some(origin) = cors_origin {
+            crate::cross_origin::put_cors_headers(response.headers_mut(), origin);
+        }
 
         // Where the keys of the endpoint and of the location are not the same, the answer is
         // decrypted with the ones of the location and encrypted with the one of the endpoint: the

@@ -1899,6 +1899,19 @@ hosts:
   in - for an endpoint other sites really call through CORS.
 * The proxy's own OAuth server paths (`oauth:`) are not checked; `tcp` and `mcp` endpoints read no
   requests and are not checked.
+
+CORS of the sites listed in `allowed_origins` is done by the proxy, so the upstream may accept
+only `application/json` and refuse every `OPTIONS`:
+
+* A preflight from a listed site (`OPTIONS` with its `Origin` and `Access-Control-Request-Method`)
+  is answered by the proxy with `204` and never reaches the upstream: `Access-Control-Allow-Origin:
+  <the origin>`, `Access-Control-Allow-Credentials: true`, `Access-Control-Allow-Methods: <the
+  method asked for>`, `Access-Control-Allow-Headers: <the headers asked for>`,
+  `Access-Control-Max-Age: 600`.
+* Every upstream answer to a request from a listed site gets `Access-Control-Allow-Origin: <the
+  origin>`, `Access-Control-Allow-Credentials: true` (replacing the upstream's own) and
+  `Vary: Origin` - without them the page can not read the answer.
+* A preflight from any other origin, and everything of `*`, go to the upstream as before.
 * Upgrading: a page that posts to **another** of your hosts (`ui.example.com` → `api.example.com`)
   is refused from this version on, until the target endpoint lists it in `allowed_origins`.
 

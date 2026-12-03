@@ -36,6 +36,20 @@
 //! `admin.example.com`. `*` lets every origin in: for an endpoint other sites call on purpose
 //! (CORS), which guards itself.
 //!
+//! CORS of the sites `allowed_origins` names is the proxy's: a page of such a site sends its
+//! requests with the cookies and the client certificate, and a request which is not a simple one -
+//! `Content-Type: application/json`, a header of its own - is asked about first with a preflight
+//! the upstream may refuse.
+//!
+//! - A preflight of such a site (`OPTIONS` with its `Origin` and `Access-Control-Request-Method`)
+//!   is answered by the proxy, `204`, and goes no further: the origin, credentials, the method and
+//!   the headers asked for, for [`PREFLIGHT_MAX_AGE`] seconds.
+//! - Every answer of the upstream to a request of such a site gets `Access-Control-Allow-Origin`
+//!   of it and `Access-Control-Allow-Credentials: true` - in place of the ones of the upstream -,
+//!   and `Vary: Origin`: without them the page does not read it.
+//! - A preflight of another origin, and every request of `*`, go on as they came: CORS of them is
+//!   the upstream's.
+//!
 //! A byte bridge (`type: tcp`, `type: mcp`) reads no requests: nothing of it is checked.
 
 use std::sync::LazyLock;
@@ -74,6 +88,136 @@ pub fn hyper_refusal() -> hyper::Response<BoxBody<Bytes, String>> {
         .header(hyper::header::CONNECTION, "close")
         .body(body)
         .unwrap()
+}
+
+/// How long a browser may keep the answer to a preflight, in seconds: `Access-Control-Max-Age`.
+pub const PREFLIGHT_MAX_AGE: u32 = 600;
+
+pub const ALLOW_ORIGIN: &str = "Access-Control-Allow-Origin";
+pub const ALLOW_CREDENTIALS: &str = "Access-Control-Allow-Credentials";
+
+/// Whether a header of an upstream's answer is one the proxy writes itself for a request of a site
+/// of `allowed_origins` - it does not go on next to the proxy's.
+pub fn is_cors_answer_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(ALLOW_ORIGIN.as_bytes())
+        || name.eq_ignore_ascii_case(ALLOW_CREDENTIALS.as_bytes())
+}
+
+/// The CORS headers of the answer of the upstream to a request of a site of `allowed_origins` -
+/// in place of the ones of the upstream. `origin`: its `Origin`.
+pub fn put_cors_headers(headers: &mut hyper::HeaderMap, origin: hyper::header::HeaderValue) {
+    headers.insert(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.insert(
+        hyper::header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        hyper::header::HeaderValue::from_static("true"),
+    );
+    headers.append(
+        hyper::header::VARY,
+        hyper::header::HeaderValue::from_static("Origin"),
+    );
+}
+
+/// A preflight of a site of `allowed_origins`, which the proxy answers itself. Every value is
+/// checked to be what such a header may carry: each goes into the answer as it came.
+#[derive(Debug, PartialEq)]
+pub struct Preflight<'h> {
+    /// `Origin`, trimmed.
+    origin: &'h [u8],
+    /// `Access-Control-Request-Method`: a method.
+    method: &'h [u8],
+    /// `Access-Control-Request-Headers`: names of headers, with commas between them.
+    headers: Option<&'h [u8]>,
+}
+
+impl Preflight<'_> {
+    /// The headers of the answer.
+    fn answer_headers(&self) -> Vec<(&'static str, &[u8])> {
+        let mut result = vec![
+            (ALLOW_ORIGIN, self.origin),
+            (ALLOW_CREDENTIALS, b"true".as_slice()),
+            ("Access-Control-Allow-Methods", self.method),
+        ];
+
+        if let Some(headers) = self.headers {
+            result.push(("Access-Control-Allow-Headers", headers));
+        }
+
+        result.push((
+            "Vary",
+            b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers".as_slice(),
+        ));
+
+        result
+    }
+
+    /// The answer as the h1 pipeline writes it: `204`, no body. `keep_alive`: the connection goes
+    /// on after it.
+    pub fn h1_answer(&self, keep_alive: bool) -> Vec<u8> {
+        let mut out = crate::h1_utils::Http1HeadersBuilder::new();
+        out.push_response_first_line(204);
+
+        for (name, value) in self.answer_headers() {
+            out.push_raw_payload(name.as_bytes());
+            out.push_raw_payload(b": ");
+            out.push_raw_payload(value);
+            out.push_cl_cr();
+        }
+
+        out.push_header("Access-Control-Max-Age", &PREFLIGHT_MAX_AGE.to_string());
+
+        if !keep_alive {
+            out.push_header("Connection", "close");
+        }
+
+        out.push_cl_cr();
+        out.into_bytes()
+    }
+
+    /// The answer as the hyper path gives it.
+    pub fn hyper_answer(&self) -> hyper::Response<BoxBody<Bytes, String>> {
+        let mut builder = hyper::Response::builder().status(hyper::StatusCode::NO_CONTENT);
+
+        for (name, value) in self.answer_headers() {
+            builder = builder.header(name, value);
+        }
+
+        builder
+            .header("Access-Control-Max-Age", PREFLIGHT_MAX_AGE)
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(crate::to_hyper_error)
+                    .boxed(),
+            )
+            .unwrap()
+    }
+}
+
+/// A token of RFC 9110 - a method, a header name.
+fn is_token(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte))
+}
+
+/// Tokens with commas between them, and whitespace around the commas.
+fn is_token_list(value: &[u8]) -> bool {
+    value
+        .split(|&byte| byte == b',')
+        .all(|token| is_token(token.trim_ascii()))
+}
+
+/// The one value of the header `name` of a request - trimmed. `None`: none, or more than one.
+fn single_value<'h, I>(headers: impl Fn() -> I, name: &str) -> Option<&'h [u8]>
+where
+    I: Iterator<Item = (&'h [u8], &'h [u8])>,
+{
+    let mut values = headers()
+        .filter(|(header, _)| header.eq_ignore_ascii_case(name.as_bytes()))
+        .map(|(_, value)| value.trim_ascii());
+
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 /// An origin: a scheme, a host and a port - each as two origins are told apart by.
@@ -263,6 +407,77 @@ impl AllowedOrigins {
         &self.written
     }
 
+    /// The `Origin` of a request - trimmed - when an entry of `allowed_origins` names it: the
+    /// proxy does CORS of it. `None`: no `Origin`, more than one, or one no entry names - `*` names
+    /// none.
+    pub fn listed_origin<'h, I>(&self, headers: impl Fn() -> I) -> Option<&'h [u8]>
+    where
+        I: Iterator<Item = (&'h [u8], &'h [u8])>,
+    {
+        if self.origins.is_empty() {
+            return None;
+        }
+
+        let origin = single_value(headers, "origin")?;
+        let parsed = Origin::parse(origin)?;
+
+        self.origins.contains(&parsed).then_some(origin)
+    }
+
+    /// The preflight of a site of `allowed_origins` a request is, if it is one: `OPTIONS` with its
+    /// `Origin`, one `Access-Control-Request-Method` and at most one
+    /// `Access-Control-Request-Headers`, each what such a header may carry. `None`: any other
+    /// request - it goes on as it came.
+    pub fn preflight<'h, I>(&self, method: &[u8], headers: impl Fn() -> I) -> Option<Preflight<'h>>
+    where
+        I: Iterator<Item = (&'h [u8], &'h [u8])>,
+    {
+        if method != b"OPTIONS" {
+            return None;
+        }
+
+        let origin = self.listed_origin(&headers)?;
+
+        let method = single_value(&headers, "access-control-request-method")?;
+        if !is_token(method) {
+            return None;
+        }
+
+        let asked_headers = headers()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(b"access-control-request-headers"))
+            .count();
+
+        let requested_headers = match asked_headers {
+            0 => None,
+            1 => {
+                let value = single_value(&headers, "access-control-request-headers")?;
+                if !is_token_list(value) {
+                    return None;
+                }
+                Some(value)
+            }
+            _ => return None,
+        };
+
+        Some(Preflight {
+            origin,
+            method,
+            headers: requested_headers,
+        })
+    }
+
+    /// [`Self::preflight`] of a request of the hyper path.
+    pub fn preflight_hyper<'r, B>(&self, req: &'r hyper::Request<B>) -> Option<Preflight<'r>> {
+        self.preflight(req.method().as_str().as_bytes(), || {
+            hyper_headers(req.headers())
+        })
+    }
+
+    /// [`Self::listed_origin`] of the headers of a request of the hyper path.
+    pub fn listed_origin_hyper<'r>(&self, headers: &'r hyper::HeaderMap) -> Option<&'r [u8]> {
+        self.listed_origin(|| hyper_headers(headers))
+    }
+
     /// Whether a request is refused - see the module. `method` and `opens_websocket` are of the
     /// request, `headers` gives its headers, each as its name and its value - asked for only when
     /// the request is looked at. `host`: its `Host` or `:authority`. `tls`: the endpoint has TLS.
@@ -338,15 +553,18 @@ impl AllowedOrigins {
         self.refuses(
             req.method().as_str().as_bytes(),
             opens_websocket,
-            || {
-                req.headers()
-                    .iter()
-                    .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
-            },
+            || hyper_headers(req.headers()),
             host,
             tls,
         )
     }
+}
+
+/// The headers of a request of the hyper path, each as its name and its value.
+fn hyper_headers(headers: &hyper::HeaderMap) -> impl Iterator<Item = (&[u8], &[u8])> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
 }
 
 #[cfg(test)]
@@ -741,6 +959,221 @@ mod tests {
 
         assert!(request("https://sa.example.com"));
         assert!(!request("https://admin.example.com"));
+    }
+
+    fn preflight_of<'h>(
+        allowed: &AllowedOrigins,
+        method: &str,
+        headers: &'h [(&'h str, &'h str)],
+    ) -> Option<Preflight<'h>> {
+        allowed.preflight(method.as_bytes(), || {
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_bytes(), value.as_bytes()))
+        })
+    }
+
+    #[test]
+    fn a_preflight_of_a_listed_origin_is_answered_by_the_proxy() {
+        let list = allowed(&["https://admin.example.com"]);
+        let headers = [
+            ("Origin", " https://admin.example.com"),
+            ("Access-Control-Request-Method", "POST"),
+            (
+                "Access-Control-Request-Headers",
+                "content-type, x-request-id",
+            ),
+        ];
+
+        let preflight = preflight_of(&list, "OPTIONS", &headers).unwrap();
+        assert_eq!(
+            preflight,
+            Preflight {
+                origin: b"https://admin.example.com",
+                method: b"POST",
+                headers: Some(b"content-type, x-request-id"),
+            }
+        );
+
+        let answer = String::from_utf8(preflight.h1_answer(true)).unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{answer}"
+        );
+        for line in [
+            "Access-Control-Allow-Origin: https://admin.example.com\r\n",
+            "Access-Control-Allow-Credentials: true\r\n",
+            "Access-Control-Allow-Methods: POST\r\n",
+            "Access-Control-Allow-Headers: content-type, x-request-id\r\n",
+            "Access-Control-Max-Age: 600\r\n",
+            "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n",
+        ] {
+            assert!(answer.contains(line), "{line}: {answer}");
+        }
+        assert!(answer.ends_with("\r\n\r\n"), "{answer}");
+        assert!(!answer.contains("Connection: close"), "{answer}");
+        assert!(String::from_utf8(preflight.h1_answer(false))
+            .unwrap()
+            .contains("Connection: close\r\n"));
+
+        let hyper = preflight.hyper_answer();
+        assert_eq!(hyper.status(), hyper::StatusCode::NO_CONTENT);
+        assert_eq!(
+            hyper.headers()[hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://admin.example.com"
+        );
+        assert_eq!(
+            hyper.headers()[hyper::header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+            "true"
+        );
+
+        // Without headers asked for: none allowed.
+        let headers = [
+            ("Origin", "https://admin.example.com"),
+            ("Access-Control-Request-Method", "DELETE"),
+        ];
+        let preflight = preflight_of(&list, "OPTIONS", &headers).unwrap();
+        assert_eq!(preflight.headers, None);
+        assert!(!String::from_utf8(preflight.h1_answer(true))
+            .unwrap()
+            .contains("Access-Control-Allow-Headers"));
+    }
+
+    #[test]
+    fn any_other_request_is_no_preflight_of_the_proxy() {
+        let list = allowed(&["https://admin.example.com", "*"]);
+        let origin = ("Origin", "https://admin.example.com");
+        let method = ("Access-Control-Request-Method", "POST");
+
+        // What a case is called, the method, the headers.
+        type Case<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+
+        let cases: [Case; 9] = [
+            ("not OPTIONS", "POST", vec![origin, method]),
+            ("no method asked for", "OPTIONS", vec![origin]),
+            ("no Origin", "OPTIONS", vec![method]),
+            (
+                "another origin - `*` names none",
+                "OPTIONS",
+                vec![("Origin", "https://evil.example.com"), method],
+            ),
+            (
+                "the own origin, not listed",
+                "OPTIONS",
+                vec![("Origin", "https://sa.example.com"), method],
+            ),
+            ("Origin twice", "OPTIONS", vec![origin, origin, method]),
+            (
+                "a method which is not one",
+                "OPTIONS",
+                vec![origin, ("Access-Control-Request-Method", "PO ST")],
+            ),
+            (
+                "headers which are not names",
+                "OPTIONS",
+                vec![
+                    origin,
+                    method,
+                    ("Access-Control-Request-Headers", "content-type, , x"),
+                ],
+            ),
+            (
+                "headers asked for twice",
+                "OPTIONS",
+                vec![
+                    origin,
+                    method,
+                    ("Access-Control-Request-Headers", "content-type"),
+                    ("Access-Control-Request-Headers", "x-other"),
+                ],
+            ),
+        ];
+
+        for (case, request_method, headers) in cases {
+            assert_eq!(
+                preflight_of(&list, request_method, &headers),
+                None,
+                "{case}"
+            );
+        }
+
+        // `*` alone: CORS is the upstream's.
+        let every = allowed(&["*"]);
+        assert_eq!(preflight_of(&every, "OPTIONS", &[origin, method]), None);
+    }
+
+    #[test]
+    fn the_listed_origin_is_the_one_of_an_entry() {
+        let list = allowed(&["https://admin.example.com", "ops.example.com:8443"]);
+        let listed = |headers: &[(&str, &str)]| {
+            list.listed_origin(|| {
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.as_bytes(), value.as_bytes()))
+            })
+            .map(|origin| String::from_utf8(origin.to_vec()).unwrap())
+        };
+
+        assert_eq!(
+            listed(&[("origin", "https://ADMIN.example.com\t")]).as_deref(),
+            Some("https://ADMIN.example.com")
+        );
+        assert_eq!(
+            listed(&[("Origin", "https://ops.example.com:8443")]).as_deref(),
+            Some("https://ops.example.com:8443")
+        );
+        assert_eq!(listed(&[("Origin", "https://sa.example.com")]), None);
+        assert_eq!(listed(&[("Origin", "null")]), None);
+        assert_eq!(listed(&[]), None);
+        assert_eq!(
+            listed(&[
+                ("Origin", "https://admin.example.com"),
+                ("Origin", "https://admin.example.com")
+            ]),
+            None
+        );
+
+        let none = allowed(&["*"]);
+        assert_eq!(
+            none.listed_origin(
+                || [(b"origin".as_slice(), b"https://a.example.com".as_slice())].into_iter()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_cors_headers_of_an_answer_replace_the_upstreams() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            hyper::header::HeaderValue::from_static("*"),
+        );
+        headers.insert(
+            hyper::header::VARY,
+            hyper::header::HeaderValue::from_static("Accept-Encoding"),
+        );
+
+        put_cors_headers(
+            &mut headers,
+            hyper::header::HeaderValue::from_static("https://admin.example.com"),
+        );
+
+        let origins: Vec<_> = headers
+            .get_all(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .iter()
+            .collect();
+        assert_eq!(origins, ["https://admin.example.com"]);
+        assert_eq!(
+            headers[hyper::header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+            "true"
+        );
+        let vary: Vec<_> = headers.get_all(hyper::header::VARY).iter().collect();
+        assert_eq!(vary, ["Accept-Encoding", "Origin"]);
+
+        assert!(is_cors_answer_header(b"access-control-allow-origin"));
+        assert!(is_cors_answer_header(b"Access-Control-Allow-Credentials"));
+        assert!(!is_cors_answer_header(b"Access-Control-Allow-Methods"));
     }
 
     #[test]

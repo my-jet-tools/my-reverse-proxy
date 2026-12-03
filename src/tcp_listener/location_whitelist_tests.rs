@@ -2295,6 +2295,7 @@ where
 enum Request {
     Get,
     Post,
+    Options,
     /// `GET` with `Upgrade: websocket`: what a browser opens a websocket of http/1.1 with.
     WebsocketOverHttp1,
     /// The extended `CONNECT` of RFC 8441: what a browser opens a websocket of h2 with.
@@ -2320,6 +2321,7 @@ where
 
     let method = match request_kind {
         Request::Post => hyper::Method::POST,
+        Request::Options => hyper::Method::OPTIONS,
         Request::Get | Request::WebsocketOverHttp1 => hyper::Method::GET,
         Request::WebsocketOverH2 => panic!("an extended CONNECT is of h2"),
     };
@@ -2376,6 +2378,7 @@ where
     let method = match request_kind {
         Request::Get => hyper::Method::GET,
         Request::Post => hyper::Method::POST,
+        Request::Options => hyper::Method::OPTIONS,
         Request::WebsocketOverH2 => hyper::Method::CONNECT,
         Request::WebsocketOverHttp1 => panic!("an Upgrade is of http/1.1"),
     };
@@ -2564,9 +2567,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        crate::tcp_listener::https::ring_signature_verification_algorithms().supported_schemes()
     }
 }
 
@@ -3200,6 +3201,17 @@ async fn cross_origin_probe(
     request: Request,
     origin: SentOrigin,
 ) -> Outcome {
+    cross_origin_probe_with(endpoint, endpoint_lines, request, origin, &[]).await
+}
+
+/// [`cross_origin_probe`], with `extra` headers.
+async fn cross_origin_probe_with(
+    endpoint: Endpoint,
+    endpoint_lines: &str,
+    request: Request,
+    origin: SentOrigin,
+    extra: &[(&str, &str)],
+) -> Outcome {
     let upstream = Upstream::start().await;
     let port = free_port().await;
 
@@ -3214,6 +3226,7 @@ async fn cross_origin_probe(
         .as_deref()
         .map(|origin| ("origin", origin))
         .into_iter()
+        .chain(extra.iter().copied())
         .collect();
 
     let reply = match endpoint.client() {
@@ -3398,5 +3411,144 @@ async fn an_allowed_origin_which_is_not_one_refuses_the_host() {
 
         let err = try_apply_settings(&yaml).await.unwrap_err();
         assert!(err.contains("allowed_origins: "), "{entry}: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CORS of the sites of `allowed_origins`
+// ---------------------------------------------------------------------------------------------
+
+/// What a browser asks before a `POST` of `application/json` with credentials to another site.
+const PREFLIGHT_OF_A_JSON_POST: &[(&str, &str)] = &[
+    ("access-control-request-method", "POST"),
+    ("access-control-request-headers", "content-type"),
+];
+
+impl Outcome {
+    /// The value of the response header `name` (lowercase), if it came once.
+    fn response_header(&self, name: &str) -> Option<&str> {
+        let mut values = self
+            .response_headers
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    }
+}
+
+/// A preflight of a site of `allowed_origins` is answered by the proxy - the upstream, which may
+/// refuse every `OPTIONS`, never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preflight_of_an_allowed_origin_is_answered_by_the_proxy() {
+    my_tls::install_default_crypto_providers();
+
+    for endpoint in HTTP_ENDPOINTS {
+        let outcome = cross_origin_probe_with(
+            endpoint,
+            ALLOWED_ORIGIN_LINES,
+            Request::Options,
+            SentOrigin::Literal("https://admin.example.com"),
+            PREFLIGHT_OF_A_JSON_POST,
+        )
+        .await;
+
+        assert!(
+            outcome.status == Some(204) && outcome.upstream_requests.is_empty(),
+            "{endpoint:?}: {outcome:#?}"
+        );
+
+        for (name, value) in [
+            ("access-control-allow-origin", "https://admin.example.com"),
+            ("access-control-allow-credentials", "true"),
+            ("access-control-allow-methods", "POST"),
+            ("access-control-allow-headers", "content-type"),
+            ("access-control-max-age", "600"),
+        ] {
+            assert_eq!(
+                outcome.response_header(name),
+                Some(value),
+                "{endpoint:?}, {name}: {outcome:#?}"
+            );
+        }
+    }
+}
+
+/// A preflight of a site `allowed_origins` does not name goes on to the upstream as before: CORS
+/// of it is the upstream's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preflight_of_another_origin_goes_to_the_upstream() {
+    my_tls::install_default_crypto_providers();
+
+    for endpoint in HTTP_ENDPOINTS {
+        let outcome = cross_origin_probe_with(
+            endpoint,
+            ALLOWED_ORIGIN_LINES,
+            Request::Options,
+            SentOrigin::Literal("https://evil.example.com"),
+            PREFLIGHT_OF_A_JSON_POST,
+        )
+        .await;
+
+        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
+        assert_eq!(
+            outcome.response_header("access-control-allow-origin"),
+            None,
+            "{endpoint:?}: {outcome:#?}"
+        );
+    }
+}
+
+/// The answer of the upstream to a request of a site of `allowed_origins` carries the CORS headers
+/// of it - the page reads it; the one to a request of the endpoint's own site does not need them,
+/// and does not get them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_to_an_allowed_origin_carries_its_cors_headers() {
+    my_tls::install_default_crypto_providers();
+
+    for endpoint in HTTP_ENDPOINTS {
+        for request in [Request::Post, Request::Get] {
+            let outcome = cross_origin_probe(
+                endpoint,
+                ALLOWED_ORIGIN_LINES,
+                request,
+                SentOrigin::Literal("https://admin.example.com"),
+            )
+            .await;
+
+            assert!(outcome.served(), "{endpoint:?}, {request:?}: {outcome:#?}");
+            assert_eq!(
+                outcome.response_header("access-control-allow-origin"),
+                Some("https://admin.example.com"),
+                "{endpoint:?}, {request:?}: {outcome:#?}"
+            );
+            assert_eq!(
+                outcome.response_header("access-control-allow-credentials"),
+                Some("true"),
+                "{endpoint:?}, {request:?}: {outcome:#?}"
+            );
+            assert!(
+                outcome
+                    .response_headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("vary: Origin")),
+                "{endpoint:?}, {request:?}: {outcome:#?}"
+            );
+        }
+
+        let own = cross_origin_probe(
+            endpoint,
+            ALLOWED_ORIGIN_LINES,
+            Request::Post,
+            SentOrigin::Own,
+        )
+        .await;
+
+        assert!(own.served(), "{endpoint:?}: {own:#?}");
+        assert_eq!(
+            own.response_header("access-control-allow-origin"),
+            None,
+            "{endpoint:?}: {own:#?}"
+        );
     }
 }

@@ -1266,8 +1266,6 @@ impl ServerCertVerifier for AcceptAnyServerCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        crate::tcp_listener::https::ring_signature_verification_algorithms().supported_schemes()
     }
 }
