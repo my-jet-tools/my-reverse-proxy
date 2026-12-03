@@ -23,6 +23,9 @@ pub struct HttpEndpointInfo {
     /// a request without them closes its connection without a word. See
     /// [`crate::required_headers`].
     pub request_with_header_only: crate::required_headers::RequiredHeaders,
+    /// `allowed_origins:` - the sites besides its own whose pages may send the endpoint a `POST`
+    /// or open a websocket of it. See [`crate::cross_origin`].
+    pub allowed_origins: crate::cross_origin::AllowedOrigins,
     /// `api_keys_auth` of the endpoint, or of its template - `None`: not set, or `none`. It is
     /// not checked by it: each location carries the set it resolves to (its own, `none`, or this
     /// one) in [`ProxyPassLocationConfig::api_keys_auth`]. Kept for the dashboard, which tells a
@@ -98,6 +101,7 @@ pub struct HttpEndpointInfoParams {
     pub inject_country: bool,
     pub cloudflare: bool,
     pub request_with_header_only: crate::required_headers::RequiredHeaders,
+    pub allowed_origins: crate::cross_origin::AllowedOrigins,
     pub api_keys_auth: Option<String>,
     pub g_auth: Option<String>,
     pub oauth: Option<String>,
@@ -134,6 +138,7 @@ impl HttpEndpointInfo {
             inject_country,
             cloudflare,
             request_with_header_only,
+            allowed_origins,
             api_keys_auth,
             g_auth,
             oauth,
@@ -182,6 +187,7 @@ impl HttpEndpointInfo {
             inject_country,
             cloudflare,
             request_with_header_only,
+            allowed_origins,
             api_keys_auth,
             listen_endpoint_type,
             g_auth,

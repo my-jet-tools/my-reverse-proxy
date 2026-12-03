@@ -98,6 +98,11 @@ pub struct HostSettingsSummary {
     pub request_with_header_only: Vec<String>,
 
     #[property(
+        description = "allowed_origins of the endpoint as written: the sites besides its own whose pages may send it a request a browser carries its cookies and client certificate with - any method but GET, HEAD and OPTIONS, and the opening of a websocket. An origin (https://admin.example.com), a host of https (admin.example.com), or '*' for every site. A request with an Origin of any other site is answered 403 and never reaches the upstream; one without Origin is not of a browser and goes on. Empty: the endpoint's own origin alone"
+    )]
+    pub allowed_origins: Vec<String>,
+
+    #[property(
         description = "True if the host was read from a url of real_time_configurations rather than from a settings file"
     )]
     pub dynamic: bool,
@@ -369,6 +374,7 @@ pub fn build_settings_summary(
                 .as_ref()
                 .map(|headers| headers.masked())
                 .unwrap_or_default(),
+            allowed_origins: host.endpoint.allowed_origins.clone().unwrap_or_default(),
             dynamic,
             additional_host_of,
             locations,

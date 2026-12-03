@@ -353,6 +353,9 @@ pub struct HttpEndpointInfoModel {
     // `request_with_header_only`: the names of the headers every request has to come with -
     // never their values.
     pub request_with_header_only: Vec<String>,
+    // `allowed_origins`: the sites besides its own whose pages may send the endpoint a `POST` or
+    // open a websocket of it, as the settings write them. Empty: its own origin alone.
+    pub allowed_origins: Vec<String>,
     // `api_keys_auth` of the endpoint (or of its template): the set of keys every location of it
     // requires in `X-Api-Key`, unless the location names its own set or `none`.
     pub api_keys_auth: Option<String>,
@@ -410,6 +413,7 @@ impl HttpEndpointInfoModel {
                 .names()
                 .map(|name| name.to_string())
                 .collect(),
+            allowed_origins: endpoint.allowed_origins.as_written().to_vec(),
             api_keys_auth: endpoint.api_keys_auth.clone(),
             country_list,
             country_list_countries,
@@ -468,6 +472,7 @@ impl HttpEndpointInfoModel {
             cloudflare: false,
             cloudflare_ranges_missing: false,
             request_with_header_only: Vec::new(),
+            allowed_origins: Vec::new(),
             api_keys_auth: None,
             country_list,
             country_list_countries,

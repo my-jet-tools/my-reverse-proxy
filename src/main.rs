@@ -11,6 +11,7 @@ mod access_log;
 mod api_keys;
 mod app;
 mod cloudflare;
+mod cross_origin;
 mod flows;
 mod forwarded_user;
 mod required_headers;

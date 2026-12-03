@@ -47,6 +47,9 @@ pub enum ProxyPassError {
     /// A location with `network_key` refused the request - its body did not open, came plain, is
     /// a replay, or the location's key is not installed. Answered with its status and text.
     EncryptedLocation(crate::encrypted_location::EncryptedLocationRefusal),
+    /// A page of another site sent the request - a `POST`, a websocket - and `allowed_origins` of
+    /// the endpoint does not name that site. Answered `403`. See [`crate::cross_origin`].
+    CrossSiteRequest,
 }
 
 impl ProxyPassError {

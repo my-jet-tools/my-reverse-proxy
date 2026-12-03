@@ -34,6 +34,11 @@ pub struct EndpointSettings {
     /// a request without them closes its connection without a word. They never reach an
     /// upstream, and their values are never logged. See [`crate::required_headers`].
     pub request_with_header_only: Option<RequestWithHeaderOnlySettings>,
+    /// The sites besides its own whose pages may send the endpoint a request a browser carries
+    /// its cookies and client certificate with - a `POST`, a websocket - as origins
+    /// (`https://admin.example.com`) or hosts of `https` (`admin.example.com`); `*`: every site.
+    /// Any other site's request is answered `403`. See [`crate::cross_origin`].
+    pub allowed_origins: Option<Vec<String>>,
     pub whitelisted_ip: Option<String>,
     /// The id of a list of `country_white_lists`: a client is served only from a country of it.
     /// Together with `whitelisted_ip` a client has to pass both.

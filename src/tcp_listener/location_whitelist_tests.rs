@@ -2287,18 +2287,55 @@ async fn get_over_http1<S>(stream: S, host: &str, headers: &[(&str, &str)]) -> R
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    request_over_http1(stream, Request::Get, host, headers).await
+}
+
+/// What a probe sends: a method, or the opening of a websocket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Request {
+    Get,
+    Post,
+    /// `GET` with `Upgrade: websocket`: what a browser opens a websocket of http/1.1 with.
+    WebsocketOverHttp1,
+    /// The extended `CONNECT` of RFC 8441: what a browser opens a websocket of h2 with.
+    WebsocketOverH2,
+}
+
+async fn request_over_http1<S>(
+    stream: S,
+    request_kind: Request,
+    host: &str,
+    headers: &[(&str, &str)],
+) -> Reply
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) =
         match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
             Ok(result) => result,
             Err(err) => return Reply::none(format!("http/1.1 handshake failed: {err:?}")),
         };
 
-    tokio::spawn(connection);
+    tokio::spawn(connection.with_upgrades());
+
+    let method = match request_kind {
+        Request::Post => hyper::Method::POST,
+        Request::Get | Request::WebsocketOverHttp1 => hyper::Method::GET,
+        Request::WebsocketOverH2 => panic!("an extended CONNECT is of h2"),
+    };
 
     let mut request = hyper::Request::builder()
-        .method(hyper::Method::GET)
+        .method(method)
         .uri("/")
         .header("host", host);
+
+    if request_kind == Request::WebsocketOverHttp1 {
+        request = request
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    }
 
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -2313,6 +2350,19 @@ async fn get_over_h2<S>(stream: S, scheme: &str, host: &str, headers: &[(&str, &
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    request_over_h2(stream, Request::Get, scheme, host, headers).await
+}
+
+async fn request_over_h2<S>(
+    stream: S,
+    request_kind: Request,
+    scheme: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+) -> Reply
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) =
         match hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
             .await
@@ -2323,15 +2373,32 @@ where
 
     tokio::spawn(connection);
 
+    let method = match request_kind {
+        Request::Get => hyper::Method::GET,
+        Request::Post => hyper::Method::POST,
+        Request::WebsocketOverH2 => hyper::Method::CONNECT,
+        Request::WebsocketOverHttp1 => panic!("an Upgrade is of http/1.1"),
+    };
+
     let mut request = hyper::Request::builder()
-        .method(hyper::Method::GET)
+        .method(method)
         .uri(format!("{scheme}://{host}/"));
+
+    if request_kind == Request::WebsocketOverH2 {
+        request = request.header("sec-websocket-version", "13");
+    }
 
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
 
-    let request = request.body(Empty::<Bytes>::new()).unwrap();
+    let mut request = request.body(Empty::<Bytes>::new()).unwrap();
+
+    if request_kind == Request::WebsocketOverH2 {
+        request
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+    }
 
     into_reply(tokio::time::timeout(TIMEOUT, sender.send_request(request)).await).await
 }
@@ -3084,4 +3151,252 @@ async fn a_required_header_which_can_not_be_taken_away_refuses_the_host() {
     let err = try_apply_settings(&yaml).await.unwrap_err();
     assert!(err.contains("can not be required"), "{err}");
     assert!(!err.contains(ZONE_SECRET), "{err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `allowed_origins`: a request of another site's page
+// ---------------------------------------------------------------------------------------------
+
+/// The `Origin` a probe of `allowed_origins` sends.
+#[derive(Debug, Clone, Copy)]
+enum SentOrigin {
+    /// No `Origin`: not a browser.
+    None,
+    /// The request's own: the scheme of the endpoint, `localhost` and the port of the endpoint.
+    Own,
+    /// The own one, the host in capitals.
+    OwnInCapitals,
+    /// The own one, of another port.
+    OtherPort,
+    /// The own one, of the other scheme.
+    OtherScheme,
+    /// As it is.
+    Literal(&'static str),
+}
+
+impl SentOrigin {
+    /// The value for a request to `endpoint` on `port` - `None`: no header.
+    fn value(self, endpoint: Endpoint, port: u16) -> Option<String> {
+        let (scheme, other_scheme) = match endpoint {
+            Endpoint::Http | Endpoint::Http2 => ("http", "https"),
+            _ => ("https", "http"),
+        };
+
+        match self {
+            Self::None => None,
+            Self::Own => Some(format!("{scheme}://localhost:{port}")),
+            Self::OwnInCapitals => Some(format!("{scheme}://LOCALHOST:{port}")),
+            Self::OtherPort => Some(format!("{scheme}://localhost:{}", port + 1)),
+            Self::OtherScheme => Some(format!("{other_scheme}://localhost:{port}")),
+            Self::Literal(origin) => Some(origin.to_string()),
+        }
+    }
+}
+
+/// One `request` with `origin` to an endpoint of `endpoint`'s type with `endpoint_lines`.
+async fn cross_origin_probe(
+    endpoint: Endpoint,
+    endpoint_lines: &str,
+    request: Request,
+    origin: SentOrigin,
+) -> Outcome {
+    let upstream = Upstream::start().await;
+    let port = free_port().await;
+
+    let yaml = client_ip_yaml(endpoint, port, upstream.port, endpoint_lines, "");
+
+    apply_settings(&yaml).await;
+    serve(port);
+
+    let host = format!("localhost:{port}");
+    let origin = origin.value(endpoint, port);
+    let headers: Vec<(&str, &str)> = origin
+        .as_deref()
+        .map(|origin| ("origin", origin))
+        .into_iter()
+        .collect();
+
+    let reply = match endpoint.client() {
+        Client::PlainHttp1 => {
+            request_over_http1(connect(port).await, request, &host, &headers).await
+        }
+        Client::PlainH2 => {
+            request_over_h2(connect(port).await, request, "http", &host, &headers).await
+        }
+        Client::TlsHttp1 => match connect_tls(port, "localhost", b"http/1.1", None).await {
+            Ok(stream) => request_over_http1(stream, request, &host, &headers).await,
+            Err(err) => Reply::none(err),
+        },
+        Client::TlsH2 => match connect_tls(port, "localhost", b"h2", None).await {
+            Ok(stream) => request_over_h2(stream, request, "https", &host, &headers).await,
+            Err(err) => Reply::none(err),
+        },
+    };
+
+    let mut outcome = Outcome::new(reply, &upstream).await;
+    outcome.settings = yaml;
+    outcome
+}
+
+impl Outcome {
+    /// Refused as a request of another site's page: `403` with the short line, and the upstream
+    /// saw nothing.
+    fn refused_as_cross_site(&self) -> bool {
+        self.status == Some(403)
+            && self.body == crate::cross_origin::REFUSAL_TEXT
+            && self.upstream_requests.is_empty()
+    }
+}
+
+const ALLOWED_ORIGIN_LINES: &str =
+    "      allowed_origins:\n      - https://admin.example.com\n      - ops.example.com:8443\n";
+
+/// A `POST` of the request's own origin, or of no browser at all, goes on - on every endpoint type
+/// which reads requests, through the h1 pipeline and through hyper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_post_of_the_own_origin_or_without_origin_is_served() {
+    my_tls::install_default_crypto_providers();
+
+    for origin in [SentOrigin::None, SentOrigin::Own, SentOrigin::OwnInCapitals] {
+        for endpoint in HTTP_ENDPOINTS {
+            let outcome = cross_origin_probe(endpoint, "", Request::Post, origin).await;
+            assert!(outcome.served(), "{origin:?}, {endpoint:?}: {outcome:#?}");
+        }
+    }
+}
+
+/// A `POST` of another site's page is answered `403` and goes no further: another host, another
+/// port, another scheme, `null`, something which is not an origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_post_of_another_origin_is_refused() {
+    my_tls::install_default_crypto_providers();
+
+    for origin in [
+        SentOrigin::Literal("https://evil.example.com"),
+        SentOrigin::OtherPort,
+        SentOrigin::OtherScheme,
+        SentOrigin::Literal("null"),
+        SentOrigin::Literal("localhost"),
+    ] {
+        for endpoint in HTTP_ENDPOINTS {
+            let outcome = cross_origin_probe(endpoint, "", Request::Post, origin).await;
+            assert!(
+                outcome.refused_as_cross_site(),
+                "{origin:?}, {endpoint:?}: {outcome:#?}"
+            );
+        }
+    }
+}
+
+/// `allowed_origins` lets the sites it names in - and those alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_origin_of_allowed_origins_is_served() {
+    my_tls::install_default_crypto_providers();
+
+    for endpoint in HTTP_ENDPOINTS {
+        for origin in [
+            "https://admin.example.com",
+            "https://admin.example.com:443",
+            "https://ops.example.com:8443",
+        ] {
+            let outcome = cross_origin_probe(
+                endpoint,
+                ALLOWED_ORIGIN_LINES,
+                Request::Post,
+                SentOrigin::Literal(origin),
+            )
+            .await;
+            assert!(outcome.served(), "{origin}, {endpoint:?}: {outcome:#?}");
+        }
+
+        for origin in ["http://admin.example.com", "https://ops.example.com"] {
+            let outcome = cross_origin_probe(
+                endpoint,
+                ALLOWED_ORIGIN_LINES,
+                Request::Post,
+                SentOrigin::Literal(origin),
+            )
+            .await;
+            assert!(
+                outcome.refused_as_cross_site(),
+                "{origin}, {endpoint:?}: {outcome:#?}"
+            );
+        }
+
+        // The own origin goes on next to the list.
+        let outcome = cross_origin_probe(
+            endpoint,
+            ALLOWED_ORIGIN_LINES,
+            Request::Post,
+            SentOrigin::Own,
+        )
+        .await;
+        assert!(outcome.served(), "own, {endpoint:?}: {outcome:#?}");
+    }
+}
+
+/// A `GET` is not looked at: another site's page may link to the endpoint, or load an image of
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_of_another_origin_is_served() {
+    my_tls::install_default_crypto_providers();
+
+    for endpoint in HTTP_ENDPOINTS {
+        let outcome = cross_origin_probe(
+            endpoint,
+            "",
+            Request::Get,
+            SentOrigin::Literal("https://evil.example.com"),
+        )
+        .await;
+        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
+    }
+}
+
+/// A websocket another site's page opens is refused before the upstream hears of it: with
+/// `Upgrade` of http/1.1 - through the h1 pipeline (`http`, `https`) and through hyper (`https2`
+/// with an http/1.1 client) -, and with the extended `CONNECT` of h2 (`http2`, `https2`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_websocket_opened_by_another_origin_is_refused() {
+    my_tls::install_default_crypto_providers();
+
+    let cases = [
+        (Endpoint::Http, Request::WebsocketOverHttp1),
+        (Endpoint::Https, Request::WebsocketOverHttp1),
+        (Endpoint::Https2OverHttp1, Request::WebsocketOverHttp1),
+        (Endpoint::Http2, Request::WebsocketOverH2),
+        (Endpoint::Https2OverH2, Request::WebsocketOverH2),
+    ];
+
+    for (endpoint, request) in cases {
+        for origin in [
+            SentOrigin::Literal("https://evil.example.com"),
+            SentOrigin::OtherPort,
+            SentOrigin::Literal("null"),
+        ] {
+            let outcome = cross_origin_probe(endpoint, "", request, origin).await;
+            assert!(
+                outcome.refused_as_cross_site(),
+                "{endpoint:?}, {request:?}, {origin:?}: {outcome:#?}"
+            );
+        }
+    }
+}
+
+/// An entry of `allowed_origins` which is not an origin refuses the host, with a word of why.
+#[tokio::test]
+async fn an_allowed_origin_which_is_not_one_refuses_the_host() {
+    for entry in [
+        "null",
+        "https://admin.example.com/",
+        "https://admin.example.com/api",
+    ] {
+        let port = free_port().await;
+        let yaml = format!(
+            "hosts:\n  localhost:{port}:\n    endpoint:\n      type: http\n      allowed_origins:\n      - \"{entry}\"\n    locations:\n    - proxy_pass_to: http://127.0.0.1:9\n"
+        );
+
+        let err = try_apply_settings(&yaml).await.unwrap_err();
+        assert!(err.contains("allowed_origins: "), "{entry}: {err}");
+    }
 }

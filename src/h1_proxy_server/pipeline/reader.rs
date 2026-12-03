@@ -540,6 +540,40 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         }
     }
 
+    // A request of another site's page - a `POST`, a websocket - which `allowed_origins` does not
+    // let in: `403`, and nothing of it goes upstream. After the oauth gate: the proxy's own OAuth
+    // server is of no upstream. See `crate::cross_origin`.
+    let cross_site = {
+        let buf = h1_reader.loop_buffer.get_data();
+        let (method, _) = request_headers.get_first_line(buf).get_verb_and_path();
+
+        let header = |position: &Option<crate::h1_utils::HeaderPosition>| {
+            position
+                .as_ref()
+                .filter(|position| position.end <= buf.len())
+                .map(|position| &buf[position.start..position.end])
+        };
+
+        end_point_info.allowed_origins.refuses(
+            method.as_bytes(),
+            header(&request_headers.upgrade_value)
+                .is_some_and(crate::cross_origin::upgrades_to_websocket),
+            || request_headers.headers_of(buf),
+            header(&request_headers.host_value),
+            end_point_info.listen_endpoint_type.is_https_or_mcp(),
+        )
+    };
+
+    if cross_site {
+        return respond_error(
+            queue_tx,
+            http_connection_info,
+            Some(&endpoint_for_error),
+            ProxyServerError::CrossSiteRequest,
+        )
+        .await;
+    }
+
     let location = match h1_reader
         .find_location(&request_headers, http_connection_info)
         .await

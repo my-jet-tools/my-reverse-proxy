@@ -33,6 +33,9 @@ pub enum ProxyServerError {
     /// request). Answered with 421 so the client re-opens a dedicated
     /// connection and performs mTLS against this endpoint's CA.
     MisdirectedClientCertRequired,
+    /// A page of another site sent the request - a `POST`, a websocket - and `allowed_origins` of
+    /// the endpoint does not name that site. Answered `403`. See [`crate::cross_origin`].
+    CrossSiteRequest,
 }
 
 /// Everything `serve_reverse_proxy` needs to do with a failed request, derived
@@ -156,6 +159,13 @@ impl ProxyServerError {
                 register_ip_failure: false,
             },
 
+            // A request of another site's page: refused, the source is not to blame.
+            Self::CrossSiteRequest => ErrorHandling {
+                page: Some(crate::cross_origin::H1_REFUSAL.as_slice()),
+                status_5xx: None,
+                register_ip_failure: false,
+            },
+
             // A fully-formed response the proxy itself produced — pass it through.
             Self::HttpResponse(payload) => ErrorHandling {
                 page: Some(payload.as_slice()),
@@ -229,6 +239,16 @@ mod tests {
             assert_eq!(h.status_5xx, None);
             assert!(h.register_ip_failure, "{:?}", err);
         }
+    }
+
+    #[test]
+    fn a_cross_site_request_is_answered_403_without_penalising_source() {
+        let h = ProxyServerError::CrossSiteRequest.error_handling();
+        let page = std::str::from_utf8(h.page.unwrap()).unwrap();
+        assert!(page.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{page}");
+        assert!(page.ends_with(crate::cross_origin::REFUSAL_TEXT), "{page}");
+        assert_eq!(h.status_5xx, None);
+        assert!(!h.register_ip_failure);
     }
 
     #[test]

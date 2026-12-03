@@ -175,6 +175,7 @@ mod tests {
                     inject_country: None,
                     cloudflare: None,
                     request_with_header_only: None,
+                    allowed_origins: None,
                     google_auth: None,
                     oauth: None,
                     whitelisted_ip: None,

@@ -113,6 +113,17 @@ impl HttpProxyPass {
             super::OAuthGateH2Outcome::Answered(response) => return Ok(Ok(response)),
         };
 
+        // A request of another site's page - a `POST`, a websocket - which `allowed_origins` does
+        // not let in: `403`, and nothing of it goes upstream - the same rule as the h1 pipeline
+        // has. After the oauth gate: the proxy's own OAuth server is of no upstream. See
+        // `crate::cross_origin`.
+        if self.endpoint_info.allowed_origins.refuses_hyper(
+            &req,
+            self.endpoint_info.listen_endpoint_type.is_https_or_mcp(),
+        ) {
+            return Err(ProxyPassError::CrossSiteRequest);
+        }
+
         let mut req = HttpRequestBuilder::new(req, client);
 
         let (request, content_source, location_index, location_debug, identity) = {

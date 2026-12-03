@@ -1854,6 +1854,54 @@ your zone (a Worker of another account can name any `Host`). In the zone add a T
 that modifies the request header with **Set static**: `X-Zone-Secret` = the same long random
 string. Keep the value in a variable; variable names are lower_cased.
 
+## Cross-site requests (`allowed_origins`)
+
+A browser attaches what it holds for a host - its cookies, its client certificate - to every
+request to that host, also to a request another site's page starts. A cookie can be held back
+with `SameSite`; a client certificate can not. So a foreign page can post a hidden form, or
+`fetch(url, {method: "POST", mode: "no-cors", credentials: "include"})`, and the action runs as
+the owner of the certificate (it can not read the answer); and it can open a websocket and read
+it - the same-origin rule does not cover websockets.
+
+The proxy checks the `Origin` header on every `http`, `https`, `http2` and `https2` endpoint. It
+is **on by default**: a request of another site is refused unless the endpoint lists that site.
+
+```yaml
+hosts:
+  sa.example.com:443:
+    endpoint:
+      type: https2
+      client_certificate_ca: admins_ca
+      # the sites besides sa.example.com itself whose pages may post here
+      allowed_origins:
+      - https://admin.example.com
+      - ops.example.com:8443        # a host means https://
+      - http://localhost:3000
+    locations:
+    - proxy_pass_to: http://10.0.0.4:8080
+```
+
+* Checked: requests of any method but `GET`, `HEAD` and `OPTIONS` (the CORS preflight), and the
+  opening of a websocket (`Upgrade: websocket`, and the h2 extended `CONNECT`). `GET`, `HEAD` and
+  `OPTIONS` go on as before.
+* No `Origin`: the request is not of a browser (curl, a service) - it goes on.
+* `Origin` of the request's own site goes on: the scheme, host and port of its `Host` /
+  `:authority`. The host in any case; a missing port is `443` / `80`. The scheme is `https` on an
+  endpoint with TLS; on a plain one it is what `X-Forwarded-Proto` of the TLS front says, else
+  `http` - so a plain endpoint behind Cloudflare takes the posts of its own `https` page.
+* Another origin goes on only if `allowed_origins` names it. `null`, a malformed origin and
+  `Origin` sent twice are always refused.
+* Refused: `403 Forbidden: cross-site request`, and nothing of the request reaches the upstream.
+  Nothing is logged.
+* `Origin` itself is passed to the upstream unchanged - it may check it as well.
+* An entry is an origin (`scheme://host[:port]`, no path) or a host with its port for an `https`
+  one. `null` is not accepted (every sandboxed frame and local file has it). `*` lets every site
+  in - for an endpoint other sites really call through CORS.
+* The proxy's own OAuth server paths (`oauth:`) are not checked; `tcp` and `mcp` endpoints read no
+  requests and are not checked.
+* Upgrading: a page that posts to **another** of your hosts (`ui.example.com` → `api.example.com`)
+  is refused from this version on, until the target endpoint lists it in `allowed_origins`.
+
 ## Settings up SSH tunnels.
 
 By default if there is no settings for SSH tunnel - SSH agent is used.

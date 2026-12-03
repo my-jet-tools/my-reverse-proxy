@@ -249,6 +249,11 @@ pub async fn compile_http_configuration(
     )
     .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
 
+    let allowed_origins = crate::cross_origin::AllowedOrigins::compile(
+        host_settings.endpoint.allowed_origins.as_deref(),
+    )
+    .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
+
     let rate_limit = match host_settings.endpoint.rate_limit.as_deref() {
         Some(rate) => Some(Arc::new(
             crate::types::RateLimiter::parse(rate, host_settings.endpoint.rate_limit_burst)
@@ -281,6 +286,7 @@ pub async fn compile_http_configuration(
         inject_country: host_settings.endpoint.get_inject_country(),
         cloudflare: host_settings.endpoint.get_cloudflare(),
         request_with_header_only,
+        allowed_origins,
         api_keys_auth: crate::api_keys::resolve_api_keys_auth(None, endpoint_api_keys_auth),
         g_auth,
         oauth,

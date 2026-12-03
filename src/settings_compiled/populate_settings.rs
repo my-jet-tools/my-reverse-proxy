@@ -654,6 +654,16 @@ pub fn compile_host(
                 host_settings.endpoint.request_with_header_only,
                 variables,
             )?,
+            allowed_origins: host_settings
+                .endpoint
+                .allowed_origins
+                .map(|origins| {
+                    origins
+                        .into_iter()
+                        .map(|origin| variables.apply_variables(origin))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?,
             whitelisted_ip: variables.apply_variables_opt(host_settings.endpoint.whitelisted_ip)?,
             whitelisted_country: variables
                 .apply_variables_opt(host_settings.endpoint.whitelisted_country)?,
