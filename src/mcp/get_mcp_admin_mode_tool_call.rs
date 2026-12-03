@@ -34,13 +34,18 @@ pub struct GetMcpAdminModeResponse {
         description = "Whether the tools which need admin mode work for this session: it is open, and this session comes from the address it is open for."
     )]
     pub open_for_this_session: bool,
+
+    #[property(
+        description = "Whether the tools which read what admin mode guards (get_secure_settings, get_admin_read_mode_ip_whitelist) work for this session: admin mode is open for it, or it comes from an address of the admin-read-mode-ip-whitelist."
+    )]
+    pub admin_read_for_this_session: bool,
 }
 
 pub struct GetMcpAdminModeHandler;
 
 impl ToolDefinition for GetMcpAdminModeHandler {
     const FUNC_NAME: &'static str = "get_mcp_admin_mode";
-    const DESCRIPTION: &'static str = "Whether MCP admin mode is open, for how many seconds more, and for which address and country. Admin mode is what the tools which change the proxy need: reload_settings, generate_private_key, set_gateway_connection, delete_gateway_connection, set_gateway_authorized_key, delete_gateway_authorized_key. It works only for the MCP sessions which come from the address the operator opened it from - with an encrypted call of the control port (POST /api/mcp/v1/admin-mode); no tool opens it, and a session from another address is refused. Call this before planning a series of changes: when it is closed, or not open for this session, ask the operator to open it. Reading is never gated.";
+    const DESCRIPTION: &'static str = "Whether MCP admin mode is open, for how many seconds more, and for which address and country. Admin mode is what the tools which change the proxy need: reload_settings, generate_private_key, set_gateway_connection, delete_gateway_connection, set_gateway_authorized_key, delete_gateway_authorized_key, set_secure_settings, set_admin_read_mode_ip_whitelist, and the reading get_secure_settings and get_admin_read_mode_ip_whitelist - which work without it too for a session from an address of the admin-read-mode-ip-whitelist. It works only for the MCP sessions which come from the address the operator opened it from - with an encrypted call of the control port (POST /api/mcp/v1/admin-mode); no tool opens it, and a session from another address is refused. Call this before planning a series of changes: when it is closed, or not open for this session, ask the operator to open it. Reading is never gated.";
 }
 
 #[async_trait::async_trait]
@@ -69,6 +74,7 @@ impl McpToolCallEx<GetMcpAdminModeInputData, GetMcpAdminModeResponse> for GetMcp
                 .mcp_admin_mode
                 .check_for(session, now)
                 .is_ok(),
+            admin_read_for_this_session: super::admin_read_is_open_for(ctx).is_ok(),
         })
     }
 }

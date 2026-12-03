@@ -46,6 +46,10 @@ pub struct SecureStoreModel {
     /// control API.
     #[prost(message, repeated, tag = "7")]
     pub network_key_pool: Vec<StoredNetworkKey>,
+    /// The addresses MCP sessions read the secure settings from without admin mode: entries of
+    /// `ip_white_lists` - addresses, ranges, subnets - but `*`. Empty - only in admin mode.
+    #[prost(string, repeated, tag = "8")]
+    pub admin_read_mode_ip_whitelist: Vec<String>,
 }
 
 /// A network key of the pool.
@@ -310,6 +314,7 @@ mod tests {
                 debug: false,
             }),
             settings_yaml: "hosts: {}\n".to_string(),
+            admin_read_mode_ip_whitelist: vec!["203.0.113.7".to_string()],
             network_key_pool: vec![
                 StoredNetworkKey {
                     id: "default".to_string(),

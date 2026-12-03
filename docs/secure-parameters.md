@@ -232,6 +232,9 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   is kept, the error quoting nothing of it - then keeps it. Like the dynamic settings file, it is
   applied by a reload: the MCP tool `reload_settings`, in admin mode. The initialize which opens the
   store applies the settings with the document, as the files are applied at the start.
+- Over MCP: `set_secure_settings` (admin mode) keeps the document the same way;
+  `get_secure_settings` reads it in admin mode, or from an address of the
+  admin-read-mode-ip-whitelist (see below).
 
 ## MCP admin mode
 
@@ -253,10 +256,16 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   runs only for a session which has come from that address alone.
 - While it is open, the MCP tools which change the proxy work: `reload_settings`,
   `generate_private_key`, `set_gateway_connection`, `delete_gateway_connection`,
-  `set_gateway_authorized_key`, `delete_gateway_authorized_key`. Closed, they answer that it is
-  closed and how it is opened.
-- Reading is never gated: `get_mcp_admin_mode`, `get_public_key`, `get_gateway_connections`,
-  `get_gateway_authorized_keys`. No MCP tool gives a private key.
+  `set_gateway_authorized_key`, `delete_gateway_authorized_key`, `set_secure_settings`,
+  `set_admin_read_mode_ip_whitelist`. Closed, they answer that it is closed and how it is opened.
+- The admin-read-mode-ip-whitelist (`admin_read_mode_ip_whitelist`, tag 8: IPv4 addresses, ranges,
+  subnets, never `*`): the addresses from which a session reads everything admin mode guards, with
+  no admin mode, and writes nothing - the tools which read what admin mode guards
+  (`get_secure_settings`, `get_admin_read_mode_ip_whitelist`) take admin mode or that list
+  (`admin_read_is_open_for`); set with `set_admin_read_mode_ip_whitelist` in admin mode only. A
+  session of this host or of several addresses is never in it.
+- Reading anything else is never gated - `get_mcp_admin_mode`, `get_public_key`,
+  `get_gateway_connections`, `get_gateway_authorized_keys`. No MCP tool gives a private key.
 
 ## Until initialize
 

@@ -470,6 +470,35 @@ impl SecureState {
         .map(|_| ())
     }
 
+    /// The addresses MCP sessions read the secure settings from without admin mode: none before
+    /// initialize.
+    pub fn admin_read_mode_ip_whitelist(&self) -> Vec<String> {
+        let opened = self.opened.load();
+
+        match opened.as_ref() {
+            Some(opened) => opened.model.lock().admin_read_mode_ip_whitelist.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Keeps `ip_whitelist` - checked with [`check_admin_read_mode_ip_whitelist`] - in place of the list
+    /// there was.
+    pub async fn set_admin_read_mode_ip_whitelist(
+        &self,
+        ip_whitelist: Vec<String>,
+    ) -> Result<(), SecureStoreError> {
+        self.change_store(|model| {
+            if model.admin_read_mode_ip_whitelist == ip_whitelist {
+                return Ok(false);
+            }
+
+            model.admin_read_mode_ip_whitelist = ip_whitelist;
+            Ok(true)
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// The gateway server of the store: none before initialize, or when none is set.
     pub fn gateway_server(&self) -> Option<StoredGatewayServer> {
         let opened = self.opened.load();
@@ -575,6 +604,31 @@ impl SecureState {
 
         Ok(true)
     }
+}
+
+/// The admin-read-mode-ip-whitelist: the addresses from which MCP sessions read, without admin
+/// mode, everything admin mode guards. Entries of `ip_white_lists` - IPv4 addresses, `from-to`
+/// ranges, subnets - and never `*`, which would let the whole internet read it. Whitespace around an entry is not part of it; an empty list is
+/// nobody.
+pub fn check_admin_read_mode_ip_whitelist(ip_whitelist: &[String]) -> Result<Vec<String>, String> {
+    ip_whitelist
+        .iter()
+        .map(|entry| {
+            let entry = entry.trim();
+
+            if entry == crate::types::WHITE_LIST_EVERYBODY {
+                return Err(
+                    "ip_whitelist: `*` would let anybody read what admin mode guards - name the addresses"
+                        .to_string(),
+                );
+            }
+
+            crate::types::check_ip_white_list_entry(entry)
+                .map_err(|err| format!("ip_whitelist: {err}"))?;
+
+            Ok(entry.to_string())
+        })
+        .collect()
 }
 
 /// The private keys of the store as signing keys, by their ids.
@@ -1055,6 +1109,54 @@ mod tests {
         assert!(again.gateway_authorized_keys.list().is_empty());
         assert_eq!(again.gateway_server(), None);
         assert!(again.private_keys.get("to-london").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_admin_read_mode_ip_whitelist_is_kept_by_the_store() {
+        let path = temporary_path("admin-read-mode");
+        let _ = std::fs::remove_file(&path);
+
+        let state = SecureState::new();
+        assert!(state.admin_read_mode_ip_whitelist().is_empty());
+        assert_eq!(
+            state
+                .set_admin_read_mode_ip_whitelist(vec!["203.0.113.7".to_string()])
+                .await,
+            Err(SecureStoreError::NotInitialized)
+        );
+
+        state.initialize(&path, &text(1), None).await.unwrap();
+
+        let ip_whitelist = check_admin_read_mode_ip_whitelist(&[
+            " 203.0.113.7 ".to_string(),
+            "198.51.100.0/24".to_string(),
+        ])
+        .unwrap();
+        state
+            .set_admin_read_mode_ip_whitelist(ip_whitelist)
+            .await
+            .unwrap();
+
+        let restarted = SecureState::new();
+        restarted.initialize(&path, &text(1), None).await.unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            restarted.admin_read_mode_ip_whitelist(),
+            ["203.0.113.7", "198.51.100.0/24"]
+        );
+    }
+
+    #[test]
+    fn an_admin_read_mode_ip_whitelist_entry_is_an_address_a_range_or_a_subnet_never_everybody() {
+        assert_eq!(check_admin_read_mode_ip_whitelist(&[]), Ok(vec![]));
+        assert!(check_admin_read_mode_ip_whitelist(&["10.0.0.1-10.0.0.9".to_string()]).is_ok());
+
+        for entry in ["*", " * ", "office", "10.0.0.0/33", ""] {
+            let err = check_admin_read_mode_ip_whitelist(&[entry.to_string()]).unwrap_err();
+            assert!(err.starts_with("ip_whitelist"), "{entry}: {err}");
+        }
     }
 
     #[tokio::test]

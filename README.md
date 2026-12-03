@@ -2575,12 +2575,18 @@ hosts:
 - Once applied, the hosts are what the proxy runs: the admin ui and MCP (`get_applied_settings`) show them like
   the hosts of the files.
 
+Over MCP the document is read with `get_secure_settings` and set with `set_secure_settings` - the same full
+replace, applied by `reload_settings`. `set_secure_settings` works in admin mode; `get_secure_settings` in admin
+mode, or from an address of the admin-read-mode-ip-whitelist (see "MCP admin mode").
+
 ### MCP admin mode
 
 The MCP tools which change the proxy work only while admin mode is open: `reload_settings`,
 `generate_private_key`, `set_gateway_connection`, `delete_gateway_connection`, `set_gateway_authorized_key`,
-`delete_gateway_authorized_key`. Only the operator opens it, with an encrypted call - no MCP tool does - and it
-is open for the address that call came from only:
+`delete_gateway_authorized_key`, `set_secure_settings`, `set_admin_read_mode_ip_whitelist`; and so do the tools
+which read what admin mode guards - `get_secure_settings`, `get_admin_read_mode_ip_whitelist` - but these work
+without it too, for an MCP session from an address of the admin-read-mode-ip-whitelist. Only the operator opens
+admin mode, with an encrypted call - no MCP tool does - and it is open for the address that call came from only:
 
 ```sh
 echo '{"minutes": 10}' | encrypted_call https://admin.example.com /api/mcp/v1/admin-mode ~/.network-key
@@ -2603,8 +2609,13 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
   admin mode is open for MCP sessions of this host only - a session the proxy relays to the control socket
   from a client is that client, not this host. A client of the public port which is on this host itself (an
   ssh tunnel to the port) is the address the proxy writes for it, `127.0.0.1`.
+- The admin-read-mode-ip-whitelist: the addresses from which MCP sessions read everything admin mode guards,
+  with no admin mode, and write nothing. IPv4 addresses, `from-to` ranges, subnets - never `*`; kept encrypted in
+  the store; set with `set_admin_read_mode_ip_whitelist` in admin mode only, read with
+  `get_admin_read_mode_ip_whitelist` like any guarded read. Empty - reading needs admin mode too. A session of
+  this host, or one which has come from more than one address, is never in it.
 - `get_mcp_admin_mode` tells the address it is open for and its country, where the session comes from, and
-  whether it is open for it. The same over the encrypted API, changing nothing - with the address of the call
+  whether it is open for it, and whether the guarded reads work for it (`admin_read_for_this_session`). The same over the encrypted API, changing nothing - with the address of the call
   itself, as the proxy sees it:
 
   ```sh
