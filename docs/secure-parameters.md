@@ -234,7 +234,10 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   store applies the settings with the document, as the files are applied at the start.
 - Over MCP: `set_secure_settings` (admin mode) keeps the document the same way;
   `get_secure_settings` reads it in admin mode, or from an address of the
-  admin-read-mode-ip-whitelist (see below).
+  admin-read-mode-ip-whitelist (see below). `get_settings` and `get_applied_settings` show the hosts
+  of the document - marked at the load, `SettingsCompiled::secure_host_ids` - with their names and
+  errors on the same terms; to anybody else they are left out (`hidden_secure_hosts`). The admin ui
+  is not gated.
 
 ## MCP admin mode
 
@@ -261,7 +264,8 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 - The admin-read-mode-ip-whitelist (`admin_read_mode_ip_whitelist`, tag 8: IPv4 addresses, ranges,
   subnets, never `*`): the addresses from which a session reads everything admin mode guards, with
   no admin mode, and writes nothing - the tools which read what admin mode guards
-  (`get_secure_settings`, `get_admin_read_mode_ip_whitelist`) take admin mode or that list
+  (`get_secure_settings`, `get_admin_read_mode_ip_whitelist`, and the hosts of the secure settings
+  in `get_settings` / `get_applied_settings`) take admin mode or that list
   (`admin_read_is_open_for`); set with `set_admin_read_mode_ip_whitelist` in admin mode only. A
   session of this host or of several addresses is never in it.
 - Reading anything else is never gated - `get_mcp_admin_mode`, `get_public_key`,

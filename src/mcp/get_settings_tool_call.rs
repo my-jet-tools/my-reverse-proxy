@@ -267,6 +267,11 @@ pub struct GetSettingsResponse {
         description = "Errors recorded by the running configuration for endpoints that failed to apply. These are NOT settings-file errors — they come from the in-memory current_configuration state."
     )]
     pub current_configuration_errors: Vec<ConfigurationErrorEntry>,
+
+    #[property(
+        description = "How many hosts of the secure settings are left out of `hosts` (and of the errors): they are shown in admin mode, or to a session from an address of the admin-read-mode-ip-whitelist. 0 when they are shown, or there are none."
+    )]
+    pub hidden_secure_hosts: i64,
 }
 
 pub struct GetSettingsHandler;
@@ -277,10 +282,11 @@ impl ToolDefinition for GetSettingsHandler {
 }
 
 #[async_trait::async_trait]
-impl McpToolCall<GetSettingsInputData, GetSettingsResponse> for GetSettingsHandler {
+impl McpToolCallEx<GetSettingsInputData, GetSettingsResponse> for GetSettingsHandler {
     async fn execute_tool_call(
         &self,
         _model: GetSettingsInputData,
+        ctx: &ToolCallContext,
     ) -> Result<GetSettingsResponse, String> {
         // `get_settings` shows what the files declare right now: recompile from disk.
         let settings = SettingsCompiled::load_settings().await?;
@@ -290,6 +296,7 @@ impl McpToolCall<GetSettingsInputData, GetSettingsResponse> for GetSettingsHandl
             &settings,
             crate::settings::settings_file_path()?,
             current_configuration_errors,
+            super::admin_read_is_open_for(ctx).is_ok(),
         ))
     }
 }
@@ -297,11 +304,17 @@ impl McpToolCall<GetSettingsInputData, GetSettingsResponse> for GetSettingsHandl
 /// Builds the structured overview shared by `get_settings` (compiled-from-files) and
 /// `get_applied_settings` (last-applied snapshot). Keeping it in one place means both
 /// tools return the exact same shape, so the two can be diffed field-by-field.
+///
+/// The hosts of the secure settings - and their names, and their errors - are in it only when
+/// `show_secure_hosts`: for admin mode and the admin-read-mode-ip-whitelist.
 pub fn build_settings_summary(
     settings: &SettingsCompiled,
     settings_file: String,
-    current_configuration_errors: Vec<ConfigurationErrorEntry>,
+    mut current_configuration_errors: Vec<ConfigurationErrorEntry>,
+    show_secure_hosts: bool,
 ) -> GetSettingsResponse {
+    let hidden = |host_id: &str| !show_secure_hosts && settings.secure_host_ids.contains(host_id);
+
     let global = GlobalSettingsSummary {
         http_control_addr: settings
             .get_http_control_addr()
@@ -365,6 +378,7 @@ pub fn build_settings_summary(
     let mut hosts: Vec<HostSettingsSummary> = settings
         .hosts
         .iter()
+        .filter(|(host_id, _)| !hidden(host_id))
         .map(|(host_id, host)| {
             summarize(
                 host_id,
@@ -378,12 +392,33 @@ pub fn build_settings_summary(
     // Each name of `additional_hosts` is listed as a host, with the configuration of the host it
     // is a name of.
     for (name, itm) in &settings.additional_hosts {
+        if hidden(&itm.host_id) {
+            continue;
+        }
+
         if let Some(host) = settings.hosts.get(&itm.host_id) {
             hosts.push(summarize(name, host, itm.dynamic, itm.host_id.clone()));
         }
     }
 
     hosts.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+
+    // An error names the host - or the name of a host - it is of.
+    current_configuration_errors.retain(|itm| {
+        let host_id = settings
+            .additional_hosts
+            .get(&itm.host_id)
+            .map(|name| name.host_id.as_str())
+            .unwrap_or(itm.host_id.as_str());
+
+        !hidden(host_id)
+    });
+
+    let hidden_secure_hosts = if show_secure_hosts {
+        0
+    } else {
+        settings.secure_host_ids.len() as i64
+    };
 
     let gateway_server = settings
         .gateway_server
@@ -452,6 +487,7 @@ pub fn build_settings_summary(
         gateway_server,
         gateway_client_ids: sorted_keys(settings.gateway_clients.keys()),
         current_configuration_errors,
+        hidden_secure_hosts,
     }
 }
 
@@ -551,6 +587,78 @@ mod tests {
     use super::*;
     use crate::settings::HostSettings;
 
+    /// The hosts of the secure settings - with their names and their errors - are left out unless
+    /// they are to be shown; those of the files stay.
+    #[test]
+    fn the_hosts_of_the_secure_settings_are_shown_to_admin_read_only() {
+        let hosts: HashMap<String, HostSettings> = serde_yaml::from_str(
+            [
+                "'files.example.com:443':",
+                "  endpoint:",
+                "    type: http",
+                "  locations:",
+                "  - proxy_pass_to: http://127.0.0.1:9000",
+                "'secret.example.com:443':",
+                "  endpoint:",
+                "    type: http",
+                "  locations:",
+                "  - proxy_pass_to: http://10.0.0.5:9000",
+            ]
+            .join("\n")
+            .as_str(),
+        )
+        .unwrap();
+
+        let settings = SettingsCompiled {
+            hosts,
+            additional_hosts: [(
+                "www.secret.example.com:443".to_string(),
+                crate::settings_compiled::AdditionalHost {
+                    host_id: "secret.example.com:443".to_string(),
+                    dynamic: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            secure_host_ids: ["secret.example.com:443".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+
+        let errors = || {
+            [
+                "secret.example.com:443",
+                "www.secret.example.com:443",
+                "files.example.com:443",
+            ]
+            .iter()
+            .map(|host_id| ConfigurationErrorEntry {
+                host_id: host_id.to_string(),
+                error: "x".to_string(),
+            })
+            .collect::<Vec<_>>()
+        };
+
+        let hidden = build_settings_summary(&settings, String::new(), errors(), false);
+        let host_ids: Vec<&str> = hidden
+            .hosts
+            .iter()
+            .map(|itm| itm.host_id.as_str())
+            .collect();
+        assert_eq!(host_ids, ["files.example.com:443"]);
+        assert_eq!(hidden.hidden_secure_hosts, 1);
+        let error_ids: Vec<&str> = hidden
+            .current_configuration_errors
+            .iter()
+            .map(|itm| itm.host_id.as_str())
+            .collect();
+        assert_eq!(error_ids, ["files.example.com:443"]);
+
+        let shown = build_settings_summary(&settings, String::new(), errors(), true);
+        assert_eq!(shown.hosts.len(), 3);
+        assert_eq!(shown.hidden_secure_hosts, 0);
+        assert_eq!(shown.current_configuration_errors.len(), 3);
+    }
+
     #[test]
     fn the_summary_shows_strip_path_of_each_location() {
         let hosts: HashMap<String, HostSettings> = serde_yaml::from_str(
@@ -578,7 +686,7 @@ mod tests {
             ..Default::default()
         };
 
-        let summary = build_settings_summary(&settings, String::new(), vec![]);
+        let summary = build_settings_summary(&settings, String::new(), vec![], true);
 
         let locations: Vec<_> = summary.hosts[0]
             .locations
@@ -627,7 +735,7 @@ mod tests {
             ..Default::default()
         };
 
-        let summary = build_settings_summary(&settings, String::new(), vec![]);
+        let summary = build_settings_summary(&settings, String::new(), vec![], true);
 
         assert_eq!(summary.hosts[0].whitelisted_country, "europe");
         assert_eq!(summary.hosts[0].locations[0].whitelisted_country, "only_ua");
@@ -700,7 +808,7 @@ mod tests {
             ..Default::default()
         };
 
-        let summary = build_settings_summary(&settings, String::new(), vec![]);
+        let summary = build_settings_summary(&settings, String::new(), vec![], true);
 
         let api_keys: Vec<_> = summary
             .api_keys

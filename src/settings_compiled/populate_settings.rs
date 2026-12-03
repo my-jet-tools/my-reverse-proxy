@@ -20,15 +20,19 @@ impl SettingsCompiled {
         let settings_model = crate::settings::SettingsModel::load_async(None).await?;
         let mut include_settings = load_includes(&settings_model).await?;
 
+        let mut secure_host_keys = Vec::new();
+
         if let Some(content) = secure_settings {
             if let Some(secure_settings) =
                 crate::settings::SettingsModel::parse_secure_settings(content)?
             {
+                secure_host_keys = secure_settings.hosts.keys().cloned().collect();
                 include_settings.push(secure_settings);
             }
         }
 
         result.populate(settings_model, include_settings)?;
+        result.mark_secure_hosts(secure_host_keys);
 
         // Only what the urls the settings name now gave: a url taken out of the list gives
         // nothing any more, and one put into it gives nothing until it is read.
@@ -202,6 +206,17 @@ impl SettingsCompiled {
         }
 
         Ok(())
+    }
+
+    /// The hosts of the secure settings, by their ids as `compile_host` makes them of
+    /// `host_keys` - the variables put in. Last of the files, a host of them replaced one of the
+    /// files with the same id: it is theirs.
+    fn mark_secure_hosts(&mut self, host_keys: Vec<String>) {
+        self.secure_host_ids = host_keys
+            .into_iter()
+            .filter_map(|key| self.variables.apply_variables(key).ok())
+            .filter(|host_id| self.hosts.contains_key(host_id))
+            .collect();
     }
 
     fn populate_hosts(
@@ -1264,8 +1279,23 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        let secure_host_keys: Vec<String> = secure.hosts.keys().cloned().collect();
+
         let mut compiled = SettingsCompiled::default();
         compiled.populate(settings_model, vec![secure]).unwrap();
+        compiled.mark_secure_hosts(secure_host_keys);
+
+        // Its own hosts, and the one of the files it replaced - not the files' own.
+        let mut secure_host_ids: Vec<&str> = compiled
+            .secure_host_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        secure_host_ids.sort();
+        assert_eq!(
+            secure_host_ids,
+            ["old.example.com:443", "secret.example.com:443"]
+        );
 
         assert_eq!(
             sorted_hosts(&compiled),

@@ -16,10 +16,11 @@ impl ToolDefinition for GetAppliedSettingsHandler {
 }
 
 #[async_trait::async_trait]
-impl McpToolCall<GetAppliedSettingsInputData, GetSettingsResponse> for GetAppliedSettingsHandler {
+impl McpToolCallEx<GetAppliedSettingsInputData, GetSettingsResponse> for GetAppliedSettingsHandler {
     async fn execute_tool_call(
         &self,
         _model: GetAppliedSettingsInputData,
+        ctx: &ToolCallContext,
     ) -> Result<GetSettingsResponse, String> {
         let applied = APP_CTX
             .applied_settings
@@ -32,6 +33,7 @@ impl McpToolCall<GetAppliedSettingsInputData, GetSettingsResponse> for GetApplie
             applied.as_ref(),
             crate::settings::settings_file_path()?,
             current_configuration_errors,
+            super::admin_read_is_open_for(ctx).is_ok(),
         ))
     }
 }

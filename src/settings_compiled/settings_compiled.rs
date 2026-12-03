@@ -29,6 +29,9 @@ pub struct SettingsCompiled {
     pub real_time_configurations: Option<RealTimeConfigurationsSettings>,
     /// The ids of `hosts` which came from the urls of `real_time_configurations`.
     pub dynamic_host_ids: HashSet<String>,
+    /// The hosts of the secure settings of the store: a reading of the settings over MCP shows
+    /// them to admin mode and to the admin-read-mode-ip-whitelist only.
+    pub secure_host_ids: HashSet<String>,
     /// The hosts and the names of the urls which are not taken, and why: a variable which is not
     /// there, an id the settings files have already, a name which is not a domain name.
     pub dynamic_host_errors: BTreeMap<String, String>,

@@ -2572,8 +2572,10 @@ hosts:
   at once: the files, the dynamic settings file and the secure settings.
 - The store opens at initialize: until then the hosts of the document are not served. The initialize which
   opens it applies the settings with the document - as the files are applied at the start.
-- Once applied, the hosts are what the proxy runs: the admin ui and MCP (`get_applied_settings`) show them like
-  the hosts of the files.
+- Once applied, the hosts are what the proxy runs. Over MCP, `get_settings` and `get_applied_settings` show them -
+  with their names and errors - only in admin mode or to a session from an address of the
+  admin-read-mode-ip-whitelist; to any other session they are left out, and `hidden_secure_hosts` says how many.
+  The admin ui shows them like the hosts of the files.
 
 Over MCP the document is read with `get_secure_settings` and set with `set_secure_settings` - the same full
 replace, applied by `reload_settings`. `set_secure_settings` works in admin mode; `get_secure_settings` in admin
