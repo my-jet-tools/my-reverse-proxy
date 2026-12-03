@@ -1889,6 +1889,8 @@ hosts:
   `:authority`. The host in any case; a missing port is `443` / `80`. The scheme is `https` on an
   endpoint with TLS; on a plain one it is what `X-Forwarded-Proto` of the TLS front says, else
   `http` - so a plain endpoint behind Cloudflare takes the posts of its own `https` page.
+* `wss://` and `ws://` in `Origin` count as `https://` and `http://`: some websocket clients of apps
+  (Starscream on iOS, Socket.IO over it) send the socket's url there. A browser never does.
 * Another origin goes on only if `allowed_origins` names it. `null`, a malformed origin and
   `Origin` sent twice are always refused.
 * Refused: `403 Forbidden: cross-site request`, and nothing of the request reaches the upstream.

@@ -27,6 +27,8 @@
 //!   `:authority`) names. The host in any case; a port left out is the one of the scheme. The
 //!   scheme is `https` on an endpoint with TLS; on one without, the one `X-Forwarded-Proto` of a
 //!   TLS front before it names, else `http`.
+//!   An origin of a socket url - `wss://`, `ws://`, which websocket clients of apps send - is the
+//!   one of `https://`, `http://`.
 //! - Another origin goes on only when `allowed_origins` names it. `null`, an origin which is not
 //!   one, and `Origin` more than once never do. Refused: `403`, and nothing of it goes upstream.
 //! - `Origin` goes on as it came: the upstream may check it as well.
@@ -234,6 +236,12 @@ pub struct Origin {
 impl Origin {
     /// An origin as `Origin` carries it: `scheme://host[:port]`. `None`: `null`, or something
     /// which is not an origin - with a path, a user, no host, a port which is not one.
+    ///
+    /// `wss` is read as `https`, `ws` as `http`: a websocket client of an app - Starscream on iOS,
+    /// and Socket.IO over it - names the origin of the socket's url in `Origin` when the app names
+    /// none, `wss://sa.example.com` for a socket of `https://sa.example.com`. A browser never
+    /// sends such a scheme - `Origin` of a browser is the one of its page -, so it takes nothing
+    /// of the check.
     pub fn parse(value: &[u8]) -> Option<Self> {
         let value = std::str::from_utf8(value.trim_ascii()).ok()?;
         let (scheme, authority) = value.split_once("://")?;
@@ -242,8 +250,14 @@ impl Origin {
             return None;
         }
 
+        let scheme = match scheme.to_ascii_lowercase().as_str() {
+            "wss" => "https".to_string(),
+            "ws" => "http".to_string(),
+            other => other.to_string(),
+        };
+
         let (host, port) = split_authority(authority)?;
-        Some(Self::new(scheme.to_ascii_lowercase(), host, port))
+        Some(Self::new(scheme, host, port))
     }
 
     /// The origin of a request of `scheme` (lowercase) for `host` - its `Host` or `:authority`.
@@ -266,8 +280,8 @@ impl Origin {
 
 fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
-        "https" | "wss" => Some(443),
-        "http" | "ws" => Some(80),
+        "https" => Some(443),
+        "http" => Some(80),
         _ => None,
     }
 }
@@ -627,6 +641,49 @@ mod tests {
         assert!(!post_refused(&none, " https://sa.example.com\t"));
     }
 
+    /// A websocket client of an app names the socket's url in `Origin`: `wss` is `https`, `ws`
+    /// is `http`.
+    #[test]
+    fn the_origin_of_a_socket_url_is_the_one_of_its_site() {
+        let none = AllowedOrigins::default();
+
+        for origin in ["wss://sa.example.com", "WSS://sa.example.com:443"] {
+            assert!(
+                !refuses_with(
+                    &none,
+                    "GET",
+                    &[("Upgrade", "websocket"), ("Origin", origin)],
+                    HOST,
+                    true
+                ),
+                "{origin}"
+            );
+        }
+
+        assert!(!refuses_with(
+            &none,
+            "GET",
+            &[("Upgrade", "websocket"), ("Origin", "ws://sa.example.com")],
+            HOST,
+            false
+        ));
+        assert!(refuses_with(
+            &none,
+            "GET",
+            &[("Upgrade", "websocket"), ("Origin", "ws://sa.example.com")],
+            HOST,
+            true
+        ));
+
+        // A listed site, by its socket url as well.
+        let list = allowed(&["https://admin.example.com"]);
+        assert!(!post_refused(&list, "wss://admin.example.com"));
+        assert!(!post_refused(
+            &allowed(&["wss://admin.example.com"]),
+            "https://admin.example.com"
+        ));
+    }
+
     #[test]
     fn a_default_port_written_or_left_out_is_the_same() {
         let none = AllowedOrigins::default();
@@ -665,7 +722,9 @@ mod tests {
             "https://sa.example.com.evil.net",
             "https://sa.example.com:8443",
             "http://sa.example.com",
-            "wss://sa.example.com",
+            "ws://sa.example.com",
+            "wss://evil.example.com",
+            "wss://sa.example.com:8443",
         ] {
             assert!(post_refused(&none, origin), "{origin}");
         }

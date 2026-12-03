@@ -3171,6 +3171,8 @@ enum SentOrigin {
     OtherPort,
     /// The own one, of the other scheme.
     OtherScheme,
+    /// The own one as a websocket client of an app names it: of the url of the socket.
+    OwnSocketUrl,
     /// As it is.
     Literal(&'static str),
 }
@@ -3189,6 +3191,10 @@ impl SentOrigin {
             Self::OwnInCapitals => Some(format!("{scheme}://LOCALHOST:{port}")),
             Self::OtherPort => Some(format!("{scheme}://localhost:{}", port + 1)),
             Self::OtherScheme => Some(format!("{other_scheme}://localhost:{port}")),
+            Self::OwnSocketUrl => Some(format!(
+                "{}://localhost:{port}",
+                if scheme == "https" { "wss" } else { "ws" }
+            )),
             Self::Literal(origin) => Some(origin.to_string()),
         }
     }
@@ -3549,6 +3555,32 @@ async fn the_answer_to_an_allowed_origin_carries_its_cors_headers() {
             own.response_header("access-control-allow-origin"),
             None,
             "{endpoint:?}: {own:#?}"
+        );
+    }
+}
+
+/// A websocket client of an app (Starscream on iOS) names the url of the socket in `Origin` -
+/// `wss://<host>` for a socket of `https://<host>`: it is the own origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_websocket_of_an_app_naming_its_socket_url_is_not_refused() {
+    my_tls::install_default_crypto_providers();
+
+    let cases = [
+        (Endpoint::Http, Request::WebsocketOverHttp1),
+        (Endpoint::Https, Request::WebsocketOverHttp1),
+        (Endpoint::Https2OverHttp1, Request::WebsocketOverHttp1),
+        (Endpoint::Http2, Request::WebsocketOverH2),
+        (Endpoint::Https2OverH2, Request::WebsocketOverH2),
+    ];
+
+    for (endpoint, request) in cases {
+        let outcome = cross_origin_probe(endpoint, "", request, SentOrigin::OwnSocketUrl).await;
+
+        // The upstream of the tests is no websocket server: that the handshake reached it is
+        // what is asked.
+        assert!(
+            !outcome.refused_as_cross_site() && outcome.upstream_requests.len() == 1,
+            "{endpoint:?}, {request:?}: {outcome:#?}"
         );
     }
 }
