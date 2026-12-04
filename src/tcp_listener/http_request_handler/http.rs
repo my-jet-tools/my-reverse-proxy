@@ -121,12 +121,12 @@ impl HttpRequestHandler {
             return Err(dropped);
         }
 
-        // A Cloudflare server reaching an endpoint without `cloudflare: true` is noted - once for
-        // the host of the connection: there was no TLS handshake to note it at.
-        if !http_endpoint_info.cloudflare {
+        // A Cloudflare server reaching a `cloudflare: false` endpoint is noted - once for the host
+        // of the connection: there was no TLS handshake to note it at.
+        if http_endpoint_info.cloudflare != crate::cloudflare::CloudflareMode::Always {
             crate::cloudflare::connection_may_go_on(
                 http_endpoint_info.as_str(),
-                false,
+                http_endpoint_info.cloudflare,
                 &self.connection_ip,
                 Some(host.as_bytes()),
             );
@@ -170,8 +170,9 @@ impl HttpRequestHandler {
         };
 
         // Who the request is of. A `cloudflare: true` endpoint reached otherwise than through
-        // Cloudflare, or a request without the headers of `request_with_header_only`, cuts the
-        // connection without a word - every request of it with it.
+        // Cloudflare, a request through Cloudflare without one valid `CF-Connecting-IP`, or a
+        // request without the headers of `request_with_header_only`, cuts the connection without
+        // a word - every request of it with it.
         let Some(client) =
             super::utils::client_of_request(&proxy_pass.endpoint_info, self.connection_ip, &req)
         else {

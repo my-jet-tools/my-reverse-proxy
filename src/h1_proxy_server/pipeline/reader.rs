@@ -335,11 +335,12 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         }
     }
 
-    // Who the request is of. On a `cloudflare: true` endpoint: the address of its one
-    // `CF-Connecting-IP`, on a connection from Cloudflare - anything else closes the connection
-    // without a word. On any other endpoint: the peer (and a Cloudflare server which reached it is
-    // noted - once, by the request which named the endpoint of a plain-http connection; a TLS
-    // connection was noted at its handshake). Then the headers of `request_with_header_only`.
+    // Who the request is of. Served by the rules of Cloudflare (`cloudflare: true`, or not set on
+    // a connection from Cloudflare): the address of its one `CF-Connecting-IP`, on a connection
+    // from Cloudflare - anything else closes the connection without a word. Otherwise: the peer
+    // (and a Cloudflare server which reached a `cloudflare: false` endpoint is noted - once, by
+    // the request which named the endpoint of a plain-http connection; a TLS connection was noted
+    // at its handshake). Then the headers of `request_with_header_only`.
     let client = {
         let buf = h1_reader.loop_buffer.get_data();
         let host = request_headers
@@ -348,22 +349,23 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             .filter(|host| host.end <= buf.len())
             .map(|host| &buf[host.start..host.end]);
 
-        if first_endpoint_of_connection && !end_point_info.cloudflare {
-            crate::cloudflare::connection_may_go_on(end_point_info.as_str(), false, &peer_ip, host);
+        if first_endpoint_of_connection
+            && end_point_info.cloudflare != crate::cloudflare::CloudflareMode::Always
+        {
+            crate::cloudflare::connection_may_go_on(
+                end_point_info.as_str(),
+                end_point_info.cloudflare,
+                &peer_ip,
+                host,
+            );
         }
 
-        // Read only where it is the client: no other endpoint looks at it.
-        let cf_connecting_ip = if end_point_info.cloudflare {
-            request_headers.header_values_read_as(buf, crate::cloudflare::CF_CONNECTING_IP)
-        } else {
-            Vec::new()
-        };
-
+        // `CF-Connecting-IP` is read only where it is the client: nothing else looks at it.
         let Some(client) = crate::cloudflare::client_of_request(
             end_point_info.as_str(),
             end_point_info.cloudflare,
             peer_ip,
-            cf_connecting_ip.into_iter(),
+            || request_headers.header_values_read_as(buf, crate::cloudflare::CF_CONNECTING_IP),
             host,
         ) else {
             return ReaderStep::Close;

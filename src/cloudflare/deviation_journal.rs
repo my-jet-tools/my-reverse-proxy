@@ -1,7 +1,7 @@
-//! The journal of deviations: a line of text for every connection a `cloudflare: true` endpoint
-//! closed, for every request closed for a header of `request_with_header_only` (with the name of
-//! the header - never a value), and for every Cloudflare server which reached an endpoint without
-//! the flag. Each address of a line comes with its country (see [`country_of`]).
+//! The journal of deviations: a line of text for every connection closed by the rules of
+//! Cloudflare, for every request closed for a header of `request_with_header_only` (with the name
+//! of the header - never a value), and for every Cloudflare server which reached a
+//! `cloudflare: false` endpoint. Each address of a line comes with its country (see [`country_of`]).
 //!
 //! Whoever is turned away decides how many deviations there are and part of what they say, so the
 //! journal is bounded every way: a deviation is put in a queue of [`QUEUE_CAPACITY`] and the

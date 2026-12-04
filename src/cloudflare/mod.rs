@@ -1,21 +1,26 @@
-//! `cloudflare: true` on an endpoint: its hostname is proxied by Cloudflare, and nothing else may
-//! reach it.
+//! `cloudflare:` of an endpoint: whether its hostname is proxied by Cloudflare (see
+//! [`CloudflareMode`]).
 //!
-//! - A connection to it is taken only from the networks Cloudflare publishes (read at startup and
-//!   then every hour - see [`CloudflareIpRanges`]).
-//! - The client of each of its requests is the address of the request's `CF-Connecting-IP`, which
-//!   Cloudflare always writes itself. The allow-lists, the country, the logs and
-//!   `X-Forwarded-For` (`<client>, <Cloudflare server>`) are of it.
-//! - Anything else - a connection from elsewhere, a request without one valid `CF-Connecting-IP`,
-//!   the networks not read yet - is closed without a word, and journaled
-//!   (see [`DeviationJournal`]).
+//! - `true`: nothing but Cloudflare may reach it. A connection to it is taken only from the
+//!   networks Cloudflare publishes (read at startup and then every hour - see
+//!   [`CloudflareIpRanges`]), and every request is served by the rules of Cloudflare.
+//! - `false`: no request is served by the rules of Cloudflare.
+//! - Not set: a request from the networks of Cloudflare is served by its rules, any other one -
+//!   or every one, until the networks are read - as on a `false` endpoint.
 //!
-//! On every other endpoint the client is the peer of the connection, and `X-Forwarded-For` is its
-//! address alone - what the client sent under that name, or under any other one which tells who it
-//! is, never reaches the upstream (see [`RequestClient::takes_away_header`]).
+//! The rules of Cloudflare: the client of a request is the address of its `CF-Connecting-IP`,
+//! which Cloudflare always writes itself. The allow-lists, the country, the logs and
+//! `X-Forwarded-For` (`<client>, <Cloudflare server>`) are of it. Anything else - a connection
+//! from elsewhere to a `true` endpoint, a request without one valid `CF-Connecting-IP`, the
+//! networks not read yet on a `true` endpoint - is closed without a word, and journaled (see
+//! [`DeviationJournal`]).
+//!
+//! Any other request's client is the peer of the connection, and `X-Forwarded-For` is its address
+//! alone - what the client sent under that name, or under any other one which tells who it is,
+//! never reaches the upstream (see [`RequestClient::takes_away_header`]).
 //!
 //! The journal also takes every request closed for a header of `request_with_header_only` (see
-//! [`crate::required_headers`]) - on an endpoint with or without the flag.
+//! [`crate::required_headers`]) - on an endpoint with or without Cloudflare.
 
 mod client;
 pub use client::*;
@@ -61,15 +66,12 @@ pub fn journal_request(
 /// on.
 pub fn connection_may_go_on(
     endpoint: &str,
-    endpoint_is_cloudflare: bool,
+    mode: CloudflareMode,
     peer: &ConnectionIp,
     host: Option<&[u8]>,
 ) -> bool {
-    let Some(deviation) = peer_deviation(
-        endpoint_is_cloudflare,
-        peer,
-        &crate::app::APP_CTX.cloudflare_ip_ranges,
-    ) else {
+    let Some(deviation) = peer_deviation(mode, peer, &crate::app::APP_CTX.cloudflare_ip_ranges)
+    else {
         return true;
     };
 
@@ -80,15 +82,18 @@ pub fn connection_may_go_on(
 
 /// [`request_client`] against the networks the proxy read, journaled. `None`: the connection is
 /// closed without a word.
-pub fn client_of_request<'h>(
+pub fn client_of_request<'h, I>(
     endpoint: &str,
-    endpoint_is_cloudflare: bool,
+    mode: CloudflareMode,
     peer: ConnectionIp,
-    cf_connecting_ip: impl Iterator<Item = &'h [u8]>,
+    cf_connecting_ip: impl FnOnce() -> I,
     host: Option<&[u8]>,
-) -> Option<RequestClient> {
+) -> Option<RequestClient>
+where
+    I: IntoIterator<Item = &'h [u8]>,
+{
     match request_client(
-        endpoint_is_cloudflare,
+        mode,
         peer,
         cf_connecting_ip,
         &crate::app::APP_CTX.cloudflare_ip_ranges,
@@ -101,11 +106,13 @@ pub fn client_of_request<'h>(
     }
 }
 
-/// Every test connects from the loopback: in the tests it is the one network of Cloudflare. Each
-/// test which needs it sets the very same list, so the tests which run at once agree on it.
+/// In the tests the IPv6 loopback is the one network of Cloudflare: a test which comes through
+/// Cloudflare connects from `::1`, every other one from `127.0.0.1` - and is served on an endpoint
+/// without `cloudflare:` as one which did not. Each test which needs it sets the very same list,
+/// so the tests which run at once agree on it.
 #[cfg(test)]
-pub fn the_loopback_is_cloudflare_in_tests() {
+pub fn the_ipv6_loopback_is_cloudflare_in_tests() {
     crate::app::APP_CTX
         .cloudflare_ip_ranges
-        .replace(vec![IpCidr::parse("127.0.0.1/32").unwrap()]);
+        .replace(vec![IpCidr::parse("::1/128").unwrap()]);
 }

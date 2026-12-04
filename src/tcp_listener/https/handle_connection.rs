@@ -78,8 +78,8 @@ pub fn handle_connection(
         let (mut tls_stream, endpoint_info, cn_user_name) = result;
 
         // A `cloudflare: true` endpoint takes a connection from Cloudflare only: anything else is
-        // closed without a word - and journaled, as a Cloudflare server reaching an endpoint
-        // without the flag is.
+        // closed without a word - and journaled, as a Cloudflare server reaching a
+        // `cloudflare: false` endpoint is.
         let server_name = tls_stream
             .get_ref()
             .1
@@ -98,9 +98,12 @@ pub fn handle_connection(
         // The endpoint's IP and country allow-lists, by the CLIENT's IP, not the proxy's own
         // listening address. Skipped when the client IP is unknown (unix socket), matching the
         // location-level allow-list check in HttpProxyPass::send_payload. The client of a
-        // `cloudflare: true` endpoint is known only from each of its requests: they are checked
-        // one by one.
-        let refusal = if endpoint_info.cloudflare {
+        // connection served by the rules of Cloudflare is known only from each of its requests:
+        // they are checked one by one.
+        let refusal = if endpoint_info
+            .cloudflare
+            .is_through_cloudflare(&connection_ip)
+        {
             None
         } else {
             endpoint_info.address_refusal(&connection_ip).await

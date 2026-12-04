@@ -70,8 +70,8 @@ impl IpBlocklist {
 
     /// Never counted and never blocked: an address of the global allow-list, and a server of
     /// Cloudflare - it brings the requests of many clients at once, and blocking it would turn
-    /// away every one of them. The client of a request through Cloudflare to a
-    /// `cloudflare: true` endpoint is counted by its own address.
+    /// away every one of them. The client of a request served by the rules of Cloudflare is
+    /// counted by its own address.
     /// An address no limit is kept for on its own: of `ip_blocklist_white_list`, or of
     /// Cloudflare - which brings the connections of all its visitors.
     pub fn exempts(&self, ip: &IpAddr) -> bool {

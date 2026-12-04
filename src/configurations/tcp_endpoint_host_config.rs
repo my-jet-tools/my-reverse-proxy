@@ -182,8 +182,9 @@ fn access_settings_a_tcp_endpoint_can_not_apply(
         settings.push("allowed_users");
     }
 
-    // Cloudflare proxies HTTP: the client of a request through it is told in a header.
-    if host_settings.endpoint.get_cloudflare() {
+    // Cloudflare proxies HTTP: the client of a request through it is told in a header. Not set,
+    // it asks nothing of the endpoint: a connection is taken as it came.
+    if host_settings.endpoint.get_cloudflare() == crate::cloudflare::CloudflareMode::Always {
         settings.push("cloudflare");
     }
 

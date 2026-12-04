@@ -446,8 +446,10 @@ fn access_settings_the_endpoint_can_not_apply(
             }
 
             // The client of a request through Cloudflare is in its `CF-Connecting-IP`, and the
-            // bridge reads no header: the allow-lists would be checked against Cloudflare.
-            if host_settings.endpoint.get_cloudflare() {
+            // bridge reads no header: the allow-lists would be checked against Cloudflare. Not
+            // set, it asks nothing of the endpoint: a connection is taken as it came.
+            if host_settings.endpoint.get_cloudflare() == crate::cloudflare::CloudflareMode::Always
+            {
                 settings.push("cloudflare");
             }
 

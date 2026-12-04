@@ -73,9 +73,11 @@ pub struct HttpEndpointInfoModel {
     pub client_cert_unlimited_expiration: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub g_auth: Option<String>,
-    /// `cloudflare: true` — the endpoint takes connections from Cloudflare only.
+    /// `cloudflare:` as the settings write it. `true` — the endpoint takes connections from
+    /// Cloudflare only; `false` — no request is served by the rules of Cloudflare; not set — a
+    /// request from the networks of Cloudflare is served by its rules, any other one is not.
     #[serde(default)]
-    pub cloudflare: bool,
+    pub cloudflare: Option<bool>,
     /// `cloudflare: true`, and the networks of Cloudflare are not read yet — the endpoint takes
     /// no connection until they are.
     #[serde(default)]

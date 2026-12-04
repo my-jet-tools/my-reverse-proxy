@@ -13,7 +13,7 @@ use super::ReadAhead;
 pub struct HttpConnectionInfo {
     pub cn_user_name: Option<Arc<ClientCertificateData>>,
     /// The client of the request being served: the peer of the connection - or, on a request
-    /// through Cloudflare to a `cloudflare: true` endpoint, the address of its `CF-Connecting-IP`.
+    /// served by the rules of Cloudflare, the address of its `CF-Connecting-IP`.
     /// Set for every request ([`Self::set_request_client`]): Cloudflare sends the requests of
     /// all its visitors through the connections it keeps.
     pub connection_ip: ConnectionIp,

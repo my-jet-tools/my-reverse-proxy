@@ -20,7 +20,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 
 /// The first read of the networks of Cloudflare, right at startup. Until it succeeds every
-/// `cloudflare: true` endpoint closes every connection, so a failed read is tried again soon -
+/// `cloudflare: true` endpoint closes every connection, and an endpoint without `cloudflare:`
+/// takes a Cloudflare server for the client, so a failed read is tried again soon -
 /// sooner first, then up to every [`MAX_RETRY`] - until one succeeds; from then on the hourly
 /// timer keeps them fresh.
 pub async fn load_cloudflare_ip_ranges_on_start() {
@@ -35,7 +36,8 @@ pub async fn load_cloudflare_ip_ranges_on_start() {
             Err(err) => {
                 println!(
                     "Cloudflare IP ranges: {err}. Tried again in {} s - until then every \
-                     'cloudflare: true' endpoint closes every connection",
+                     'cloudflare: true' endpoint closes every connection, and an endpoint \
+                     without 'cloudflare:' takes a Cloudflare server for the client",
                     retry_in.as_secs()
                 );
             }

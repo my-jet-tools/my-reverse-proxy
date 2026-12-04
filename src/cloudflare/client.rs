@@ -9,12 +9,66 @@ use super::CloudflareIpRanges;
 /// request came from Cloudflare.
 pub const CF_CONNECTING_IP: &str = "cf-connecting-ip";
 
+/// `cloudflare:` of an endpoint - whether its requests come through Cloudflare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudflareMode {
+    /// Not set: each request is served by the rules of the way it came. From the networks of
+    /// Cloudflare - by the rules of [`Self::Always`]; from anywhere else, or before the networks
+    /// are read - by the rules of [`Self::Never`].
+    #[default]
+    Auto,
+    /// `cloudflare: true`: the hostname is proxied by Cloudflare, and nothing else may reach it.
+    /// A connection is taken from the networks of Cloudflare only, and the client of a request is
+    /// its `CF-Connecting-IP`.
+    Always,
+    /// `cloudflare: false`: the hostname is not proxied by Cloudflare. The client of a request is
+    /// the peer of the connection, whoever it is - a Cloudflare server too.
+    Never,
+}
+
+impl CloudflareMode {
+    /// Of `cloudflare:` as the settings write it: not set - [`Self::Auto`].
+    pub fn from_setting(value: Option<bool>) -> Self {
+        match value {
+            None => Self::Auto,
+            Some(true) => Self::Always,
+            Some(false) => Self::Never,
+        }
+    }
+
+    /// As the settings write it - `None`: not set.
+    pub fn as_setting(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Always => Some(true),
+            Self::Never => Some(false),
+        }
+    }
+
+    /// Whether a request on a connection from `peer` is served by the rules of Cloudflare: its
+    /// client is its `CF-Connecting-IP`, and a request without one valid closes the connection.
+    /// On [`Self::Always`] every request is - one from elsewhere closes the connection.
+    pub fn through_cloudflare(self, peer: &ConnectionIp, ranges: &CloudflareIpRanges) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => peer.get_ip_addr().and_then(|ip| ranges.contains(ip)) == Some(true),
+        }
+    }
+
+    /// [`Self::through_cloudflare`] against the networks the proxy read.
+    pub fn is_through_cloudflare(self, peer: &ConnectionIp) -> bool {
+        self.through_cloudflare(peer, &crate::app::APP_CTX.cloudflare_ip_ranges)
+    }
+}
+
 /// What is wrong with a connection, or with one of its requests, on its way to an endpoint.
 ///
 /// All but [`Deviation::CloudflarePeerWithoutFlag`] close the connection without a word: a browser
 /// can not end up in any of them, only a request made to get around Cloudflare can - or a zone of
 /// Cloudflare told to take a header away. The ones of a header of `request_with_header_only` are of
-/// an endpoint with it (see [`crate::required_headers`]), the others of a `cloudflare: true` one.
+/// an endpoint with it (see [`crate::required_headers`]), the others of a request served by the
+/// rules of Cloudflare (see [`CloudflareMode::through_cloudflare`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Deviation {
     /// The networks of Cloudflare are not read yet, so nobody can be told to be Cloudflare.
@@ -28,9 +82,9 @@ pub enum Deviation {
     /// From Cloudflare, with a `CF-Connecting-IP` which is not an address - as it came, made
     /// safe to write down (see [`printable`]).
     InvalidCfConnectingIp(String),
-    /// A Cloudflare server reached an endpoint without `cloudflare: true`: the hostname is likely
-    /// proxied by Cloudflare while the flag is forgotten. Served - the upstream is told the
-    /// address of the Cloudflare server, which nobody can fake - and only noted.
+    /// A Cloudflare server reached a `cloudflare: false` endpoint: the hostname is likely proxied
+    /// by Cloudflare while the settings say it is not. Served - the upstream is told the address
+    /// of the Cloudflare server, which nobody can fake - and only noted.
     CloudflarePeerWithoutFlag,
     /// A request without a header of `request_with_header_only` of its endpoint - the name, in
     /// lowercase, as the settings write it.
@@ -76,9 +130,9 @@ impl Deviation {
 /// Who a request is of.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestClient {
-    /// The client: the peer of the connection - or, on a request through Cloudflare to a
-    /// `cloudflare: true` endpoint, the address of its `CF-Connecting-IP`. The allow-lists, the
-    /// country, the logs and `${ENDPOINT_IP}` are of it.
+    /// The client: the peer of the connection - or, on a request served by the rules of
+    /// Cloudflare, the address of its `CF-Connecting-IP`. The allow-lists, the country, the logs
+    /// and `${ENDPOINT_IP}` are of it.
     pub ip: ConnectionIp,
     /// The Cloudflare server the request came through - the peer of the connection - when `ip`
     /// is of `CF-Connecting-IP`.
@@ -118,8 +172,8 @@ impl RequestClient {
     /// - `X-Forwarded-For`, `X-Real-IP` and `True-Client-IP` always: the first is written anew,
     ///   and nobody the proxy trusts writes the other two.
     /// - What Cloudflare writes - `CF-Connecting-IP`, `CF-Connecting-IPv6`, `CF-IPCountry` -
-    ///   unless the request came through Cloudflare to a `cloudflare: true` endpoint: on any other
-    ///   it is the client's own word.
+    ///   unless the request is served by the rules of Cloudflare: on any other it is the client's
+    ///   own word.
     ///
     /// Nothing is taken away on a unix socket: a local process is not the internet, and it gets
     /// no address of the proxy's in their place.
@@ -143,48 +197,53 @@ impl RequestClient {
     }
 }
 
-/// What a connection from `peer` to an endpoint is up to, as soon as it is known which endpoint:
-/// `None` - nothing. See [`Deviation::closes_connection`].
+/// What a connection from `peer` to an endpoint of `mode` is up to, as soon as it is known which
+/// endpoint: `None` - nothing. See [`Deviation::closes_connection`].
 pub fn peer_deviation(
-    endpoint_is_cloudflare: bool,
+    mode: CloudflareMode,
     peer: &ConnectionIp,
     ranges: &CloudflareIpRanges,
 ) -> Option<Deviation> {
     let peer_is_cloudflare = peer.get_ip_addr().map(|ip| ranges.contains(ip));
 
-    if endpoint_is_cloudflare {
-        return match peer_is_cloudflare {
+    match mode {
+        CloudflareMode::Always => match peer_is_cloudflare {
             Some(Some(true)) => None,
             Some(None) => Some(Deviation::RangesNotLoaded),
             // A unix socket is no Cloudflare server either.
             Some(Some(false)) | None => Some(Deviation::NotCloudflarePeer),
-        };
-    }
-
-    match peer_is_cloudflare {
-        Some(Some(true)) => Some(Deviation::CloudflarePeerWithoutFlag),
-        _ => None,
+        },
+        CloudflareMode::Never => match peer_is_cloudflare {
+            Some(Some(true)) => Some(Deviation::CloudflarePeerWithoutFlag),
+            _ => None,
+        },
+        // Cloudflare or not, the connection is served by the rules of the way it came.
+        CloudflareMode::Auto => None,
     }
 }
 
-/// Who a request on a connection from `peer` is of. Of a `cloudflare: true` endpoint: the address
-/// of its one `CF-Connecting-IP` (`cf_connecting_ip` - every value it came with), when the
-/// connection is from Cloudflare; anything else is a deviation which closes the connection. Of any
-/// other endpoint: the peer.
+/// Who a request on a connection from `peer` to an endpoint of `mode` is of. Served by the rules
+/// of Cloudflare ([`CloudflareMode::through_cloudflare`]): the address of its one
+/// `CF-Connecting-IP` (`cf_connecting_ip` - every value it came with, asked for only then), when
+/// the connection is from Cloudflare; anything else is a deviation which closes the connection.
+/// Otherwise: the peer.
 ///
 /// Asked for every request, not for the connection: Cloudflare sends the requests of all its
 /// visitors through the connections it keeps to the origin.
-pub fn request_client<'h>(
-    endpoint_is_cloudflare: bool,
+pub fn request_client<'h, I>(
+    mode: CloudflareMode,
     peer: ConnectionIp,
-    cf_connecting_ip: impl Iterator<Item = &'h [u8]>,
+    cf_connecting_ip: impl FnOnce() -> I,
     ranges: &CloudflareIpRanges,
-) -> Result<RequestClient, Deviation> {
-    if !endpoint_is_cloudflare {
+) -> Result<RequestClient, Deviation>
+where
+    I: IntoIterator<Item = &'h [u8]>,
+{
+    if !mode.through_cloudflare(&peer, ranges) {
         return Ok(RequestClient::direct(peer));
     }
 
-    if let Some(deviation) = peer_deviation(true, &peer, ranges) {
+    if let Some(deviation) = peer_deviation(CloudflareMode::Always, &peer, ranges) {
         return Err(deviation);
     }
 
@@ -193,7 +252,7 @@ pub fn request_client<'h>(
         return Err(Deviation::NotCloudflarePeer);
     };
 
-    let mut values = cf_connecting_ip;
+    let mut values = cf_connecting_ip().into_iter();
 
     let Some(value) = values.next() else {
         return Err(Deviation::MissingCfConnectingIp);
@@ -280,22 +339,21 @@ mod tests {
     const CLOUDFLARE: &str = "172.68.1.2:443";
     const STRANGER: &str = "203.0.113.7:5000";
 
+    const ALWAYS: CloudflareMode = CloudflareMode::Always;
+    const NEVER: CloudflareMode = CloudflareMode::Never;
+    const AUTO: CloudflareMode = CloudflareMode::Auto;
+
     fn client_of(
-        endpoint_is_cloudflare: bool,
+        mode: CloudflareMode,
         from: &str,
         values: &[&[u8]],
     ) -> Result<RequestClient, Deviation> {
-        request_client(
-            endpoint_is_cloudflare,
-            peer(from),
-            values.iter().copied(),
-            &ranges(),
-        )
+        request_client(mode, peer(from), || values.iter().copied(), &ranges())
     }
 
     #[test]
     fn through_cloudflare_the_client_is_of_cf_connecting_ip() {
-        let client = client_of(true, CLOUDFLARE, &[b" 198.51.100.4 "]).unwrap();
+        let client = client_of(ALWAYS, CLOUDFLARE, &[b" 198.51.100.4 "]).unwrap();
 
         assert_eq!(
             client.ip.get_ip_addr(),
@@ -310,7 +368,7 @@ mod tests {
 
     #[test]
     fn an_ipv6_client_and_an_ipv6_edge_are_read_as_well() {
-        let client = client_of(true, "[2400:cb00::7]:443", &[b"2001:db8::1"]).unwrap();
+        let client = client_of(ALWAYS, "[2400:cb00::7]:443", &[b"2001:db8::1"]).unwrap();
 
         assert_eq!(
             client.x_forwarded_for().as_deref(),
@@ -320,7 +378,7 @@ mod tests {
 
     #[test]
     fn an_edge_on_a_dual_stack_socket_is_its_ipv4_address() {
-        let client = client_of(true, "[::ffff:172.68.1.2]:443", &[b"198.51.100.4"]).unwrap();
+        let client = client_of(ALWAYS, "[::ffff:172.68.1.2]:443", &[b"198.51.100.4"]).unwrap();
 
         assert_eq!(
             client.x_forwarded_for().as_deref(),
@@ -331,16 +389,16 @@ mod tests {
     #[test]
     fn a_stranger_on_a_cloudflare_endpoint_is_refused_whatever_it_sends() {
         assert_eq!(
-            client_of(true, STRANGER, &[b"198.51.100.4"]).unwrap_err(),
+            client_of(ALWAYS, STRANGER, &[b"198.51.100.4"]).unwrap_err(),
             Deviation::NotCloudflarePeer
         );
 
         #[cfg(unix)]
         assert_eq!(
             request_client(
-                true,
+                ALWAYS,
                 ConnectionIp::UnixSocket,
-                [b"198.51.100.4".as_slice()].into_iter(),
+                || [b"198.51.100.4".as_slice()],
                 &ranges()
             )
             .unwrap_err(),
@@ -351,9 +409,9 @@ mod tests {
     #[test]
     fn before_the_networks_are_read_nobody_passes_for_cloudflare() {
         let err = request_client(
-            true,
+            ALWAYS,
             peer(CLOUDFLARE),
-            [b"198.51.100.4".as_slice()].into_iter(),
+            || [b"198.51.100.4".as_slice()],
             &CloudflareIpRanges::new(),
         )
         .unwrap_err();
@@ -365,19 +423,19 @@ mod tests {
     #[test]
     fn cloudflare_without_a_single_valid_cf_connecting_ip_is_refused() {
         assert_eq!(
-            client_of(true, CLOUDFLARE, &[]).unwrap_err(),
+            client_of(ALWAYS, CLOUDFLARE, &[]).unwrap_err(),
             Deviation::MissingCfConnectingIp
         );
         assert_eq!(
-            client_of(true, CLOUDFLARE, &[b"198.51.100.4", b"198.51.100.5"]).unwrap_err(),
+            client_of(ALWAYS, CLOUDFLARE, &[b"198.51.100.4", b"198.51.100.5"]).unwrap_err(),
             Deviation::SeveralCfConnectingIp
         );
         assert_eq!(
-            client_of(true, CLOUDFLARE, &[b"198.51.100.4, 8.8.8.8"]).unwrap_err(),
+            client_of(ALWAYS, CLOUDFLARE, &[b"198.51.100.4, 8.8.8.8"]).unwrap_err(),
             Deviation::InvalidCfConnectingIp("198.51.100.4, 8.8.8.8".to_string())
         );
         assert_eq!(
-            client_of(true, CLOUDFLARE, &[b"evil\r\nX: 1"]).unwrap_err(),
+            client_of(ALWAYS, CLOUDFLARE, &[b"evil\r\nX: 1"]).unwrap_err(),
             Deviation::InvalidCfConnectingIp("evil\\x0d\\x0aX: 1".to_string())
         );
     }
@@ -400,7 +458,7 @@ mod tests {
     #[test]
     fn without_the_flag_the_client_is_the_peer_whatever_it_sends() {
         for from in [CLOUDFLARE, STRANGER] {
-            let client = client_of(false, from, &[b"198.51.100.4"]).unwrap();
+            let client = client_of(NEVER, from, &[b"198.51.100.4"]).unwrap();
 
             assert_eq!(client.ip.get_ip_addr(), peer(from).get_ip_addr());
             assert!(!client.is_via_cloudflare());
@@ -415,13 +473,13 @@ mod tests {
     fn cloudflare_reaching_an_endpoint_without_the_flag_is_noted_not_refused() {
         let ranges = ranges();
 
-        let deviation = peer_deviation(false, &peer(CLOUDFLARE), &ranges).unwrap();
+        let deviation = peer_deviation(NEVER, &peer(CLOUDFLARE), &ranges).unwrap();
         assert_eq!(deviation, Deviation::CloudflarePeerWithoutFlag);
         assert!(!deviation.closes_connection());
 
-        assert_eq!(peer_deviation(false, &peer(STRANGER), &ranges), None);
+        assert_eq!(peer_deviation(NEVER, &peer(STRANGER), &ranges), None);
         assert_eq!(
-            peer_deviation(false, &peer(CLOUDFLARE), &CloudflareIpRanges::new()),
+            peer_deviation(NEVER, &peer(CLOUDFLARE), &CloudflareIpRanges::new()),
             None
         );
     }
@@ -430,21 +488,128 @@ mod tests {
     fn the_peer_check_of_a_cloudflare_endpoint() {
         let ranges = ranges();
 
-        assert_eq!(peer_deviation(true, &peer(CLOUDFLARE), &ranges), None);
+        assert_eq!(peer_deviation(ALWAYS, &peer(CLOUDFLARE), &ranges), None);
         assert_eq!(
-            peer_deviation(true, &peer(STRANGER), &ranges),
+            peer_deviation(ALWAYS, &peer(STRANGER), &ranges),
             Some(Deviation::NotCloudflarePeer)
         );
         assert_eq!(
-            peer_deviation(true, &peer(CLOUDFLARE), &CloudflareIpRanges::new()),
+            peer_deviation(ALWAYS, &peer(CLOUDFLARE), &CloudflareIpRanges::new()),
             Some(Deviation::RangesNotLoaded)
         );
     }
 
     #[test]
+    fn not_set_is_auto() {
+        assert_eq!(CloudflareMode::from_setting(None), AUTO);
+        assert_eq!(CloudflareMode::from_setting(Some(true)), ALWAYS);
+        assert_eq!(CloudflareMode::from_setting(Some(false)), NEVER);
+        assert_eq!(CloudflareMode::default(), AUTO);
+
+        for mode in [AUTO, ALWAYS, NEVER] {
+            assert_eq!(CloudflareMode::from_setting(mode.as_setting()), mode);
+        }
+    }
+
+    #[test]
+    fn auto_from_cloudflare_takes_the_client_of_cf_connecting_ip() {
+        let client = client_of(AUTO, CLOUDFLARE, &[b"198.51.100.4"]).unwrap();
+
+        assert_eq!(
+            client.x_forwarded_for().as_deref(),
+            Some("198.51.100.4, 172.68.1.2")
+        );
+        assert!(!client.takes_away_header(b"CF-Connecting-IP"));
+    }
+
+    #[test]
+    fn auto_from_cloudflare_without_a_single_valid_cf_connecting_ip_is_refused() {
+        assert_eq!(
+            client_of(AUTO, CLOUDFLARE, &[]).unwrap_err(),
+            Deviation::MissingCfConnectingIp
+        );
+        assert_eq!(
+            client_of(AUTO, CLOUDFLARE, &[b"198.51.100.4", b"198.51.100.5"]).unwrap_err(),
+            Deviation::SeveralCfConnectingIp
+        );
+        assert_eq!(
+            client_of(AUTO, CLOUDFLARE, &[b"nobody"]).unwrap_err(),
+            Deviation::InvalidCfConnectingIp("nobody".to_string())
+        );
+    }
+
+    #[test]
+    fn auto_from_elsewhere_takes_the_peer_whatever_it_sends() {
+        let client = client_of(AUTO, STRANGER, &[b"198.51.100.4"]).unwrap();
+
+        assert!(!client.is_via_cloudflare());
+        assert_eq!(client.x_forwarded_for().as_deref(), Some("203.0.113.7"));
+        assert!(client.takes_away_header(b"CF-Connecting-IP"));
+
+        // Not even looked at: the client's own word.
+        let client = request_client(
+            AUTO,
+            peer(STRANGER),
+            || -> [&[u8]; 0] { panic!("CF-Connecting-IP is read from a stranger") },
+            &ranges(),
+        )
+        .unwrap();
+        assert!(!client.is_via_cloudflare());
+
+        #[cfg(unix)]
+        assert!(!request_client(
+            AUTO,
+            ConnectionIp::UnixSocket,
+            || [b"198.51.100.4".as_slice()],
+            &ranges()
+        )
+        .unwrap()
+        .is_via_cloudflare());
+    }
+
+    #[test]
+    fn auto_before_the_networks_are_read_takes_everybody_for_a_direct_client() {
+        let client = request_client(
+            AUTO,
+            peer(CLOUDFLARE),
+            || [b"198.51.100.4".as_slice()],
+            &CloudflareIpRanges::new(),
+        )
+        .unwrap();
+
+        assert!(!client.is_via_cloudflare());
+        assert_eq!(client.x_forwarded_for().as_deref(), Some("172.68.1.2"));
+    }
+
+    #[test]
+    fn auto_notes_no_peer() {
+        let ranges = ranges();
+
+        for from in [CLOUDFLARE, STRANGER] {
+            assert_eq!(peer_deviation(AUTO, &peer(from), &ranges), None, "{from}");
+        }
+        assert_eq!(
+            peer_deviation(AUTO, &peer(CLOUDFLARE), &CloudflareIpRanges::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn which_requests_are_served_by_the_rules_of_cloudflare() {
+        let ranges = ranges();
+
+        assert!(ALWAYS.through_cloudflare(&peer(STRANGER), &ranges));
+        assert!(!NEVER.through_cloudflare(&peer(CLOUDFLARE), &ranges));
+        assert!(AUTO.through_cloudflare(&peer(CLOUDFLARE), &ranges));
+        assert!(AUTO.through_cloudflare(&peer("[::ffff:172.68.1.2]:443"), &ranges));
+        assert!(!AUTO.through_cloudflare(&peer(STRANGER), &ranges));
+        assert!(!AUTO.through_cloudflare(&peer(CLOUDFLARE), &CloudflareIpRanges::new()));
+    }
+
+    #[test]
     fn what_tells_who_the_client_is_is_taken_away_unless_cloudflare_wrote_it() {
         let direct = RequestClient::direct(peer(STRANGER));
-        let via_cloudflare = client_of(true, CLOUDFLARE, &[b"198.51.100.4"]).unwrap();
+        let via_cloudflare = client_of(ALWAYS, CLOUDFLARE, &[b"198.51.100.4"]).unwrap();
 
         for name in [
             "X-Forwarded-For",

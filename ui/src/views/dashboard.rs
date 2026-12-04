@@ -508,7 +508,7 @@ fn render_endpoint(endpoint: &HttpEndpointInfoModel, dialogs: DashboardDialogs) 
         normalize_type(endpoint.r#type.as_str())
     );
 
-    let has_meta = endpoint.cloudflare
+    let has_meta = endpoint.cloudflare.is_some()
         || endpoint.ssl_cert_id.is_some()
         || endpoint.client_cert_id.is_some()
         || endpoint.g_auth.is_some()
@@ -518,14 +518,26 @@ fn render_endpoint(endpoint: &HttpEndpointInfoModel, dialogs: DashboardDialogs) 
         || endpoint.ip_list.is_some()
         || endpoint.country_list.is_some();
 
-    let (cloudflare_chip_class, cloudflare_title) = if endpoint.cloudflare_ranges_missing {
+    // Not set is the default - a request from Cloudflare is served by its rules, any other one
+    // is not - and shows no chip.
+    let (cloudflare_chip_class, cloudflare_value, cloudflare_title) = if endpoint.cloudflare
+        == Some(false)
+    {
+        (
+            "meta-chip cloudflare",
+            "off",
+            "cloudflare: false — the client of a request is the peer of the connection, a Cloudflare server too. A Cloudflare server which connects is written to the cloudflare-deviations journal",
+        )
+    } else if endpoint.cloudflare_ranges_missing {
         (
             "meta-chip cloudflare missing",
+            "only",
             "cloudflare: true — but the networks of Cloudflare are not read yet (api.cloudflare.com/client/v4/ips), so the endpoint takes no connection until they are",
         )
     } else {
         (
             "meta-chip cloudflare",
+            "only",
             "cloudflare: true — only Cloudflare may connect; the client of a request is its CF-Connecting-IP. Any other connection is closed without a response and written to the cloudflare-deviations journal",
         )
     };
@@ -574,10 +586,10 @@ fn render_endpoint(endpoint: &HttpEndpointInfoModel, dialogs: DashboardDialogs) 
             }
             if has_meta {
                 div { class: "endpoint-meta",
-                    if endpoint.cloudflare {
+                    if endpoint.cloudflare.is_some() {
                         span { class: "{cloudflare_chip_class}", title: "{cloudflare_title}",
                             span { class: "label", "Cloudflare" }
-                            span { class: "value", "only" }
+                            span { class: "value", "{cloudflare_value}" }
                             if endpoint.cloudflare_ranges_missing {
                                 span { class: "value state", "ranges not loaded" }
                             }

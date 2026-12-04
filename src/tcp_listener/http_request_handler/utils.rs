@@ -37,16 +37,17 @@ fn cloudflare_client_of_request(
     req: &hyper::Request<hyper::body::Incoming>,
     host: Option<&[u8]>,
 ) -> Option<crate::cloudflare::RequestClient> {
-    let cf_connecting_ip = req
-        .headers()
-        .iter()
-        .filter(|(name, _)| {
-            crate::cloudflare::header_name_is(
-                name.as_str().as_bytes(),
-                crate::cloudflare::CF_CONNECTING_IP,
-            )
-        })
-        .map(|(_, value)| value.as_bytes());
+    let cf_connecting_ip = || {
+        req.headers()
+            .iter()
+            .filter(|(name, _)| {
+                crate::cloudflare::header_name_is(
+                    name.as_str().as_bytes(),
+                    crate::cloudflare::CF_CONNECTING_IP,
+                )
+            })
+            .map(|(_, value)| value.as_bytes())
+    };
 
     crate::cloudflare::client_of_request(
         endpoint.as_str(),

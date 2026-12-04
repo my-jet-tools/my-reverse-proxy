@@ -41,9 +41,9 @@ impl HttpProxyPass {
         }
     }
 
-    /// `client`: who the request is of - the peer of the connection, or, through Cloudflare to a
-    /// `cloudflare: true` endpoint, the address of the request's `CF-Connecting-IP`. Every check
-    /// and every header of the request is of it.
+    /// `client`: who the request is of - the peer of the connection, or, on a request served by
+    /// the rules of Cloudflare (see [`crate::cloudflare`]), the address of its
+    /// `CF-Connecting-IP`. Every check and every header of the request is of it.
     pub async fn send_payload(
         &self,
         req: hyper::Request<hyper::body::Incoming>,

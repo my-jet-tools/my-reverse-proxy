@@ -164,9 +164,12 @@ impl HttpsRequestsHandler {
         // still satisfy the allow-lists of the vhost it actually targets. Skipped
         // when the client IP is unknown (unix socket), matching the
         // location-level check in HttpProxyPass::send_payload. The client of a
-        // `cloudflare: true` endpoint is not the peer: its requests are checked
-        // one by one, by `send_payload`.
-        let refusal = if http_endpoint_info.cloudflare {
+        // connection served by the rules of Cloudflare is not the peer: its requests
+        // are checked one by one, by `send_payload`.
+        let refusal = if http_endpoint_info
+            .cloudflare
+            .is_through_cloudflare(&self.connection_ip)
+        {
             None
         } else {
             http_endpoint_info
@@ -236,8 +239,9 @@ impl HttpsRequestsHandler {
         };
 
         // Who the request is of. A `cloudflare: true` endpoint reached otherwise than through
-        // Cloudflare, or a request without the headers of `request_with_header_only`, cuts the
-        // connection without a word - every request of it with it.
+        // Cloudflare, a request through Cloudflare without one valid `CF-Connecting-IP`, or a
+        // request without the headers of `request_with_header_only`, cuts the connection without
+        // a word - every request of it with it.
         let Some(client) =
             super::utils::client_of_request(&proxy_pass.endpoint_info, self.connection_ip, &req)
         else {

@@ -937,7 +937,7 @@ Example of serving redirect to the same url but with https schema
 
 ### System Variables which can be used to populate headers or content
 
-* ${ENDPOINT_IP} - ip of the client (on a `cloudflare: true` endpoint - of `CF-Connecting-IP`);
+* ${ENDPOINT_IP} - ip of the client (through Cloudflare - of `CF-Connecting-IP`);
 * ${ENDPOINT_SCHEMA} - http or https schema of listen endpoint;
 * ${CLIENT_CERT_CN} - Common name of client certificate if endpoint is protected by client certificate, or the email of the Google sign-in on an endpoint with `google_auth` - the same user `X-Forwarded-User` carries (see "Auto-injected request headers");
 * ${PATH_AND_QUERY} - path and query of request;
@@ -1759,8 +1759,9 @@ the following headers into proxied HTTP/1.1 and HTTP/2 requests:
 
 * **`X-Forwarded-For`** — the address of the client, always the proxy's own: what
   the client sent under this name is removed (so are `X-Real-IP`, `True-Client-IP`
-  and, unless the endpoint is `cloudflare: true`, `CF-Connecting-IP` and
-  `CF-IPCountry`). On a `cloudflare: true` endpoint it is
+  and, unless the request came through Cloudflare, `CF-Connecting-IP` and
+  `CF-IPCountry`). For a request through Cloudflare (see
+  [Behind Cloudflare](#behind-cloudflare-cloudflare)) it is
   `<client>, <Cloudflare server>`. No header is added for Unix socket clients.
   This cannot be disabled.
 
@@ -1806,12 +1807,19 @@ is shipped alongside the binary in the Docker image. If the `.BIN` file is
 missing, IPv6 clients simply do not receive the header.
 
 
-## Behind Cloudflare (`cloudflare: true`)
+## Behind Cloudflare (`cloudflare`)
 
-`cloudflare: true` on an endpoint says its hostname is proxied by Cloudflare (the orange
-cloud): only Cloudflare may connect to it, and the client of a request is its
-`CF-Connecting-IP`. Anything else is closed without a response. Set it, and switch it,
-together with the cloud in Cloudflare.
+`cloudflare:` on an endpoint says whether its hostname is proxied by Cloudflare (the orange
+cloud):
+
+* not set - each request by the way it came: from the networks of Cloudflare as on `true`,
+  from anywhere else (or from anywhere, until the networks are read) as on `false`;
+* `true` - only Cloudflare may connect, and the client of a request is its
+  `CF-Connecting-IP`. Anything else is closed without a response;
+* `false` - the client of a request is the address of the connection, a Cloudflare server too.
+
+A request through Cloudflare without exactly one `CF-Connecting-IP` which is an address is
+closed without a response.
 
 ```yaml
 hosts:
@@ -1823,13 +1831,14 @@ hosts:
 
 * The networks of Cloudflare are read from `https://api.cloudflare.com/client/v4/ips` at
   startup and then every hour: the proxy needs outbound https to it, and until the first
-  read succeeds such an endpoint takes no connection.
-* Every connection it closes is written to `$HOME/logs/cloudflare-deviations-<date>-<hour>.log`
+  read succeeds a `true` endpoint takes no connection.
+* Every connection closed this way is written to `$HOME/logs/cloudflare-deviations-<date>-<hour>.log`
   (files are kept 24 hours). A line has the address of the connection with its country
   (`peer=203.0.113.7 peer_country=NL`) and, for a request which came through Cloudflare, the
   client of its `CF-Connecting-IP` with its country (`client=198.51.100.4 client_country=UA`). The
   country is the one of the country database the proxy carries; `-` - an address it has no
-  country for (a private one, one it does not know).
+  country for (a private one, one it does not know). So is every Cloudflare server which
+  connects to a `false` endpoint.
 * `mcp` and `tcp` endpoints read no HTTP: with `cloudflare: true` they serve nobody.
 
 ### Required headers (`request_with_header_only`)
@@ -2239,7 +2248,7 @@ hosts:
   lets 5 come at once, then one every 12 seconds).
 - A request over it is answered `429 Too Many Requests` with a `Retry-After`; on `http` / `https` the
   connection is closed after it.
-- A client is its address - behind Cloudflare (`cloudflare: true`) the one of `CF-Connecting-IP` -
+- A client is its address - through Cloudflare the one of `CF-Connecting-IP` -
   and an IPv6 client its /64 network. A client of a unix socket is not limited.
 - Counted before `api_keys_auth`, so guessing a key is limited as well. A reload of the settings
   starts every count anew.
@@ -2285,9 +2294,8 @@ country_white_lists:
   `ip_v6/` next to the binary). An address it has no country for - a private one (`10.x`,
   `172.16-31.x`, `192.168.x`), the loopback, one it does not know - is in no list: such a client
   is refused by every country list but `"*"`. A client which comes through another proxy or a NAT
-  has the country of that proxy's address - except on a `cloudflare: true` endpoint, where the
-  client is the address of `CF-Connecting-IP` (see
-  [Behind Cloudflare](#behind-cloudflare-cloudflare-true)).
+  has the country of that proxy's address - except through Cloudflare, where the client is the
+  address of `CF-Connecting-IP` (see [Behind Cloudflare](#behind-cloudflare-cloudflare)).
 * `whitelisted_country` can be set on the endpoint, on an endpoint template, and on a location.
   A location's list applies on top of its endpoint's: a client has to be in both.
 * With `whitelisted_ip` and `whitelisted_country` both set, a client has to pass both: adding a
@@ -2667,8 +2675,8 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
   socket as over TCP; without it, the peer address.
 - The address of an MCP request - not signed by anything - is, when it comes from this host (the loopback or
   the unix socket, one as the other: the proxy relays to either after its own rules), the first entry of the
-  `X-Forwarded-For` the proxy writes: the client - the address Cloudflare gives for a `cloudflare: true`
-  endpoint, the address of the connection otherwise. The header of a request from the network is not
+  `X-Forwarded-For` the proxy writes: the client - the address Cloudflare gives for a request through
+  Cloudflare, the address of the connection otherwise. The header of a request from the network is not
   believed, so nobody can name the operator's address in it.
 - The unix socket and the loopback with no address in `X-Forwarded-For` are `this host`: opened from there,
   admin mode is open for MCP sessions of this host only - a session the proxy relays to the control socket

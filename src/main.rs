@@ -115,7 +115,8 @@ async fn start_proxy() -> Result<(), String> {
     crate::http_server::start();
 
     // The networks of Cloudflare: read right away, before the endpoints start listening - until
-    // they are read a `cloudflare: true` endpoint takes no connection.
+    // they are read a `cloudflare: true` endpoint takes no connection, and an endpoint without
+    // `cloudflare:` takes a Cloudflare server for the client.
     crate::app::spawn_named(
         "cloudflare_ip_ranges_on_start",
         crate::timers::load_cloudflare_ip_ranges_on_start(),

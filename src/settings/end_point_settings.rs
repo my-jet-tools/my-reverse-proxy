@@ -28,7 +28,9 @@ pub struct EndpointSettings {
     pub inject_country: Option<bool>,
     /// `true`: the hostname is proxied by Cloudflare, and nothing else may reach it - a
     /// connection is taken from the networks of Cloudflare only, and the client of a request is
-    /// its `CF-Connecting-IP`. See [`crate::cloudflare`].
+    /// its `CF-Connecting-IP`. `false`: it is not - the client is the peer of the connection. Not
+    /// set: each request by the way it came - from the networks of Cloudflare as on `true`, from
+    /// anywhere else as on `false`. See [`crate::cloudflare`].
     pub cloudflare: Option<bool>,
     /// The headers, each with its one value, every request to the endpoint has to come with -
     /// a request without them closes its connection without a word. They never reach an
@@ -90,8 +92,8 @@ impl EndpointSettings {
         self.inject_country.unwrap_or(false)
     }
 
-    pub fn get_cloudflare(&self) -> bool {
-        self.cloudflare.unwrap_or(false)
+    pub fn get_cloudflare(&self) -> crate::cloudflare::CloudflareMode {
+        crate::cloudflare::CloudflareMode::from_setting(self.cloudflare)
     }
 
     pub fn get_mcp_buffer_size(&self) -> usize {

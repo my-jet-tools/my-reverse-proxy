@@ -16,9 +16,9 @@ pub struct HttpEndpointInfo {
     pub host_endpoint: EndpointHttpHostString,
     pub debug: bool,
     pub inject_country: bool,
-    /// `cloudflare: true`: the endpoint takes connections from Cloudflare only, and the client of
-    /// each request is its `CF-Connecting-IP`. See [`crate::cloudflare`].
-    pub cloudflare: bool,
+    /// `cloudflare:` - whether the endpoint's requests come through Cloudflare: then the client of
+    /// each is its `CF-Connecting-IP`. See [`crate::cloudflare`].
+    pub cloudflare: crate::cloudflare::CloudflareMode,
     /// `request_with_header_only:` - the headers every request to the endpoint has to come with;
     /// a request without them closes its connection without a word. See
     /// [`crate::required_headers`].
@@ -99,7 +99,7 @@ pub struct HttpEndpointInfoParams {
     pub listen_endpoint_type: ListenHttpEndpointType,
     pub debug: bool,
     pub inject_country: bool,
-    pub cloudflare: bool,
+    pub cloudflare: crate::cloudflare::CloudflareMode,
     pub request_with_header_only: crate::required_headers::RequiredHeaders,
     pub allowed_origins: crate::cross_origin::AllowedOrigins,
     pub api_keys_auth: Option<String>,

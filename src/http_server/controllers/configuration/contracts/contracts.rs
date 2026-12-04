@@ -345,8 +345,10 @@ pub struct HttpEndpointInfoModel {
     // validity dates of client certificates are not enforced on this endpoint.
     pub client_cert_unlimited_expiration: bool,
     pub g_auth: Option<String>,
-    // `cloudflare: true`: the endpoint takes connections from Cloudflare only.
-    pub cloudflare: bool,
+    // `cloudflare:` as the settings write it. `true`: the endpoint takes connections from
+    // Cloudflare only. `false`: no request is served by the rules of Cloudflare. Not set (`null`):
+    // a request from the networks of Cloudflare is served by its rules, any other one is not.
+    pub cloudflare: Option<bool>,
     // `cloudflare: true`, and the networks of Cloudflare are not read yet: the endpoint takes no
     // connection until they are.
     pub cloudflare_ranges_missing: bool,
@@ -405,8 +407,9 @@ impl HttpEndpointInfoModel {
             client_cert_missing: false,
             client_cert_unlimited_expiration: endpoint.client_certificate_unlimited_expiration,
             g_auth: endpoint.g_auth.clone(),
-            cloudflare: endpoint.cloudflare,
+            cloudflare: endpoint.cloudflare.as_setting(),
             cloudflare_ranges_missing: endpoint.cloudflare
+                == crate::cloudflare::CloudflareMode::Always
                 && !crate::app::APP_CTX.cloudflare_ip_ranges.is_loaded(),
             request_with_header_only: endpoint
                 .request_with_header_only
@@ -469,7 +472,7 @@ impl HttpEndpointInfoModel {
             client_cert_missing: false,
             client_cert_unlimited_expiration: false,
             g_auth: None,
-            cloudflare: false,
+            cloudflare: None,
             cloudflare_ranges_missing: false,
             request_with_header_only: Vec::new(),
             allowed_origins: Vec::new(),
@@ -702,7 +705,7 @@ mod tests {
 
         let endpoint = HttpEndpointInfoModel::from_http_endpoint(&endpoint_info);
 
-        assert!(endpoint.cloudflare);
+        assert_eq!(endpoint.cloudflare, Some(true));
         assert_eq!(endpoint.request_with_header_only, vec!["x-zone-secret"]);
         assert_eq!(
             endpoint.api_keys_auth.as_deref(),
@@ -768,7 +771,7 @@ mod tests {
 
         let endpoint = HttpEndpointInfoModel::from_http_endpoint(&endpoint_info);
 
-        assert!(!endpoint.cloudflare);
+        assert_eq!(endpoint.cloudflare, None);
         assert!(!endpoint.cloudflare_ranges_missing);
         assert!(endpoint.request_with_header_only.is_empty());
         assert_eq!(endpoint.api_keys_auth, None);

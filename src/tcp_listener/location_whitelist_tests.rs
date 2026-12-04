@@ -2093,6 +2093,41 @@ fn serve(port: u16) {
     super::start_listen_tcp_server(SocketAddr::from(([127, 0, 0, 1], port)));
 }
 
+/// Where a test client connects from - and to: the proxy listens on the same loopback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Peer {
+    /// `127.0.0.1`: not Cloudflare.
+    Direct,
+    /// `::1`: the one network of Cloudflare in the tests (see
+    /// [`crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests`]).
+    Cloudflare,
+}
+
+impl Peer {
+    fn ip(self) -> std::net::IpAddr {
+        match self {
+            Self::Direct => std::net::Ipv4Addr::LOCALHOST.into(),
+            Self::Cloudflare => std::net::Ipv6Addr::LOCALHOST.into(),
+        }
+    }
+}
+
+/// [`serve`] for a client from `peer`.
+fn serve_for(peer: Peer, port: u16) {
+    super::start_listen_tcp_server(SocketAddr::new(peer.ip(), port));
+}
+
+/// Whether a client can come from Cloudflare here: where there is no IPv6 loopback, there is
+/// nothing to probe.
+fn no_cloudflare_peer_here() -> bool {
+    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        return false;
+    }
+
+    println!("no IPv6 loopback here - nothing comes from Cloudflare");
+    true
+}
+
 // ---------------------------------------------------------------------------------------------
 // The upstream
 // ---------------------------------------------------------------------------------------------
@@ -2216,28 +2251,61 @@ async fn send_with_certificate(
     headers: &[(&str, &str)],
     certificate: Option<&ClientCertificate>,
 ) -> Reply {
+    send_from(
+        Peer::Direct,
+        client,
+        port,
+        server_name,
+        host,
+        headers,
+        certificate,
+    )
+    .await
+}
+
+/// [`send_with_certificate`] from `peer`.
+async fn send_from(
+    peer: Peer,
+    client: Client,
+    port: u16,
+    server_name: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    certificate: Option<&ClientCertificate>,
+) -> Reply {
     match client {
-        Client::PlainHttp1 => get_over_http1(connect(port).await, host, headers).await,
-        Client::PlainH2 => get_over_h2(connect(port).await, "http", host, headers).await,
-        Client::TlsHttp1 => match connect_tls(port, server_name, b"http/1.1", certificate).await {
-            Ok(stream) => get_over_http1(stream, host, headers).await,
-            Err(err) => Reply::none(err),
-        },
-        Client::TlsH2 => match connect_tls(port, server_name, b"h2", certificate).await {
-            Ok(stream) => get_over_h2(stream, "https", host, headers).await,
-            Err(err) => Reply::none(err),
-        },
+        Client::PlainHttp1 => get_over_http1(connect_from(peer, port).await, host, headers).await,
+        Client::PlainH2 => get_over_h2(connect_from(peer, port).await, "http", host, headers).await,
+        Client::TlsHttp1 => {
+            match connect_tls_from(peer, port, server_name, b"http/1.1", certificate).await {
+                Ok(stream) => get_over_http1(stream, host, headers).await,
+                Err(err) => Reply::none(err),
+            }
+        }
+        Client::TlsH2 => {
+            match connect_tls_from(peer, port, server_name, b"h2", certificate).await {
+                Ok(stream) => get_over_h2(stream, "https", host, headers).await,
+                Err(err) => Reply::none(err),
+            }
+        }
     }
 }
 
 /// The accept loop binds its port in a task of its own, so the first attempts may come early.
 async fn connect(port: u16) -> TcpStream {
+    connect_from(Peer::Direct, port).await
+}
+
+/// [`connect`] from `peer`.
+async fn connect_from(peer: Peer, port: u16) -> TcpStream {
+    let ip = peer.ip();
+
     for _ in 0..500 {
-        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+        if let Ok(stream) = TcpStream::connect((ip, port)).await {
             assert_eq!(
-                stream.local_addr().unwrap().ip().to_string(),
-                "127.0.0.1",
-                "the client is expected to connect from 127.0.0.1"
+                stream.local_addr().unwrap().ip(),
+                ip,
+                "the client is expected to connect from {ip}"
             );
             return stream;
         }
@@ -2245,13 +2313,35 @@ async fn connect(port: u16) -> TcpStream {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    panic!("nothing listens on 127.0.0.1:{port}");
+    panic!("nothing listens on {}", SocketAddr::new(ip, port));
 }
 
 async fn connect_tls(
     port: u16,
     server_name: &str,
     alpn: &[u8],
+    certificate: Option<&ClientCertificate>,
+) -> Result<TlsStream<TcpStream>, String> {
+    connect_tls_from(Peer::Direct, port, server_name, alpn, certificate).await
+}
+
+/// [`connect_tls`] from `peer`.
+async fn connect_tls_from(
+    peer: Peer,
+    port: u16,
+    server_name: &str,
+    alpn: &[u8],
+    certificate: Option<&ClientCertificate>,
+) -> Result<TlsStream<TcpStream>, String> {
+    connect_tls_offering(peer, port, server_name, &[alpn], certificate).await
+}
+
+/// [`connect_tls_from`], offering each protocol of `alpn` - the server picks one.
+async fn connect_tls_offering(
+    peer: Peer,
+    port: u16,
+    server_name: &str,
+    alpn: &[&[u8]],
     certificate: Option<&ClientCertificate>,
 ) -> Result<TlsStream<TcpStream>, String> {
     let builder = rustls::ClientConfig::builder()
@@ -2267,9 +2357,9 @@ async fn connect_tls(
             .unwrap(),
         None => builder.with_no_client_auth(),
     };
-    client_config.alpn_protocols = vec![alpn.to_vec()];
+    client_config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
 
-    let tcp_stream = connect(port).await;
+    let tcp_stream = connect_from(peer, port).await;
 
     let connecting = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from(server_name.to_string()).unwrap(),
@@ -2572,7 +2662,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Who the client is: `X-Forwarded-For`, and `cloudflare: true`
+// Who the client is: `X-Forwarded-For`, and `cloudflare:`
 // ---------------------------------------------------------------------------------------------
 
 /// The endpoint types which read the request: the ones `cloudflare: true` is served on.
@@ -2608,8 +2698,23 @@ fn client_ip_yaml(
     )
 }
 
+/// The endpoint lines of each way an endpoint can be told it is behind Cloudflare: `true`, and
+/// not set - on which a request from Cloudflare is served as on `true`.
+const THROUGH_CLOUDFLARE: [&str; 2] = ["      cloudflare: true\n", ""];
+
 /// One request with `headers` to an endpoint set up by [`client_ip_yaml`].
 async fn client_ip_probe(
+    endpoint: Endpoint,
+    endpoint_lines: &str,
+    sections: &str,
+    headers: &[(&str, &str)],
+) -> Outcome {
+    client_ip_probe_from(Peer::Direct, endpoint, endpoint_lines, sections, headers).await
+}
+
+/// [`client_ip_probe`] from `peer`.
+async fn client_ip_probe_from(
+    peer: Peer,
     endpoint: Endpoint,
     endpoint_lines: &str,
     sections: &str,
@@ -2621,14 +2726,16 @@ async fn client_ip_probe(
     let yaml = client_ip_yaml(endpoint, port, upstream.port, endpoint_lines, sections);
 
     apply_settings(&yaml).await;
-    serve(port);
+    serve_for(peer, port);
 
-    let reply = send(
+    let reply = send_from(
+        peer,
         endpoint.client(),
         port,
         "localhost",
         &format!("localhost:{port}"),
         headers,
+        None,
     )
     .await;
 
@@ -2661,66 +2768,98 @@ fn client_ip_lines(upstream_request: &str) -> Vec<String> {
     lines
 }
 
-/// Without `cloudflare: true` the client is the peer of the connection. The upstream is told its
-/// address alone - in `X-Forwarded-For` and in `${ENDPOINT_IP}` - and nothing the client sent to
-/// say otherwise, Cloudflare's headers included.
+/// A client which does not come from Cloudflare is the peer of the connection - on an endpoint
+/// without `cloudflare:` as on a `cloudflare: false` one -, and so is a Cloudflare server on a
+/// `cloudflare: false` endpoint. The upstream is told its address alone - in `X-Forwarded-For`
+/// and in `${ENDPOINT_IP}` - and nothing the client sent to say otherwise, Cloudflare's headers
+/// included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn without_the_flag_the_upstream_is_told_the_peer_alone() {
+async fn a_client_not_through_cloudflare_is_the_peer_alone() {
     my_tls::install_default_crypto_providers();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
 
     let mut headers = CLIENT_IP_FORGED.to_vec();
     headers.extend_from_slice(&[("cf-connecting-ip", "8.8.8.8"), ("cf-ipcountry", "XX")]);
 
-    for endpoint in HTTP_ENDPOINTS {
-        let outcome = client_ip_probe(endpoint, "", "", &headers).await;
-        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
+    let mut cases = vec![
+        (Peer::Direct, "", "127.0.0.1"),
+        (Peer::Direct, "      cloudflare: false\n", "127.0.0.1"),
+    ];
+    if !no_cloudflare_peer_here() {
+        cases.push((Peer::Cloudflare, "      cloudflare: false\n", "::1"));
+    }
 
-        assert_eq!(
-            client_ip_lines(&outcome.upstream_requests[0]),
-            vec!["x-client: 127.0.0.1", "x-forwarded-for: 127.0.0.1"],
-            "{endpoint:?}: {}",
-            outcome.upstream_requests[0]
-        );
+    for (peer, endpoint_lines, client) in cases {
+        for endpoint in HTTP_ENDPOINTS {
+            let outcome = client_ip_probe_from(peer, endpoint, endpoint_lines, "", &headers).await;
+            assert!(
+                outcome.served(),
+                "{peer:?}, {endpoint_lines:?}, {endpoint:?}: {outcome:#?}"
+            );
+
+            assert_eq!(
+                client_ip_lines(&outcome.upstream_requests[0]),
+                vec![
+                    format!("x-client: {client}"),
+                    format!("x-forwarded-for: {client}")
+                ],
+                "{peer:?}, {endpoint_lines:?}, {endpoint:?}: {}",
+                outcome.upstream_requests[0]
+            );
+        }
     }
 }
 
-/// Through Cloudflare to a `cloudflare: true` endpoint the client is the address of
-/// `CF-Connecting-IP`: `X-Forwarded-For` is the client, then the Cloudflare server it came
-/// through, and `${ENDPOINT_IP}` is the client. What Cloudflare wrote goes on; what the client
-/// forged does not.
+/// Through Cloudflare to an endpoint with `cloudflare: true`, or without `cloudflare:`, the
+/// client is the address of `CF-Connecting-IP`: `X-Forwarded-For` is the client, then the
+/// Cloudflare server it came through, and `${ENDPOINT_IP}` is the client. What Cloudflare wrote
+/// goes on; what the client forged does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn through_cloudflare_the_client_is_of_cf_connecting_ip() {
     my_tls::install_default_crypto_providers();
-    crate::cloudflare::the_loopback_is_cloudflare_in_tests();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
 
     let mut headers = CLIENT_IP_FORGED.to_vec();
     headers.extend_from_slice(&[("cf-connecting-ip", "198.51.100.4"), ("cf-ipcountry", "UA")]);
 
-    for endpoint in HTTP_ENDPOINTS {
-        let outcome = client_ip_probe(endpoint, "      cloudflare: true\n", "", &headers).await;
-        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
+    for endpoint_lines in THROUGH_CLOUDFLARE {
+        for endpoint in HTTP_ENDPOINTS {
+            let outcome =
+                client_ip_probe_from(Peer::Cloudflare, endpoint, endpoint_lines, "", &headers)
+                    .await;
+            assert!(
+                outcome.served(),
+                "{endpoint_lines:?}, {endpoint:?}: {outcome:#?}"
+            );
 
-        assert_eq!(
-            client_ip_lines(&outcome.upstream_requests[0]),
-            vec![
-                "cf-connecting-ip: 198.51.100.4",
-                "cf-ipcountry: UA",
-                "x-client: 198.51.100.4",
-                "x-forwarded-for: 198.51.100.4, 127.0.0.1",
-            ],
-            "{endpoint:?}: {}",
-            outcome.upstream_requests[0]
-        );
+            assert_eq!(
+                client_ip_lines(&outcome.upstream_requests[0]),
+                vec![
+                    "cf-connecting-ip: 198.51.100.4",
+                    "cf-ipcountry: UA",
+                    "x-client: 198.51.100.4",
+                    "x-forwarded-for: 198.51.100.4, ::1",
+                ],
+                "{endpoint_lines:?}, {endpoint:?}: {}",
+                outcome.upstream_requests[0]
+            );
+        }
     }
 }
 
 /// A request from Cloudflare without one `CF-Connecting-IP` which is an address can only be one
 /// made to get around Cloudflare: the connection is closed without a word, and the upstream sees
-/// nothing.
+/// nothing - on an endpoint with `cloudflare: true`, and on one without `cloudflare:`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cloudflare_endpoint_closes_the_connection_without_a_word() {
+async fn through_cloudflare_a_request_without_a_valid_cf_connecting_ip_closes_the_connection() {
     my_tls::install_default_crypto_providers();
-    crate::cloudflare::the_loopback_is_cloudflare_in_tests();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
 
     let cases: [(&str, &[(&str, &str)]); 4] = [
         ("no CF-Connecting-IP", &[]),
@@ -2744,141 +2883,460 @@ async fn a_cloudflare_endpoint_closes_the_connection_without_a_word() {
         ),
     ];
 
-    for (case, headers) in cases {
-        for endpoint in HTTP_ENDPOINTS {
-            let outcome = client_ip_probe(endpoint, "      cloudflare: true\n", "", headers).await;
+    for endpoint_lines in THROUGH_CLOUDFLARE {
+        for (case, headers) in cases {
+            for endpoint in HTTP_ENDPOINTS {
+                let outcome =
+                    client_ip_probe_from(Peer::Cloudflare, endpoint, endpoint_lines, "", headers)
+                        .await;
 
+                assert!(
+                    outcome.status.is_none() && outcome.upstream_requests.is_empty(),
+                    "{endpoint_lines:?}, {case}, {endpoint:?}: {outcome:#?}"
+                );
+            }
+        }
+    }
+}
+
+/// Through Cloudflare the allow-lists are of the client of `CF-Connecting-IP`, not of the
+/// Cloudflare server the request came through - on an endpoint with `cloudflare: true`, and on
+/// one without `cloudflare:`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_cloudflare_the_allow_list_is_of_cf_connecting_ip() {
+    my_tls::install_default_crypto_providers();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
+
+    for cloudflare_line in THROUGH_CLOUDFLARE {
+        for endpoint in HTTP_ENDPOINTS {
+            let list_id = unique_id("cloudflare");
+            let endpoint_lines = format!("{cloudflare_line}      whitelisted_ip: {list_id}\n");
+            let sections = format!("ip_white_lists:\n  {list_id}:\n    - \"198.51.100.4\"\n");
+
+            let listed = client_ip_probe_from(
+                Peer::Cloudflare,
+                endpoint,
+                &endpoint_lines,
+                &sections,
+                &[("cf-connecting-ip", "198.51.100.4")],
+            )
+            .await;
             assert!(
-                outcome.status.is_none() && outcome.upstream_requests.is_empty(),
-                "{case}, {endpoint:?}: {outcome:#?}"
+                listed.served(),
+                "{cloudflare_line:?}, {endpoint:?}: {listed:#?}"
+            );
+
+            let not_listed = client_ip_probe_from(
+                Peer::Cloudflare,
+                endpoint,
+                &endpoint_lines,
+                &sections,
+                &[("cf-connecting-ip", "198.51.100.5")],
+            )
+            .await;
+            assert!(
+                not_listed.refused() && not_listed.status.is_some(),
+                "{cloudflare_line:?}, {endpoint:?}: {not_listed:#?}"
             );
         }
     }
 }
 
-/// The allow-lists of a `cloudflare: true` endpoint are of the client of `CF-Connecting-IP`, not
-/// of the Cloudflare server the request came through.
+/// On an endpoint without `cloudflare:` a client which does not come from Cloudflare can not
+/// pass for another address by `CF-Connecting-IP`: the allow-lists are of the peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_allow_list_of_a_cloudflare_endpoint_is_of_cf_connecting_ip() {
+async fn without_the_setting_a_direct_client_is_checked_by_its_own_address() {
     my_tls::install_default_crypto_providers();
-    crate::cloudflare::the_loopback_is_cloudflare_in_tests();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
 
     for endpoint in HTTP_ENDPOINTS {
-        let list_id = unique_id("cloudflare");
-        let endpoint_lines = format!("      cloudflare: true\n      whitelisted_ip: {list_id}\n");
+        let list_id = unique_id("cloudflare-auto");
+        let endpoint_lines = format!("      whitelisted_ip: {list_id}\n");
         let sections = format!("ip_white_lists:\n  {list_id}:\n    - \"198.51.100.4\"\n");
 
-        let listed = client_ip_probe(
+        let outcome = client_ip_probe_from(
+            Peer::Direct,
             endpoint,
             &endpoint_lines,
             &sections,
             &[("cf-connecting-ip", "198.51.100.4")],
         )
         .await;
-        assert!(listed.served(), "{endpoint:?}: {listed:#?}");
+        assert!(outcome.refused(), "{endpoint:?}: {outcome:#?}");
 
-        let not_listed = client_ip_probe(
+        let sections = format!("ip_white_lists:\n  {list_id}:\n    - \"127.0.0.1\"\n");
+        let outcome = client_ip_probe_from(
+            Peer::Direct,
             endpoint,
             &endpoint_lines,
             &sections,
-            &[("cf-connecting-ip", "198.51.100.5")],
+            &[("cf-connecting-ip", "198.51.100.4")],
         )
         .await;
-        assert!(
-            not_listed.refused() && not_listed.status.is_some(),
-            "{endpoint:?}: {not_listed:#?}"
-        );
+        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
     }
 }
 
-/// A connection which is not from Cloudflare is closed without a word, whatever it sends: on a
-/// plain connection by its request, on a TLS one right after the handshake. The loopback is
-/// Cloudflare in the tests, so the stranger connects over `::1` - where there is no IPv6 loopback,
-/// there is nothing to probe.
+/// A connection to a `cloudflare: true` endpoint which is not from Cloudflare is closed without a
+/// word, whatever it sends: on a plain connection by its request, on a TLS one right after the
+/// handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cloudflare_endpoint_takes_no_connection_from_elsewhere() {
     my_tls::install_default_crypto_providers();
-    crate::cloudflare::the_loopback_is_cloudflare_in_tests();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
 
-    if std::net::TcpListener::bind("[::1]:0").is_err() {
-        println!("no IPv6 loopback here - nothing to probe");
-        return;
-    }
-
-    for endpoint in [Endpoint::Http, Endpoint::Https] {
-        let upstream = Upstream::start().await;
-        let port = free_port().await;
-
-        apply_settings(&client_ip_yaml(
+    for endpoint in HTTP_ENDPOINTS {
+        let outcome = client_ip_probe_from(
+            Peer::Direct,
             endpoint,
-            port,
-            upstream.port,
             "      cloudflare: true\n",
             "",
-        ))
+            &[("cf-connecting-ip", "198.51.100.4")],
+        )
         .await;
-        super::start_listen_tcp_server(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
-
-        let mut stream = None;
-        for _ in 0..500 {
-            if let Ok(connected) = TcpStream::connect(("::1", port)).await {
-                stream = Some(connected);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let stream = stream.expect("nothing listens on [::1]");
-
-        let request = format!(
-            "GET / HTTP/1.1\r\nHost: localhost:{port}\r\nCF-Connecting-IP: 198.51.100.4\r\n\r\n"
-        );
-
-        let answer = match endpoint {
-            Endpoint::Http => read_answer(stream, request.as_bytes()).await,
-            _ => {
-                let mut client_config = rustls::ClientConfig::builder()
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-                    .with_no_client_auth();
-                client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-                match TlsConnector::from(Arc::new(client_config))
-                    .connect(ServerName::try_from("localhost").unwrap(), stream)
-                    .await
-                {
-                    Ok(tls_stream) => read_answer(tls_stream, request.as_bytes()).await,
-                    // Closed before the handshake was over: no answer either.
-                    Err(_) => Vec::new(),
-                }
-            }
-        };
 
         assert!(
-            answer.is_empty(),
-            "{endpoint:?} answered: {}",
-            String::from_utf8_lossy(&answer)
+            outcome.status.is_none() && outcome.upstream_requests.is_empty(),
+            "{endpoint:?}: {outcome:#?}"
         );
-        assert!(upstream.requests().is_empty(), "{endpoint:?}");
     }
 }
 
-/// Writes `request` and reads what comes back until the connection is closed.
-async fn read_answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, request: &[u8]) -> Vec<u8> {
-    let _ = stream.write_all(request).await;
+// ---------------------------------------------------------------------------------------------
+// Cloudflare by http/1.1 and by h2
+// ---------------------------------------------------------------------------------------------
+
+/// Visitors of Cloudflare whose requests come over one connection it keeps to the origin.
+const VISITORS: [&str; 3] = ["198.51.100.4", "2001:db8::5", "203.0.113.9"];
+
+/// How a connection from Cloudflare speaks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CloudflareLeg {
+    /// Plain http - the "Flexible" SSL mode of a zone: http/1.1.
+    PlainHttp1,
+    /// h2 by prior knowledge on plain http: not Cloudflare's way, but an `http` or `http2`
+    /// endpoint takes it all the same.
+    PlainH2,
+    /// TLS, offering `http/1.1` alone: "HTTP/2 to Origin" off.
+    TlsHttp1,
+    /// TLS, offering `h2` and `http/1.1`: "HTTP/2 to Origin" on - the endpoint picks.
+    TlsH2OrHttp1,
+}
+
+/// The lines [`client_ip_lines`] gives of a request of `visitor` through Cloudflare.
+fn lines_of_visitor(visitor: &str) -> Vec<String> {
+    vec![
+        format!("cf-connecting-ip: {visitor}"),
+        format!("x-client: {visitor}"),
+        format!("x-forwarded-for: {visitor}, ::1"),
+    ]
+}
+
+/// Sends a request of each of [`VISITORS`] - each with its own `CF-Connecting-IP` - over one
+/// connection from Cloudflare to an endpoint of `endpoint`'s type: one after the other by
+/// http/1.1, all at once by h2. Gives the protocol the connection spoke, the replies, and what
+/// the upstream got.
+async fn visitors_over_one_connection(
+    endpoint: Endpoint,
+    leg: CloudflareLeg,
+    endpoint_lines: &str,
+) -> (&'static str, Vec<Reply>, Vec<String>) {
+    let upstream = Upstream::start().await;
+    let port = free_port().await;
+
+    apply_settings(&client_ip_yaml(
+        endpoint,
+        port,
+        upstream.port,
+        endpoint_lines,
+        "",
+    ))
+    .await;
+    serve_for(Peer::Cloudflare, port);
+
+    let host = format!("localhost:{port}");
+
+    let (protocol, replies) = match leg {
+        CloudflareLeg::PlainHttp1 => (
+            "http/1.1",
+            visitors_over_http1(connect_from(Peer::Cloudflare, port).await, &host).await,
+        ),
+        CloudflareLeg::PlainH2 => (
+            "h2",
+            visitors_over_h2(connect_from(Peer::Cloudflare, port).await, "http", &host).await,
+        ),
+        CloudflareLeg::TlsHttp1 | CloudflareLeg::TlsH2OrHttp1 => {
+            let alpn: &[&[u8]] = match leg {
+                CloudflareLeg::TlsHttp1 => &[b"http/1.1"],
+                _ => &[b"h2", b"http/1.1"],
+            };
+
+            let stream = connect_tls_offering(Peer::Cloudflare, port, "localhost", alpn, None)
+                .await
+                .unwrap_or_else(|err| panic!("{endpoint:?}, {leg:?}: {err}"));
+
+            if stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+                ("h2", visitors_over_h2(stream, "https", &host).await)
+            } else {
+                ("http/1.1", visitors_over_http1(stream, &host).await)
+            }
+        }
+    };
+
+    (protocol, replies, upstream.requests())
+}
+
+/// One request of each of [`VISITORS`] over `stream`, one after the other: a connection kept
+/// alive.
+async fn visitors_over_http1<S>(stream: S, host: &str) -> Vec<Reply>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) =
+        match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+            Ok(result) => result,
+            Err(err) => return vec![Reply::none(format!("http/1.1 handshake failed: {err:?}"))],
+        };
+
+    tokio::spawn(connection);
+
+    let mut replies = Vec::new();
+
+    for visitor in VISITORS {
+        match tokio::time::timeout(TIMEOUT, sender.ready()).await {
+            Ok(Ok(())) => {}
+            _ => {
+                replies.push(Reply::none("the connection was not kept".to_string()));
+                continue;
+            }
+        }
+
+        let request = hyper::Request::get("/")
+            .header("host", host)
+            .header("cf-connecting-ip", visitor)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+
+        replies.push(
+            into_reply(tokio::time::timeout(TIMEOUT, sender.send_request(request)).await).await,
+        );
+    }
+
+    replies
+}
+
+/// One request of each of [`VISITORS`] over `stream`, all at once: streams of one h2 connection.
+async fn visitors_over_h2<S>(stream: S, scheme: &str, host: &str) -> Vec<Reply>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) =
+        match hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => return vec![Reply::none(format!("h2 handshake failed: {err:?}"))],
+        };
+
+    tokio::spawn(connection);
+
+    let requests = VISITORS.map(|visitor| {
+        let mut sender = sender.clone();
+        let request = hyper::Request::get(format!("{scheme}://{host}/"))
+            .header("cf-connecting-ip", visitor)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+
+        async move {
+            into_reply(tokio::time::timeout(TIMEOUT, sender.send_request(request)).await).await
+        }
+    });
+
+    futures::future::join_all(requests).await
+}
+
+/// Cloudflare reaches an origin by http/1.1 - over plain http, or over TLS with "HTTP/2 to
+/// Origin" off -, or by h2 - over TLS with it on, when the endpoint agrees to h2 (`https2`; an
+/// `https` endpoint offers http/1.1 alone). Either way it sends the requests of all its visitors
+/// over the connections it keeps: each request is of its own visitor - on an endpoint with
+/// `cloudflare: true`, and on one without `cloudflare:`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_cloudflare_by_http1_and_by_h2_each_request_is_of_its_own_visitor() {
+    my_tls::install_default_crypto_providers();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
+
+    let cases = [
+        (Endpoint::Http, CloudflareLeg::PlainHttp1, "http/1.1"),
+        (Endpoint::Http2, CloudflareLeg::PlainHttp1, "http/1.1"),
+        (Endpoint::Http, CloudflareLeg::PlainH2, "h2"),
+        (Endpoint::Http2, CloudflareLeg::PlainH2, "h2"),
+        (Endpoint::Https, CloudflareLeg::TlsHttp1, "http/1.1"),
+        (Endpoint::Https, CloudflareLeg::TlsH2OrHttp1, "http/1.1"),
+        (Endpoint::Https2OverH2, CloudflareLeg::TlsHttp1, "http/1.1"),
+        (Endpoint::Https2OverH2, CloudflareLeg::TlsH2OrHttp1, "h2"),
+    ];
+
+    let mut expected: Vec<Vec<String>> = VISITORS.iter().map(|v| lines_of_visitor(v)).collect();
+    expected.sort();
+
+    for endpoint_lines in THROUGH_CLOUDFLARE {
+        for (endpoint, leg, expected_protocol) in cases {
+            let case = format!(
+                "type: {}, {leg:?}, {endpoint_lines:?}",
+                endpoint.type_name()
+            );
+
+            let (protocol, replies, upstream_requests) =
+                visitors_over_one_connection(endpoint, leg, endpoint_lines).await;
+
+            assert_eq!(protocol, expected_protocol, "{case}");
+            assert_eq!(replies.len(), VISITORS.len(), "{case}: {replies:#?}");
+            for reply in &replies {
+                assert!(
+                    reply.status == Some(200) && reply.body == UPSTREAM_BODY,
+                    "{case}: {replies:#?}"
+                );
+            }
+
+            // h2 sends them at once: the upstream may get them in any order.
+            let mut got: Vec<Vec<String>> = upstream_requests
+                .iter()
+                .map(|request| client_ip_lines(request))
+                .collect();
+            got.sort();
+
+            assert_eq!(got, expected, "{case}: {upstream_requests:#?}");
+        }
+    }
+}
+
+/// The proxy's own http/1.1 pipeline reads a request while the one before it is still served: a
+/// client which writes the requests of several visitors at once still has each served as its
+/// own visitor's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_cloudflare_pipelined_requests_are_each_of_its_own_visitor() {
+    my_tls::install_default_crypto_providers();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
+
+    let mut expected: Vec<Vec<String>> = VISITORS.iter().map(|v| lines_of_visitor(v)).collect();
+    expected.sort();
+
+    for endpoint_lines in THROUGH_CLOUDFLARE {
+        for endpoint in [Endpoint::Http, Endpoint::Https, Endpoint::Https2OverHttp1] {
+            let upstream = Upstream::start().await;
+            let port = free_port().await;
+
+            apply_settings(&client_ip_yaml(
+                endpoint,
+                port,
+                upstream.port,
+                endpoint_lines,
+                "",
+            ))
+            .await;
+            serve_for(Peer::Cloudflare, port);
+
+            let requests: String = VISITORS
+                .iter()
+                .map(|visitor| {
+                    format!(
+                        "GET / HTTP/1.1\r\nHost: localhost:{port}\r\nCF-Connecting-IP: {visitor}\r\n\r\n"
+                    )
+                })
+                .collect();
+
+            let answer = match endpoint {
+                Endpoint::Http => {
+                    read_answers(connect_from(Peer::Cloudflare, port).await, &requests).await
+                }
+                _ => {
+                    let stream = connect_tls_offering(
+                        Peer::Cloudflare,
+                        port,
+                        "localhost",
+                        &[b"http/1.1"],
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|err| panic!("{endpoint:?}: {err}"));
+                    read_answers(stream, &requests).await
+                }
+            };
+
+            let case = format!("{endpoint:?}, {endpoint_lines:?}");
+            assert_eq!(
+                answer.matches(UPSTREAM_BODY).count(),
+                VISITORS.len(),
+                "{case}: {answer}"
+            );
+
+            let mut got: Vec<Vec<String>> = upstream
+                .requests()
+                .iter()
+                .map(|request| client_ip_lines(request))
+                .collect();
+            got.sort();
+
+            assert_eq!(got, expected, "{case}");
+        }
+    }
+}
+
+/// Writes `requests` at once, and reads what comes back until an answer of the upstream to each
+/// of [`VISITORS`] is there - or the time is out.
+async fn read_answers<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, requests: &str) -> String {
+    stream.write_all(requests.as_bytes()).await.unwrap();
 
     let mut answer = Vec::new();
-    let _ = tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut answer)).await;
-    answer
+    let mut buffer = [0u8; 4096];
+
+    let reading = async {
+        while String::from_utf8_lossy(&answer)
+            .matches(UPSTREAM_BODY)
+            .count()
+            < VISITORS.len()
+        {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => answer.extend_from_slice(&buffer[..read]),
+            }
+        }
+    };
+    let _ = tokio::time::timeout(TIMEOUT, reading).await;
+
+    String::from_utf8_lossy(&answer).to_string()
 }
 
 /// An endpoint which reads no HTTP - a byte bridge - can not read `CF-Connecting-IP`: with
 /// `cloudflare: true` it serves nobody, rather than check its allow-lists against Cloudflare.
+/// Without `cloudflare:` it asks nothing of it, and with `cloudflare: false` neither.
 #[tokio::test]
 async fn a_byte_bridge_with_the_flag_serves_nobody() {
-    for endpoint in [Endpoint::Mcp, Endpoint::Tcp] {
+    for (cloudflare_line, served) in [
+        ("      cloudflare: true\n", false),
+        ("      cloudflare: false\n", true),
+        ("", true),
+    ] {
+        for endpoint in [Endpoint::Mcp, Endpoint::Tcp] {
+            a_byte_bridge_is_served(endpoint, cloudflare_line, served).await;
+        }
+    }
+}
+
+async fn a_byte_bridge_is_served(endpoint: Endpoint, cloudflare_line: &str, served: bool) {
+    {
         let port = free_port().await;
         let yaml = format!(
-            "hosts:\n  localhost:{port}:\n    endpoint:\n      type: {}\n      cloudflare: true\n    locations:\n    - proxy_pass_to: {}\n",
+            "hosts:\n  localhost:{port}:\n    endpoint:\n      type: {}\n{cloudflare_line}    locations:\n    - proxy_pass_to: {}\n",
             endpoint.type_name(),
             endpoint.proxy_pass_to(9),
         );
@@ -2900,6 +3358,11 @@ async fn a_byte_bridge_with_the_flag_serves_nobody() {
                 _ => None,
             })
             .await;
+
+        if served {
+            assert_eq!(reason, None, "{endpoint:?}\n{yaml}");
+            return;
+        }
 
         let reason = reason.unwrap_or_else(|| panic!("{endpoint:?} is served\n{yaml}"));
         assert!(reason.contains("'cloudflare'"), "{endpoint:?}: {reason}");
@@ -2990,18 +3453,28 @@ async fn a_request_without_the_required_header_closes_the_connection_without_a_w
     }
 }
 
-/// With `cloudflare: true` a request through Cloudflare has to come with the header as well: a
-/// request from Cloudflare's networks with a `CF-Connecting-IP` of its own choosing - what a
-/// Worker of another account can send - does not get through without it.
+/// Through Cloudflare a request has to come with the header as well: a request from Cloudflare's
+/// networks with a `CF-Connecting-IP` of its own choosing - what a Worker of another account can
+/// send - does not get through without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn through_cloudflare_the_required_header_is_asked_for_too() {
     my_tls::install_default_crypto_providers();
-    crate::cloudflare::the_loopback_is_cloudflare_in_tests();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
 
-    let endpoint_lines = format!("      cloudflare: true\n{}", zone_secret_lines());
+    for cloudflare_line in THROUGH_CLOUDFLARE {
+        through_cloudflare_the_required_header_is_asked_for_by(cloudflare_line).await;
+    }
+}
+
+async fn through_cloudflare_the_required_header_is_asked_for_by(cloudflare_line: &str) {
+    let endpoint_lines = format!("{cloudflare_line}{}", zone_secret_lines());
 
     for endpoint in HTTP_ENDPOINTS {
-        let with_the_header = client_ip_probe(
+        let with_the_header = client_ip_probe_from(
+            Peer::Cloudflare,
             endpoint,
             &endpoint_lines,
             "",
@@ -3013,19 +3486,20 @@ async fn through_cloudflare_the_required_header_is_asked_for_too() {
         .await;
         assert!(
             with_the_header.served(),
-            "{endpoint:?}: {with_the_header:#?}"
+            "{cloudflare_line:?}, {endpoint:?}: {with_the_header:#?}"
         );
         assert_eq!(
             client_ip_lines(&with_the_header.upstream_requests[0]),
             vec![
                 "cf-connecting-ip: 198.51.100.4",
                 "x-client: 198.51.100.4",
-                "x-forwarded-for: 198.51.100.4, 127.0.0.1",
+                "x-forwarded-for: 198.51.100.4, ::1",
             ],
-            "{endpoint:?}"
+            "{cloudflare_line:?}, {endpoint:?}"
         );
 
-        let without_it = client_ip_probe(
+        let without_it = client_ip_probe_from(
+            Peer::Cloudflare,
             endpoint,
             &endpoint_lines,
             "",
@@ -3034,7 +3508,7 @@ async fn through_cloudflare_the_required_header_is_asked_for_too() {
         .await;
         assert!(
             without_it.status.is_none() && without_it.upstream_requests.is_empty(),
-            "{endpoint:?}: {without_it:#?}"
+            "{cloudflare_line:?}, {endpoint:?}: {without_it:#?}"
         );
     }
 }

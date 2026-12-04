@@ -33,8 +33,8 @@ impl HttpProxyPassInner {
     }
 
     /// `identity`: who the request is of - what `${CLIENT_CERT_CN}` gives. `client_ip`: the client
-    /// of the request - what `${ENDPOINT_IP}` gives (of a request through Cloudflare to a
-    /// `cloudflare: true` endpoint, the address of its `CF-Connecting-IP`).
+    /// of the request - what `${ENDPOINT_IP}` gives (of a request served by the rules of
+    /// Cloudflare, the address of its `CF-Connecting-IP`).
     pub fn populate_value<'s>(
         &'s self,
         value: &'s str,

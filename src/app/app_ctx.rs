@@ -176,11 +176,12 @@ pub struct AppContext {
     pub resolved_domain_ips: ResolvedDomainIps,
 
     /// The networks Cloudflare connects to origins from: who a `cloudflare: true` endpoint takes
-    /// connections from. See [`crate::cloudflare`].
+    /// connections from, and whose requests an endpoint without `cloudflare:` serves by the rules
+    /// of Cloudflare. See [`crate::cloudflare`].
     pub cloudflare_ip_ranges: crate::cloudflare::CloudflareIpRanges,
 
-    /// Every connection a `cloudflare: true` endpoint closed, and every Cloudflare server which
-    /// reached an endpoint without the flag - written to `$HOME/logs`.
+    /// Every connection closed by the rules of Cloudflare, and every Cloudflare server which
+    /// reached a `cloudflare: false` endpoint - written to `$HOME/logs`.
     pub cloudflare_deviations: crate::cloudflare::DeviationJournal,
 
     /// Whether `POST /api/initialize` has opened the secure store, and the network keys the data
