@@ -8,6 +8,10 @@ use super::control_port_names::is_host_which_leads_to_the_control_port;
 /// In front of everything the control port serves - the admin ui, `/api`, `/swagger` and `/mcp`:
 /// refuses with `403` what a page of another site makes a browser send here. See
 /// [`super::ControlPortNames`].
+///
+/// On `control_unix_socket` it looks at nothing: whoever gets to the socket has the right to it,
+/// and a browser opens none. What a client writes into `Host` there is its own matter - FlUrl
+/// writes the path of the socket.
 pub struct ForeignPageGuard;
 
 #[async_trait::async_trait]
@@ -16,6 +20,11 @@ impl HttpServerMiddleware for ForeignPageGuard {
         &self,
         ctx: &mut HttpContext,
     ) -> Option<Result<HttpOkResult, HttpFailResult>> {
+        let peer = match &ctx.request.addr {
+            SocketAddress::Tcp(peer) => *peer,
+            SocketAddress::Unix(_) => return None,
+        };
+
         let app = &crate::app::APP_CTX;
 
         // One which is not text is none a browser writes: refused as an empty one.
@@ -27,11 +36,6 @@ impl HttpServerMiddleware for ForeignPageGuard {
 
         let host = ctx.request.try_get_host().map(str::to_string);
 
-        let comes_through_a_gateway = || match &ctx.request.addr {
-            SocketAddress::Tcp(peer) => app.gateway_callers.has(*peer),
-            SocketAddress::Unix(_) => false,
-        };
-
         let refusal = app
             .current_configuration
             .get(|config| {
@@ -40,7 +44,7 @@ impl HttpServerMiddleware for ForeignPageGuard {
                     origin.as_deref().map(str::as_bytes),
                     |name| {
                         is_host_which_leads_to_the_control_port(config, name, &app.control_port)
-                            || comes_through_a_gateway()
+                            || app.gateway_callers.has(peer)
                     },
                 )
             })

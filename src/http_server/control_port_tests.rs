@@ -704,12 +704,14 @@ async fn the_control_port_is_served_on_a_unix_socket() {
 
     super::start_at_unix_socket(&path);
 
-    let response = get_over_unix_socket(&path, "/api/initialize").await;
+    let stream = connect_to_unix_socket(&path).await;
+    let response = get_on(stream, "localhost", "/api/initialize").await;
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"False");
 
     let index_html = std::fs::read("wwwroot/index.html").unwrap();
-    let response = get_over_unix_socket(&path, "/").await;
+    let stream = connect_to_unix_socket(&path).await;
+    let response = get_on(stream, "localhost", "/").await;
     assert_eq!(response.status, 200);
     assert_eq!(response.body, index_html);
 
@@ -738,6 +740,56 @@ async fn the_control_port_is_served_on_a_unix_socket() {
     )
     .await;
     assert_eq!(response.status, 403);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Whoever gets to the socket has the right to it: neither `Host` nor `Origin` is looked at there.
+/// FlUrl writes the path of the socket into `Host` over HTTP/1.1 - no name the control port is
+/// reached under.
+#[cfg(unix)]
+#[tokio::test]
+async fn whoever_gets_to_the_unix_socket_is_let_in() {
+    use flurl::{body::HttpRequestBody, FlUrl, FlUrlMode};
+
+    let path = std::env::temp_dir().join(format!("mrp-control-any-{}.sock", std::process::id()));
+    let path = path.to_str().unwrap().to_string();
+
+    super::start_at_unix_socket(&path);
+    connect_to_unix_socket(&path).await;
+
+    let read = |mut response: flurl::FlUrlResponse| async move {
+        let body = response.get_body().unwrap().into_string(1024).await;
+        (response.get_status_code(), body.unwrap())
+    };
+
+    for mode in [FlUrlMode::Http1Hyper, FlUrlMode::Http1NoHyper] {
+        let initialize = || {
+            FlUrl::new(format!("http+unix://{path}"))
+                .update_mode(mode)
+                .append_path_segment("api")
+                .append_path_segment("initialize")
+        };
+
+        let (status, body) = read(initialize().get().await.unwrap()).await;
+        assert_eq!((status, body.as_str()), (200, "False"));
+
+        // It gets to the action, which refuses the key for what it is: the store of the tests is
+        // never opened.
+        let key = HttpRequestBody::as_json(&serde_json::json!({"key": "short"}));
+        let (status, body) = read(initialize().post(key).await.unwrap()).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("key is not base64"), "{body}");
+    }
+
+    let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let origin = "Origin: https://another-site.example\r\n";
+
+    for host in [path.as_str(), "another-site.example"] {
+        let stream = connect_to_unix_socket(&path).await;
+        let response = post_on(stream, host, "/mcp", origin, ping).await;
+        assert_ne!(response.status, 403, "{host}");
+    }
 
     let _ = std::fs::remove_file(&path);
 }
@@ -816,12 +868,12 @@ async fn an_encrypted_request_is_decrypted_and_a_replay_is_refused() {
     );
 }
 
-/// One request on a connection of its own to the unix socket at `path`, once it is served.
+/// A connection of its own to the unix socket at `path`, once it is served.
 #[cfg(unix)]
-async fn get_over_unix_socket(path: &str, target: &str) -> Response {
+async fn connect_to_unix_socket(path: &str) -> tokio::net::UnixStream {
     for _ in 0..100 {
         if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-            return get_on(stream, "localhost", target).await;
+            return stream;
         }
 
         tokio::time::sleep(Duration::from_millis(50)).await;

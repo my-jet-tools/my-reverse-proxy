@@ -522,8 +522,7 @@ own; anything else gets `403`:
 - by the name of a host of `hosts:` with a location which leads to the control port - the usual way to open it
   to the operator: the endpoint in front has the guards. The names of `additional_hosts` are not among them;
 - through a [gateway](#gateway), by any name: the proxy on the other end serves it under a name of its own, and
-  the endpoint there has the guards. This is for its address, `gateway:<id>->http://127.0.0.1:9000`, and not for
-  its unix socket;
+  the endpoint there has the guards;
 - by any other name - the control port reached at `proxy1.example.com:9000`, or through a front which is not this
   proxy - only when the settings have it:
 
@@ -551,8 +550,10 @@ global_settings:
 
 `~` is expanded. A file left at the path by a run before is removed when the socket is bound, at startup. The
 TCP control port is served as before. Only processes that can reach the socket file can connect - in Docker,
-mount its folder into the containers that call the control port. Unix sockets are not supported on Windows: there
-the setting fails the settings load.
+mount its folder into the containers that call the control port. Whoever gets to the socket has the right to it:
+neither `Host` nor `Origin` is looked at there. So a location of `hosts:` which leads to the socket opens the
+control port to everyone its endpoint lets in. Unix sockets are not supported on Windows: there the setting fails
+the settings load.
 
 ### 1. Declare it
 
