@@ -32,10 +32,11 @@ const USAGE: &str = "Usage: encrypted_call <control port> <route> <key file> [<b
 /// What the routes of the encrypted API of the proxy start with: only a call of these names its
 /// route. Other services which take the same encryption, and are called with this tool too, do not
 /// know of the line.
-const ROUTES_OF_THE_PROXY: [&str; 7] = [
+const ROUTES_OF_THE_PROXY: [&str; 8] = [
     "/api/gateway-authorized-keys/",
     "/api/gateway-connections/",
     "/api/gateway-server/",
+    "/api/google-auth/",
     "/api/mcp/v1/admin-mode",
     "/api/network-keys/",
     "/api/private-keys/",
