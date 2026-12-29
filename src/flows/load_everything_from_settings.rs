@@ -22,6 +22,10 @@ pub async fn load_everything_from_settings() -> Result<(), String> {
         .set(settings_model.get_debug_ip());
 
     crate::app::APP_CTX
+        .ip_blocklist
+        .set_white_list(settings_model.get_ip_blocklist_white_list());
+
+    crate::app::APP_CTX
         .connection_limits
         .set(settings_model.get_connection_limits()?);
 

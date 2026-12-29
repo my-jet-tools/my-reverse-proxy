@@ -8,9 +8,24 @@ use crate::error_templates::DebugPageSection;
 use crate::http_proxy_pass::ProxyPassError;
 use crate::types::ConnectionIp;
 
-/// Who `req`, on a connection from `peer`, is of - see [`crate::cloudflare::client_of_request`] -,
+/// Where `req` to `endpoint`, on a connection from `connection_ip`, came from: from there - or,
+/// when that is the endpoint's `load_balancer`, from the address the balancer wrote down. See
+/// [`crate::types::LoadBalancer::peer_of_request`].
+pub fn peer_of_request<B>(
+    endpoint: &crate::configurations::HttpEndpointInfo,
+    connection_ip: ConnectionIp,
+    req: &hyper::Request<B>,
+) -> ConnectionIp {
+    endpoint.load_balancer.peer_of_request(connection_ip, || {
+        req.headers()
+            .iter()
+            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
+    })
+}
+
+/// Who `req`, which came from `peer`, is of - see [`crate::cloudflare::client_of_request`] -,
 /// when it has the headers of `request_with_header_only` of the endpoint (see
-/// [`crate::required_headers`]). `None`: the connection is to be cut without a word.
+/// [`crate::required_headers`]). `None`: it is to be refused without a word.
 pub fn client_of_request(
     endpoint: &crate::configurations::HttpEndpointInfo,
     peer: ConnectionIp,
@@ -59,15 +74,19 @@ fn cloudflare_client_of_request(
     )
 }
 
-/// What a request which cut its connection answers - to nobody: see
-/// [`crate::tcp_listener::ConnectionCut`].
-pub fn answer_of_a_cut_connection() -> hyper::Response<BoxBody<Bytes, String>> {
+/// Refuses a request without a word: its connection is cut, and what is answered here goes to
+/// nobody. On a connection of a load balancer it goes to the balancer - an empty `400` -, and the
+/// connection goes on: see [`crate::tcp_listener::ConnectionCut::refuse_without_a_word`].
+pub async fn refuse_without_a_word(
+    cut: &crate::tcp_listener::ConnectionCut,
+) -> hyper::Response<BoxBody<Bytes, String>> {
+    cut.refuse_without_a_word().await;
     *create_err_response(hyper::StatusCode::BAD_REQUEST, Bytes::new())
 }
 
 /// `req` goes to a location of `type: drop` of `endpoint` (see
-/// [`crate::configurations::HttpEndpointInfo::drops`]): the connection is cut without a word, as
-/// if nothing were here. `Some`: it is cut, and this is what the request answers - to nobody.
+/// [`crate::configurations::HttpEndpointInfo::drops`]): it is refused without a word, as if
+/// nothing were here. `Some`: it is, and this is its answer (see [`refuse_without_a_word`]).
 pub async fn drop_if_a_drop_location(
     endpoint: &crate::configurations::HttpEndpointInfo,
     req: &hyper::Request<hyper::body::Incoming>,
@@ -77,8 +96,7 @@ pub async fn drop_if_a_drop_location(
         return None;
     }
 
-    cut.cut_now().await;
-    Some(Box::new(answer_of_a_cut_connection()))
+    Some(Box::new(refuse_without_a_word(cut).await))
 }
 
 /// The answer to a `HEAD` (RFC 9110 §9.3.2): the head of the one a `GET` gets, with the length of its

@@ -9,6 +9,8 @@ use std::{
 
 use tokio::sync::Notify;
 
+use crate::types::ConnectionIp;
+
 /// How long a request which cut its connection waits for the connection to be gone. Past it the
 /// request ends anyway - its answer goes nowhere: the connection is cut.
 const CUT_GRACE: Duration = Duration::from_secs(5);
@@ -21,6 +23,8 @@ const CUT_GRACE: Duration = Duration::from_secs(5);
 /// request ends, so nothing it would answer is sent. Every other request of the connection - an
 /// h2 one carries several at once - ends with it.
 pub struct ConnectionCut {
+    /// The peer of the connection.
+    peer: ConnectionIp,
     cut: AtomicBool,
     cut_notify: Notify,
     closed: AtomicBool,
@@ -28,8 +32,9 @@ pub struct ConnectionCut {
 }
 
 impl ConnectionCut {
-    pub fn new() -> Arc<Self> {
+    pub fn new(peer: ConnectionIp) -> Arc<Self> {
         Arc::new(Self {
+            peer,
             cut: AtomicBool::new(false),
             cut_notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -65,7 +70,24 @@ impl ConnectionCut {
         let _ = tokio::time::timeout(CUT_GRACE, wait(&self.closed, &self.closed_notify)).await;
     }
 
-    #[cfg(test)]
+    /// Ends a request which is refused without a word: the connection is cut, as if nothing were
+    /// here.
+    ///
+    /// A connection of a load balancer (`load_balancer` of an endpoint) goes on, and the request
+    /// alone is answered. The connection carries the requests of other clients, and to the
+    /// balancer one closed with no answer is a failure of this proxy: it sends nothing, of
+    /// anybody, to a target which fails.
+    pub async fn refuse_without_a_word(&self) {
+        let is_of_a_load_balancer = crate::app::APP_CTX
+            .current_configuration
+            .load_balancers()
+            .is_it(&self.peer);
+
+        if !is_of_a_load_balancer {
+            self.cut_now().await;
+        }
+    }
+
     pub fn is_cut(&self) -> bool {
         self.cut.load(Ordering::Acquire)
     }
@@ -89,9 +111,29 @@ async fn wait(flag: &AtomicBool, notify: &Notify) {
 mod tests {
     use super::*;
 
+    fn connection_from(ip: &str) -> Arc<ConnectionCut> {
+        ConnectionCut::new(ConnectionIp::Tcp(std::net::SocketAddr::new(
+            ip.parse().unwrap(),
+            41000,
+        )))
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_without_a_word_cuts_its_connection() {
+        let cut = connection_from("203.0.113.7");
+        let request_cut = cut.clone();
+
+        let result = cut
+            .serve(async move { request_cut.refuse_without_a_word().await })
+            .await;
+
+        assert!(result.is_none());
+        assert!(cut.is_cut());
+    }
+
     #[tokio::test]
     async fn a_cut_drops_the_connection_before_the_request_ends() {
-        let cut = ConnectionCut::new();
+        let cut = connection_from("203.0.113.7");
         let request_cut = cut.clone();
 
         // The connection: a request which cuts it, and then would answer.
@@ -116,7 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_on_a_task_of_its_own_ends_once_the_connection_is_gone() {
-        let cut = ConnectionCut::new();
+        let cut = connection_from("203.0.113.7");
 
         // An h2 request runs on a task of its own, not inside the connection.
         let request = tokio::spawn({
@@ -135,7 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_which_is_not_cut_is_served_to_its_end() {
-        let cut = ConnectionCut::new();
+        let cut = connection_from("203.0.113.7");
 
         assert_eq!(cut.serve(async { 42 }).await, Some(42));
         assert!(!cut.is_cut());

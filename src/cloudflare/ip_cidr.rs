@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 /// One network of addresses - `173.245.48.0/20`, `2400:cb00::/32` - as Cloudflare lists its own.
+/// The entries of [`crate::types::LoadBalancer`] are such networks too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCidr {
     V4 { network: u32, prefix: u8 },
@@ -51,6 +52,30 @@ impl IpCidr {
         }
 
         Ok(result)
+    }
+
+    /// [`Self::parse`] - or an address with no prefix, `10.0.0.2`: the network of it alone.
+    pub fn parse_or_address(src: &str) -> Result<Self, String> {
+        let src = src.trim();
+
+        if src.contains('/') {
+            return Self::parse(src);
+        }
+
+        let address: IpAddr = src
+            .parse()
+            .map_err(|_| format!("'{src}' is not an address"))?;
+
+        Ok(match address.to_canonical() {
+            IpAddr::V4(address) => Self::V4 {
+                network: u32::from(address),
+                prefix: 32,
+            },
+            IpAddr::V6(address) => Self::V6 {
+                network: u128::from(address),
+                prefix: 128,
+            },
+        })
     }
 
     pub fn prefix(&self) -> u8 {
@@ -179,6 +204,27 @@ mod tests {
                 IpCidr::parse(src).is_err(),
                 "'{src}' is taken for a network"
             );
+        }
+    }
+
+    #[test]
+    fn an_address_alone_is_the_network_of_it() {
+        for (src, network) in [
+            ("10.0.0.2", "10.0.0.2/32"),
+            (" 10.0.0.2 ", "10.0.0.2/32"),
+            ("fd00::2", "fd00::2/128"),
+            ("::ffff:10.0.0.2", "10.0.0.2/32"),
+            ("10.0.0.0/24", "10.0.0.0/24"),
+        ] {
+            assert_eq!(
+                IpCidr::parse_or_address(src).unwrap().to_string(),
+                network,
+                "{src}"
+            );
+        }
+
+        for src in ["", "*", "10.0.0.1-10.0.0.5", "10.0.0.1/24", "10.0.0.2:80"] {
+            assert!(IpCidr::parse_or_address(src).is_err(), "'{src}' is taken");
         }
     }
 

@@ -281,6 +281,10 @@ pub async fn compile_http_configuration(
     )
     .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
 
+    let load_balancer =
+        crate::types::LoadBalancer::compile(host_settings.endpoint.load_balancer.as_deref())
+            .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
+
     let rate_limit = crate::types::RateLimiter::from_settings(
         host_settings.endpoint.rate_limit.as_deref(),
         host_settings.endpoint.rate_limit_burst,
@@ -310,6 +314,7 @@ pub async fn compile_http_configuration(
         debug: host_settings.endpoint.get_debug(),
         inject_country: host_settings.endpoint.get_inject_country(),
         cloudflare: host_settings.endpoint.get_cloudflare(),
+        load_balancer,
         request_with_header_only,
         allowed_origins,
         api_keys_auth: crate::api_keys::resolve_api_keys_auth(None, endpoint_api_keys_auth),

@@ -33,6 +33,13 @@ pub struct EndpointSettings {
     /// set: each request by the way it came - from the networks of Cloudflare as on `true`, from
     /// anywhere else as on `false`. See [`crate::cloudflare`].
     pub cloudflare: Option<bool>,
+    /// The load balancer in front of the endpoint: the addresses it connects from - `10.0.0.2`, or
+    /// a network of them, `10.0.0.0/29`. A request on a connection from there is served as if it
+    /// had come from the last address of its `X-Forwarded-For`, which the balancer writes itself.
+    /// Together with `cloudflare: true` the balancer stands between Cloudflare and the endpoint.
+    /// Not set: every request is of the address its connection came from. See
+    /// [`crate::types::LoadBalancer`].
+    pub load_balancer: Option<Vec<String>>,
     /// The headers, each with its one value, every request to the endpoint has to come with -
     /// a request without them closes its connection without a word. They never reach an
     /// upstream, and their values are never logged. See [`crate::required_headers`].

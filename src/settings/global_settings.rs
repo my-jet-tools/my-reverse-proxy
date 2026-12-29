@@ -94,8 +94,8 @@ pub struct GlobalSettings {
     /// closed as it is accepted. Absent: half the open files limit of the process. See
     /// [`crate::app::ConnectionLimits`].
     pub max_connections: Option<usize>,
-    /// ... of them from one address - Cloudflare and `ip_blocklist_white_list` aside. Absent:
-    /// 1000.
+    /// ... of them from one address - Cloudflare, the `load_balancer`s of the endpoints and
+    /// `ip_blocklist_white_list` aside. Absent: 1000.
     pub max_connections_per_ip: Option<usize>,
     /// The known_hosts file the key of every ssh server is checked against, `~` expanded: a server
     /// which is not there, or is there with another key, is not connected to. Absent: any key is

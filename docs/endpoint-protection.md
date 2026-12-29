@@ -48,7 +48,7 @@ register_success(ip)  register_failure(ip), drop
    oauth, sign-in, api_keys_auth ── a wrong secret ──► register_failure(client, Hard)
 ```
 
-The accept-time check is about the peer of the connection. The check of a request is about its **client**: the same address or, on a connection from Cloudflare, the one of `CF-Connecting-IP` - Cloudflare itself is never counted, so a client behind it is only ever refused here. It also covers the connections a client had before it was blocked.
+The accept-time check is about the peer of the connection. The check of a request is about its **client**: the same address or, on a connection from Cloudflare, the one of `CF-Connecting-IP`, and on one of the endpoint's `load_balancer`, the one the balancer tells - neither is ever counted itself, so a client behind them is only ever refused here. It also covers the connections a client had before it was blocked.
 
 ## Per-IP blocklist — `IpBlocklist`
 
@@ -63,7 +63,7 @@ Parameters (constants in the same file):
 | `SOFT_FAIL_THRESHOLD` | 30 | Soft failures within the window that trigger a block |
 | `BLOCK_SECS` | 300 (5 min) | Duration of an active block |
 
-Never counted and never blocked: an address of `global_settings.ip_blocklist_white_list`, and a server of Cloudflare.
+Never counted and never blocked: an address of `global_settings.ip_blocklist_white_list`, the `load_balancer` of an endpoint, and a server of Cloudflare.
 
 ### API
 

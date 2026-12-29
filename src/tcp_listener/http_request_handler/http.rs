@@ -34,14 +34,18 @@ impl HttpRequestHandler {
         Self {
             endpoints: LiveEndpointCache::new(listen_port_config),
             connection_ip,
-            cut: ConnectionCut::new(),
+            cut: ConnectionCut::new(connection_ip),
             lifetime: ConnectionLifetime::new(),
         }
     }
 
+    /// `peer`: the one of the connection. When that is the `load_balancer` of the endpoint `req`
+    /// goes to, the request came from another address: it is put here as soon as the endpoint is
+    /// known.
     async fn get_http_proxy_pass(
         &self,
         req: &hyper::Request<hyper::body::Incoming>,
+        peer: &mut ConnectionIp,
     ) -> Result<Arc<HttpProxyPass>, RejectedRequest> {
         // Picks up a `reload_settings` that happened while this connection was
         // open, and drops the cached per-Host proxy passes if it replaced this
@@ -53,7 +57,7 @@ impl HttpRequestHandler {
             Err(reason) => {
                 crate::app::APP_CTX.proxy_logs.write_port(
                     listen_port_config.listen_host.get_log_key().as_str(),
-                    self.connection_ip.get_ip_log(),
+                    peer.get_ip_log(),
                     format!(
                         "Rejected request: {reason:?}. Uri:{}. Headers: {:?}",
                         crate::types::LoggedUri(req.uri()),
@@ -64,7 +68,7 @@ impl HttpRequestHandler {
                     ),
                 );
                 return Err(create_bad_request_response(
-                    &self.connection_ip,
+                    peer,
                     req,
                     &listen_port_config,
                     reason,
@@ -77,6 +81,8 @@ impl HttpRequestHandler {
         // A request of a `drop` location: as if nothing were here - before every check below,
         // and before `cloudflare` and `request_with_header_only` of `handle_request`.
         if let Some(existing) = self.endpoints.get(&host_key) {
+            *peer = super::utils::peer_of_request(&existing.endpoint_info, *peer, req);
+
             if let Some(dropped) =
                 super::utils::drop_if_a_drop_location(&existing.endpoint_info, req, &self.cut).await
             {
@@ -90,14 +96,14 @@ impl HttpRequestHandler {
         if http_endpoint_info.is_none() {
             crate::app::APP_CTX.proxy_logs.write_port(
                 listen_port_config.listen_host.get_log_key().as_str(),
-                self.connection_ip.get_ip_log(),
+                peer.get_ip_log(),
                 format!(
                     "Rejected request: no endpoint configured for host [{}]",
                     host
                 ),
             );
             return Err(create_bad_request_response(
-                &self.connection_ip,
+                peer,
                 req,
                 &listen_port_config,
                 BadRequestReason::NoConfigurationForHost(host.as_str()),
@@ -105,6 +111,7 @@ impl HttpRequestHandler {
         }
 
         let http_endpoint_info = http_endpoint_info.unwrap();
+        *peer = super::utils::peer_of_request(&http_endpoint_info, *peer, req);
 
         if let Some(dropped) =
             super::utils::drop_if_a_drop_location(&http_endpoint_info, req, &self.cut).await
@@ -118,7 +125,7 @@ impl HttpRequestHandler {
             crate::cloudflare::connection_may_go_on(
                 http_endpoint_info.as_str(),
                 http_endpoint_info.cloudflare,
-                &self.connection_ip,
+                peer,
                 Some(host.as_bytes()),
             );
         }
@@ -130,7 +137,7 @@ impl HttpRequestHandler {
             crate::app::APP_CTX.proxy_logs.write(
                 http_endpoint_info.host_endpoint.as_str(),
                 None,
-                self.connection_ip.get_ip_log(),
+                peer.get_ip_log(),
                 format!(
                     "Detected. [{}]{}",
                     req.method(),
@@ -159,23 +166,30 @@ impl HttpRequestHandler {
     ) -> hyper::Result<hyper::Response<BoxBody<Bytes, String>>> {
         let request = self.lifetime.request_started();
         let is_head = req.method() == hyper::Method::HEAD;
-        let mut access =
-            crate::access_log::record_of_hyper_request(&req, self.connection_ip.get_ip_log());
+        let mut access = crate::access_log::record_of_hyper_request(&req);
 
-        let proxy_pass = match self.get_http_proxy_pass(&req).await {
+        let mut peer = self.connection_ip;
+        let proxy_pass = self.get_http_proxy_pass(&req, &mut peer).await;
+
+        if let Some(access) = access.as_mut() {
+            access.set_client(peer.get_ip_log());
+        }
+
+        let proxy_pass = match proxy_pass {
             Ok(proxy_pass) => proxy_pass,
             Err(rejected) => return Ok(self.watched(*rejected, is_head, request, None, access)),
         };
 
         // Who the request is of. A `cloudflare: true` endpoint reached otherwise than through
         // Cloudflare, a request through Cloudflare without one valid `CF-Connecting-IP`, or a
-        // request without the headers of `request_with_header_only`, cuts the connection without
-        // a word - every request of it with it.
-        let Some(client) =
-            super::utils::client_of_request(&proxy_pass.endpoint_info, self.connection_ip, &req)
+        // request without the headers of `request_with_header_only`, is refused without a word:
+        // the connection is cut, every request of it with it.
+        let Some(client) = super::utils::client_of_request(&proxy_pass.endpoint_info, peer, &req)
         else {
-            self.cut.cut_now().await;
-            return Ok(super::utils::answer_of_a_cut_connection());
+            let refusal = super::utils::refuse_without_a_word(&self.cut).await;
+            // A line of the access log is of an answer: to a cut connection there is none.
+            let access = access.filter(|_| !self.cut.is_cut());
+            return Ok(self.watched(refusal, is_head, request, Some(&proxy_pass), access));
         };
 
         // Behind Cloudflare the client is the one of `CF-Connecting-IP`.

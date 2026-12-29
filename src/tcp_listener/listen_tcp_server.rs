@@ -123,7 +123,7 @@ pub(super) async fn accept_connection(
 
 /// `slot`: the connection's place among the ones held - it goes with the connection to whatever
 /// serves it, and is given back when that ends.
-async fn handle_accepted_connection(
+pub(super) async fn handle_accepted_connection(
     mut accepted_connection: tokio::net::TcpStream,
     socket_addr: SocketAddr,
     listening_host: SocketAddr,

@@ -709,6 +709,10 @@ pub fn compile_host(
             debug: host_settings.endpoint.debug,
             inject_country: host_settings.endpoint.inject_country,
             cloudflare: host_settings.endpoint.cloudflare,
+            load_balancer: super::populate_vec_of_string_opt(
+                host_settings.endpoint.load_balancer,
+                variables,
+            )?,
             request_with_header_only: compile_request_with_header_only(
                 host_settings.endpoint.request_with_header_only,
                 variables,
@@ -1003,6 +1007,26 @@ mod tests {
         assert!(
             err.contains("request_with_header_only: the value of 'X-Zone-Secret'"),
             "{err}"
+        );
+    }
+
+    /// One balancer is in front of many hosts: its address is best written once, in a variable.
+    #[test]
+    fn load_balancer_is_read_with_the_variables_of_the_settings() {
+        let compiled = compile_files(
+            "load-balancer",
+            "variables:\n  balancer: 10.0.0.2\nhosts:\n  localhost:8001:\n    endpoint:\n      type: http\n      load_balancer:\n      - ${balancer}\n      - 10.0.0.3\n    locations:\n    - proxy_pass_to: http://127.0.0.1:9000\n",
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            compiled.hosts["localhost:8001"]
+                .endpoint
+                .load_balancer
+                .as_ref()
+                .unwrap(),
+            &["10.0.0.2", "10.0.0.3"]
         );
     }
 

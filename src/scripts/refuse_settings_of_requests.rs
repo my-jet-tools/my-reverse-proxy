@@ -15,6 +15,7 @@ pub fn refuse_settings_of_requests(
         ("rate_limit_burst", endpoint.rate_limit_burst.is_some()),
         ("max_request_body", endpoint.max_request_body.is_some()),
         ("allowed_origins", endpoint.allowed_origins.is_some()),
+        ("load_balancer", endpoint.load_balancer.is_some()),
     ];
 
     let of_the_locations = host_settings.locations.iter().flat_map(|location| {
@@ -60,6 +61,7 @@ mod tests {
             ("  rate_limit_burst: 10", "", "rate_limit_burst"),
             ("  max_request_body: 1Mb", "", "max_request_body"),
             ("  allowed_origins: []", "", "allowed_origins"),
+            ("  load_balancer: [10.0.0.2]", "", "load_balancer"),
             // Not the location which is served: it is written there all the same.
             ("", "  rate_limit: 10/s", "rate_limit"),
             ("", "  rate_limit_burst: 10", "rate_limit_burst"),

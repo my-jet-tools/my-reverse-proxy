@@ -1013,7 +1013,7 @@ Example of serving redirect to the same url but with https schema
 
 ### System Variables which can be used to populate headers or content
 
-* ${ENDPOINT_IP} - ip of the client (through Cloudflare - of `CF-Connecting-IP`);
+* ${ENDPOINT_IP} - ip of the client (through Cloudflare - of `CF-Connecting-IP`, through the `load_balancer` of the endpoint - the one it tells);
 * ${ENDPOINT_SCHEMA} - http or https schema of listen endpoint;
 * ${CLIENT_CERT_CN} - Common name of client certificate if endpoint is protected by client certificate, or the email of the Google sign-in on an endpoint with `google_auth` - the same user `X-Forwarded-User` carries (see "Auto-injected request headers"), and empty where that header is not sent;
 * ${PATH_AND_QUERY} - path and query of request;
@@ -1681,6 +1681,8 @@ endpoint with `oauth:`, are of no location: a drop location of `/` does not take
 them, so the clients of the endpoint's other locations still sign in.
 
 Drop locations:
+- answer `400` to the `load_balancer` of an endpoint, which would take a closed connection for a
+  broken target (see [Behind a load balancer](#behind-a-load-balancer-load_balancer)).
 - never resolve an upstream — there is no `proxy_pass_to: drop://...` form.
 - bypass per-domain metrics (`domain_rps`, `*_traffic_*`, `ws_*_*`) when the
   endpoint also satisfies the default strict mode (`track_metrics_by_all_domains`
@@ -1818,10 +1820,11 @@ global_settings:
 2026-11-20T19:42:47.504+00:00 203.0.113.7 example.com "GET /api/x HTTP/2.0" 200 1532 23ms
 ```
 
-The time the request came, its client - behind Cloudflare the one of `CF-Connecting-IP` - the
-host, the request, the status, the bytes of the body sent, and how long the answer took to its last
-byte. An answer which did not go out whole ends with ` cut`. A value of the request is written with
-escapes: a quote, a backslash or a control character can not start a line of its own.
+The time the request came, its client - behind Cloudflare the one of `CF-Connecting-IP`, behind a
+`load_balancer` the one it tells - the host, the request, the status, the bytes of the body sent, and
+how long the answer took to its last byte. An answer which did not go out whole ends with ` cut`. A
+value of the request is written with escapes: a quote, a backslash or a control character can not
+start a line of its own.
 
 A request never waits for the file: the lines go through a queue to a writer of their own. When the
 disk can not keep up, the lines which do not fit are dropped, and the log tells how many in a line
@@ -1897,7 +1900,7 @@ Settings with one of these load: an endpoint written wrong does not take the oth
 - Everybody is refused without a word: `403 Forbidden` on `http` and `http2` endpoints, a closed connection on `mcp` and `tcp` ones.
 - A source listed in `debug_ip` is told the reason - which setting, on which endpoint, and what to do about it: on the 403 page, as an HTTP response before the connection is closed on `mcp`, as a line of text before it is closed on `tcp`.
 
-`whitelisted_ip` is not one of them: every type of endpoint checks it, by the address of the connection - the list of the endpoint and the list of a location.
+`whitelisted_ip` is not one of them: every type of endpoint checks it - the list of the endpoint and the list of a location. `mcp` and `tcp` endpoints go by the address of the connection, the others by the client of the request: see [Behind Cloudflare](#behind-cloudflare-cloudflare) and [Behind a load balancer](#behind-a-load-balancer-load_balancer).
 
 ## Auto-injected request headers
 
@@ -1911,8 +1914,10 @@ the following headers into proxied HTTP/1.1 and HTTP/2 requests:
   which looks for one of the others gets it from `modify_http_headers`:
   `X-Real-IP: ${ENDPOINT_IP}`. For a request through Cloudflare (see
   [Behind Cloudflare](#behind-cloudflare-cloudflare)) it is
-  `<client>, <Cloudflare server>`. No header is added for Unix socket clients.
-  This cannot be disabled.
+  `<client>, <Cloudflare server>`. The `load_balancer` of the endpoint is not in
+  it: the header is the same with one in front and without (see
+  [Behind a load balancer](#behind-a-load-balancer-load_balancer)). No header is
+  added for Unix socket clients. This cannot be disabled.
 
 * **`X-Forwarded-User`** — who the request is of: the email of the Google sign-in
   on an endpoint with `google_auth`, else the CN of the client certificate on an
@@ -1991,6 +1996,9 @@ hosts:
 * `mcp` and `tcp` endpoints read no HTTP: with `cloudflare: true` they serve nobody. Without it
   their client is the address of the connection, a Cloudflare server too, and `whitelisted_ip` and
   `whitelisted_country` are checked against it.
+* A load balancer between Cloudflare and the proxy hides Cloudflare from it: a `true` endpoint takes
+  nothing it brings until it is named in `load_balancer`. See
+  [Behind a load balancer](#behind-a-load-balancer-load_balancer).
 
 ### Required headers (`request_with_header_only`)
 
@@ -2013,6 +2021,45 @@ Behind Cloudflare it shuts out requests that reach the origin through Cloudflare
 your zone (a Worker of another account can name any `Host`). In the zone add a Transform Rule
 that modifies the request header with **Set static**: `X-Zone-Secret` = the same long random
 string. Keep the value in a variable; variable names are lower_cased.
+
+## Behind a load balancer (`load_balancer`)
+
+`load_balancer:` on an endpoint lists the addresses the load balancer in front of it connects from -
+`10.0.0.2`, or a network, `10.0.0.0/29`. The client of a request from there is the one which came to the
+balancer - the last address of `X-Forwarded-For`, the balancer writes it itself -, and everything goes
+by it: the lists, the limits, the logs, the `X-Forwarded-For` to the upstream.
+
+```yaml
+hosts:
+  test.example.com:80:
+    endpoint:
+      type: http
+      cloudflare: true
+      load_balancer:
+      - 10.0.0.2
+      - 10.0.0.3
+    locations:
+    - path: /
+      proxy_pass_to: http://10.0.0.7:8000
+```
+
+| `cloudflare` | `load_balancer` | |
+|---|---|---|
+| `true` | not set | Cloudflare → proxy |
+| `true` | set | Cloudflare → balancer → proxy; who came to the balancer past Cloudflare is answered `400` |
+| not set | set | balancer → proxy; whether Cloudflare is in front of the balancer, each request tells |
+| `false` | set | balancer → proxy; the client is who came to the balancer, a Cloudflare server too |
+
+* A request which comes past the balancer is served as without the setting.
+* Name the balancer alone: whoever connects from `load_balancer` is believed in whose request it brings.
+  It has to be one which reads http - an `http` or an `https` service of a Hetzner Load Balancer; a `tcp`
+  service writes no header, and `mcp` and `tcp` endpoints read none: they are refused with the setting.
+* Until the address is written, it is the client in the access log, or the `peer` in the
+  `cloudflare-deviations` log of a `cloudflare: true` endpoint.
+* A health check of a `cloudflare: true` endpoint is a `tcp` one: an http one did not come from Cloudflare,
+  and is answered `400`.
+* Where a connection is closed without a response elsewhere, the balancer is answered `400`: it stops
+  sending requests to a target which closes connections.
 
 ## Cross-site requests (`allowed_origins`)
 
@@ -2459,14 +2506,15 @@ hosts:
   lets 5 come at once, then one every 12 seconds).
 - A request over it is answered `429 Too Many Requests` with a `Retry-After`; on `http` / `https` the
   connection is closed after it.
-- A client is its address - through Cloudflare the one of `CF-Connecting-IP` -
-  and an IPv6 client its /64 network. A client of a unix socket is not limited.
+- A client is its address - through Cloudflare the one of `CF-Connecting-IP`, through the
+  `load_balancer` of the endpoint the one it tells - and an IPv6 client its /64 network. A client of a
+  unix socket is not limited.
 - Counted before `api_keys_auth`, so guessing a key is limited as well. The one of the endpoint covers
   everything the endpoint answers: the pages of its `oauth` server too. A reload of the settings starts every
   count anew.
 - A `type: tcp` and a `type: mcp` endpoint see no requests: with a `rate_limit`, of their own or of a location, they
-  are refused, and so they are with `max_request_body` and `allowed_origins`. The connections of one client are
-  limited by `max_connections_per_ip` of `global_settings`.
+  are refused, and so they are with `max_request_body`, `allowed_origins` and `load_balancer`. The connections
+  of one client are limited by `max_connections_per_ip` of `global_settings`.
 
 ## The IP block-list
 
@@ -2479,13 +2527,15 @@ A client which misbehaves is not served for 5 minutes. Counted within 15 seconds
   forgives them.
 
 A new connection of a blocked client is closed as it is accepted. A request of it - through a connection it had
-already, or through Cloudflare - is answered `429 Too Many Requests` with a `Retry-After`. The connections of
-`tcp` and `mcp` endpoints which are open stay open.
+already, through Cloudflare or a load balancer - is answered `429 Too Many Requests` with a `Retry-After`. The
+connections of `tcp` and `mcp` endpoints which are open stay open.
 
 A client is counted as it is for `rate_limit`: by its address - through Cloudflare the one of
-`CF-Connecting-IP` - and an IPv6 one by its /64 network. The servers of Cloudflare themselves are never
-counted, and neither is an address of `global_settings.ip_blocklist_white_list`: put there whoever brings the
-requests of many people from one address - an office, a front proxy, the servers of a hosted MCP client.
+`CF-Connecting-IP`, through the `load_balancer` of the endpoint the one it tells - and an IPv6 one by its /64
+network. The servers of Cloudflare and the balancers themselves are never counted, and neither is an address of
+`global_settings.ip_blocklist_white_list`: put there whoever brings the requests of many people from one address -
+an office, the servers of a hosted MCP client. (A proxy in front of this one goes to `load_balancer`: see
+[Behind a load balancer](#behind-a-load-balancer-load_balancer).)
 
 `GET /api/IpBlocklist/Check?ip=` of the control port tells whether an address is blocked, and
 `POST /api/IpBlocklist/Unblock` lifts its block.
@@ -2532,7 +2582,9 @@ country_white_lists:
   `172.16-31.x`, `192.168.x`), the loopback, one it does not know - is in no list: such a client
   is refused by every country list but `"*"`. A client which comes through another proxy or a NAT
   has the country of that proxy's address - except through Cloudflare, where the client is the
-  address of `CF-Connecting-IP` (see [Behind Cloudflare](#behind-cloudflare-cloudflare)).
+  address of `CF-Connecting-IP` (see [Behind Cloudflare](#behind-cloudflare-cloudflare)), and
+  through the `load_balancer` of the endpoint, where it is the address the balancer tells (see
+  [Behind a load balancer](#behind-a-load-balancer-load_balancer)).
 * `whitelisted_country` can be set on the endpoint, on an endpoint template, and on a location.
   A location's list applies on top of its endpoint's: a client has to be in both.
 * With `whitelisted_ip` and `whitelisted_country` both set, a client has to pass both: adding a
@@ -2948,8 +3000,9 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
 - The address of an MCP request - not signed by anything - is, when it comes from this host (the loopback or
   the unix socket, one as the other: the proxy relays to either after its own rules), the first entry of the
   `X-Forwarded-For` the proxy writes: the client - the address Cloudflare gives for a request through
-  Cloudflare, the address of the connection otherwise. The header of a request from the network is not
-  believed, so nobody can name the operator's address in it.
+  Cloudflare, the one the `load_balancer` of the endpoint tells for a request through it, the address of the
+  connection otherwise. The header of a request from the network is not believed, so nobody can name the
+  operator's address in it.
 - The unix socket and the loopback with no address in `X-Forwarded-For` are `this host`: opened from there,
   admin mode is open for MCP sessions of this host only - a session the proxy relays to the control socket
   from a client is that client, not this host. A client of the public port which is on this host itself (an
@@ -3258,8 +3311,9 @@ The connections themselves are limited too, as they are accepted - before a byte
 at most `max_connections` at once on all the ports of `hosts` together (half the open files limit
 of the process, `ulimit -n`, unless given), and `max_connections_per_ip` from one address (1000).
 A connection over either is closed and written to the log of its port. The addresses of
-Cloudflare - it brings the connections of all its visitors - and of `ip_blocklist_white_list` are
-held to `max_connections` only. Unix sockets are of the host itself and are not limited.
+Cloudflare and of every `load_balancer` - they bring the connections of all their clients - and of
+`ip_blocklist_white_list` are held to `max_connections` only. Unix sockets are of the host itself
+and are not limited.
 
 The **control port** (`global_settings.http_control_port`: the admin ui, the API, MCP) is served
 by `my-http-server`, which times the head of every http/1.1 request and the first bytes of a
@@ -3342,7 +3396,7 @@ it is a rule of what a site takes, not a guard of the memory.
 | `h2_max_concurrent_streams` | `global_settings` | int | 128 | Requests open at once on one h2 connection. |
 | `h2_max_header_list_size` | `global_settings` | bytes/`Kb`/`Mb` | `16Kb` | The decoded headers of one h2 request. |
 | `max_connections` | `global_settings` | int | half of `ulimit -n` | Client connections held at once on all the ports of `hosts` (nginx's `worker_connections`). |
-| `max_connections_per_ip` | `global_settings` | int | 1000 | ... of them from one address; Cloudflare and `ip_blocklist_white_list` aside (nginx's `limit_conn`). |
+| `max_connections_per_ip` | `global_settings` | int | 1000 | ... of them from one address; Cloudflare, every `load_balancer` and `ip_blocklist_white_list` aside (nginx's `limit_conn`). |
 | `connect_timeout` | `gateway_clients.<name>` | ms | 5000 | Connect timeout for a gateway-client link. |
 
 ### Example — defaults at global, override at endpoint and location
@@ -3380,6 +3434,7 @@ hosts:
 - **Gateway link slow to fail** → `connect_timeout` on the gateway client.
 - **Clients behind slow links cut while sending a request head** → raise `header_read_timeout`.
 - **Idle keep-alive connections closed too early / kept too long** → `header_read_timeout` (it is also the keep-alive idle time of http/1.1 clients).
+- **A load balancer in front answers `502` now and then, after a silence** → raise `header_read_timeout` above the time the balancer keeps its idle connections: it sent a request into one the proxy was closing.
 - **Many half-open connections to a TLS port** → lower `tls_handshake_timeout`.
 
 Detailed sections: [Remote HTTP endpoint timeouts](#timeouts-for-remote-http-endpoints),

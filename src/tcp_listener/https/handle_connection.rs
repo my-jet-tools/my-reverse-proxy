@@ -77,6 +77,10 @@ pub fn handle_connection(
 
         let (mut tls_stream, endpoint_info, cn_user_name) = result;
 
+        // The endpoint's load balancer brings the requests of its clients: where each came from is
+        // known from the request, and so is everything checked below.
+        let is_of_the_load_balancer = endpoint_info.load_balancer.is_it(&connection_ip);
+
         // A `cloudflare: true` endpoint takes a connection from Cloudflare only: anything else is
         // closed without a word - and journaled, as a Cloudflare server reaching a
         // `cloudflare: false` endpoint is.
@@ -85,12 +89,14 @@ pub fn handle_connection(
             .1
             .server_name()
             .map(|server_name| server_name.as_bytes().to_vec());
-        if !crate::cloudflare::connection_may_go_on(
-            endpoint_info.as_str(),
-            endpoint_info.cloudflare,
-            &connection_ip,
-            server_name.as_deref(),
-        ) {
+        if !is_of_the_load_balancer
+            && !crate::cloudflare::connection_may_go_on(
+                endpoint_info.as_str(),
+                endpoint_info.cloudflare,
+                &connection_ip,
+                server_name.as_deref(),
+            )
+        {
             drop(tls_stream);
             return;
         }
@@ -101,12 +107,14 @@ pub fn handle_connection(
         // connection served by the rules of Cloudflare is known only from each of its requests:
         // they are checked one by one. But a `type: mcp` endpoint reads no request, and nothing
         // would check after this: its client is the peer, a Cloudflare server too.
-        let checked_by_request = !matches!(
-            endpoint_info.listen_endpoint_type,
-            ListenHttpEndpointType::Mcp
-        ) && endpoint_info
-            .cloudflare
-            .is_through_cloudflare(&connection_ip);
+        // (It has no `load_balancer` either.)
+        let checked_by_request = is_of_the_load_balancer
+            || (!matches!(
+                endpoint_info.listen_endpoint_type,
+                ListenHttpEndpointType::Mcp
+            ) && endpoint_info
+                .cloudflare
+                .is_through_cloudflare(&connection_ip));
 
         let refusal = if checked_by_request {
             None

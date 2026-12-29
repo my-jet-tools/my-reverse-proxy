@@ -160,12 +160,9 @@ impl AccessLog {
     }
 }
 
-/// The record of a request of hyper (`http2`, `https2`) - `None` while the log is off. `client`:
-/// the peer, until the request tells another one ([`AccessRecord::set_client`]).
-pub fn record_of_hyper_request<B>(
-    request: &hyper::Request<B>,
-    client: Option<String>,
-) -> Option<AccessRecord> {
+/// The record of a request of hyper (`http2`, `https2`) - `None` while the log is off. Whose the
+/// request is gets known with its endpoint: [`AccessRecord::set_client`].
+pub fn record_of_hyper_request<B>(request: &hyper::Request<B>) -> Option<AccessRecord> {
     let log = &crate::app::APP_CTX.access_log;
 
     if !log.is_on() {
@@ -188,7 +185,7 @@ pub fn record_of_hyper_request<B>(
         .unwrap_or("/");
 
     log.record(
-        client,
+        None,
         host_without_port(host),
         request.method().as_str(),
         target,
@@ -220,7 +217,8 @@ pub struct AccessRecord {
 }
 
 impl AccessRecord {
-    /// The client - once it is known to be another than the peer (Cloudflare).
+    /// The client: where the request came from, and - behind Cloudflare - the one of its
+    /// `CF-Connecting-IP`, once that is known.
     pub fn set_client(&mut self, client: Option<String>) {
         self.client = client.unwrap_or_else(|| "-".to_string());
     }

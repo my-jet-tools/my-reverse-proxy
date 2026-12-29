@@ -3,6 +3,8 @@ use std::{
     sync::Arc,
 };
 
+use crate::types::LoadBalancer;
+
 use super::*;
 
 #[derive(Clone)]
@@ -54,6 +56,21 @@ impl AppConfigurationInner {
             white_list_ip_list: WhiteListedIpListConfigurations::new(),
             error_configurations: BTreeMap::new(),
         }
+    }
+
+    /// `load_balancer` of every endpoint, together. An endpoint of a unix socket has nobody who
+    /// connects from an address.
+    pub fn load_balancers(&self) -> LoadBalancer {
+        LoadBalancer::of_all(
+            self.listen_tcp_endpoints
+                .values()
+                .filter_map(|listen_config| match listen_config {
+                    ListenConfiguration::Http(config) => Some(config),
+                    ListenConfiguration::Tcp(_) | ListenConfiguration::Mcp(_) => None,
+                })
+                .flat_map(|config| config.endpoints.iter())
+                .map(|endpoint| &endpoint.load_balancer),
+        )
     }
 
     /// The HTTP port configuration currently applied for a listener, TCP or

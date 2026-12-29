@@ -48,6 +48,8 @@ use crate::{
     configurations::EndpointPort, settings::SettingsModel, settings_compiled::SettingsCompiled,
 };
 
+mod load_balancer;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const UPSTREAM_BODY: &str = "answered by the upstream";
@@ -2264,15 +2266,18 @@ pub(super) fn serve(port: u16) {
 enum Peer {
     /// `127.0.0.1`: not Cloudflare.
     Direct,
-    /// `::1`: the one network of Cloudflare in the tests (see
+    /// `::1`: a network of Cloudflare in the tests (see
     /// [`crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests`]).
     Cloudflare,
+    /// A load balancer: it connects from `127.0.0.1`, and is served as one which connected from
+    /// [`load_balancer::LOAD_BALANCER`].
+    Balancer,
 }
 
 impl Peer {
     fn ip(self) -> std::net::IpAddr {
         match self {
-            Self::Direct => std::net::Ipv4Addr::LOCALHOST.into(),
+            Self::Direct | Self::Balancer => std::net::Ipv4Addr::LOCALHOST.into(),
             Self::Cloudflare => std::net::Ipv6Addr::LOCALHOST.into(),
         }
     }
@@ -2280,7 +2285,12 @@ impl Peer {
 
 /// [`serve`] for a client from `peer`.
 fn serve_for(peer: Peer, port: u16) {
-    super::start_listen_tcp_server(SocketAddr::new(peer.ip(), port));
+    match peer {
+        Peer::Balancer => load_balancer::serve_the_balancer(port),
+        Peer::Direct | Peer::Cloudflare => {
+            super::start_listen_tcp_server(SocketAddr::new(peer.ip(), port));
+        }
+    }
 }
 
 /// Whether a client can come from Cloudflare here: where there is no IPv6 loopback, there is

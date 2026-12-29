@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// `client`: who the request is of - see [`RequestClient`]. `cut`: what a request of a `drop`
-/// location cuts the connection with.
+/// location is refused with.
 pub async fn handle_requests(
     req: hyper::Request<hyper::body::Incoming>,
     proxy_pass: &HttpProxyPass,
@@ -122,10 +122,9 @@ pub async fn handle_requests(
                 );
             }
             // A `drop` location is asked for first of all (`drop_if_a_drop_location`); one which
-            // got this far is not answered either: the connection is cut without a word.
+            // got this far is refused without a word as well.
             if matches!(err, ProxyPassError::DropConnection) {
-                cut.cut_now().await;
-                return Ok(super::utils::answer_of_a_cut_connection());
+                return Ok(super::utils::refuse_without_a_word(cut).await);
             }
             let err_desc = format!("{:?}", err);
             // The description tells of upstreams, files and errors inside: it is for a source of

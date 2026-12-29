@@ -11,6 +11,7 @@ use crate::configurations::{
 use crate::h1_remote_connection::{mcp_path, H1PoolHolder};
 use crate::h1_utils::Http1Headers;
 use crate::network_stream::*;
+use crate::types::ConnectionIp;
 
 use super::super::{
     H1HeadersKind, H1Reader, HttpConnectionInfo, HttpHeadersReader, ProxyServerError, ReadAhead,
@@ -225,12 +226,27 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             // A head which is not one of HTTP/1.1 - garbage, or one which could be read two
             // ways (`Http1Headers::try_parse_request`) - counts against its source, as other
             // malformed HTTP does. A head which did not come in time, or a peer which went
-            // away, does not. Either way the connection is closed without a word.
+            // away, does not. Either way the connection is closed without a word - but a load
+            // balancer is told that it is the request which is wrong, not this proxy: see
+            // `refuse_without_a_word`.
             if matches!(err, ProxyServerError::HeadersParseError(_)) {
                 if let Some(ip) = http_connection_info.peer_ip.get_ip_addr() {
                     crate::app::APP_CTX
                         .ip_blocklist
                         .register_failure(ip, crate::app::FailureSeverity::Soft);
+                }
+
+                if http_connection_info.is_of_a_load_balancer() {
+                    let mut page = crate::error_templates::BAD_REQUEST.to_vec();
+                    say_the_connection_closes(&mut page);
+
+                    let _ = emit_single_response(
+                        queue_tx,
+                        crate::consts::DEFAULT_WRITE_TIMEOUT,
+                        page,
+                        None,
+                    )
+                    .await;
                 }
             }
 
@@ -318,29 +334,53 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             http_connection_info.connection_ip.get_ip_log(),
             "Rejected request: no endpoint configuration resolved for connection".to_string(),
         );
-        return respond_error(
+        return refuse_without_a_word(
+            h1_reader,
+            &request_headers,
+            request_host_for_metric.as_deref(),
             queue_tx,
             http_connection_info,
-            None,
-            ProxyServerError::HttpConfigurationIsNotFound,
         )
         .await;
     };
 
+    // Where the request came from: the peer of the connection - or, when that is the endpoint's
+    // `load_balancer`, the address the balancer wrote down.
+    let peer_ip = end_point_info.load_balancer.peer_of_request(peer_ip, || {
+        request_headers.headers_of(h1_reader.loop_buffer.get_data())
+    });
+    http_connection_info.set_request_client(crate::cloudflare::RequestClient::direct(peer_ip));
+
     // A request of a `drop` location: as if nothing were here - the connection is closed without
     // a word before anything else is looked at. An allow-list, mTLS, `oauth`, a sign-in or
     // `api_keys_auth` answered first would tell that something is here.
-    {
+    let is_dropped = {
         let first_line = request_headers.get_first_line(h1_reader.loop_buffer.get_data());
+        end_point_info.drops(first_line.get_path_and_query())
+    };
 
-        if end_point_info.drops(first_line.get_path_and_query()) {
-            return ReaderStep::Close;
-        }
+    if is_dropped {
+        return refuse_without_a_word(
+            h1_reader,
+            &request_headers,
+            request_host_for_metric.as_deref(),
+            queue_tx,
+            http_connection_info,
+        )
+        .await;
     }
 
+    // A connection of the load balancer tells nothing at its TLS handshake of where its requests
+    // come from: its first request does.
+    let tells_the_way = first_endpoint_of_connection
+        || (http_connection_info.requests == 1
+            && end_point_info
+                .load_balancer
+                .is_it(&http_connection_info.peer_ip));
+
     // Who the request is of. Served by the rules of Cloudflare (`cloudflare: true`, or not set on
-    // a connection from Cloudflare): the address of its one `CF-Connecting-IP`, on a connection
-    // from Cloudflare - anything else closes the connection without a word. Otherwise: the peer
+    // a request from Cloudflare): the address of its one `CF-Connecting-IP`, when it is from
+    // Cloudflare - anything else closes the connection without a word. Otherwise: the peer
     // (and a Cloudflare server which reached a `cloudflare: false` endpoint is noted - once, by
     // the request which named the endpoint of a plain-http connection; a TLS connection was noted
     // at its handshake). Then the headers of `request_with_header_only`.
@@ -352,9 +392,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             .filter(|host| host.end <= buf.len())
             .map(|host| &buf[host.start..host.end]);
 
-        if first_endpoint_of_connection
-            && end_point_info.cloudflare != crate::cloudflare::CloudflareMode::Always
-        {
+        if tells_the_way && end_point_info.cloudflare != crate::cloudflare::CloudflareMode::Always {
             crate::cloudflare::connection_may_go_on(
                 end_point_info.as_str(),
                 end_point_info.cloudflare,
@@ -364,50 +402,49 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         }
 
         // `CF-Connecting-IP` is read only where it is the client: nothing else looks at it.
-        let Some(client) = crate::cloudflare::client_of_request(
+        //
+        // A request without the headers of `request_with_header_only` is taken for a break-in:
+        // it closes the connection without a word as well.
+        crate::cloudflare::client_of_request(
             end_point_info.as_str(),
             end_point_info.cloudflare,
             peer_ip,
             || request_headers.header_values_read_as(buf, crate::cloudflare::CF_CONNECTING_IP),
             host,
-        ) else {
-            return ReaderStep::Close;
-        };
+        )
+        .filter(|client| {
+            crate::required_headers::request_may_go_on(
+                &end_point_info,
+                &peer_ip,
+                client,
+                host,
+                || request_headers.headers_of(buf),
+            )
+        })
+    };
 
-        // A request without the headers of `request_with_header_only` is taken for a break-in:
-        // it closes the connection without a word as well.
-        if !crate::required_headers::request_may_go_on(
-            &end_point_info,
-            &peer_ip,
-            &client,
-            host,
-            || request_headers.headers_of(buf),
-        ) {
-            return ReaderStep::Close;
-        }
-
-        client
+    let Some(client) = client else {
+        return refuse_without_a_word(
+            h1_reader,
+            &request_headers,
+            request_host_for_metric.as_deref(),
+            queue_tx,
+            http_connection_info,
+        )
+        .await;
     };
 
     http_connection_info.set_request_client(client);
 
     // The line of the access log, written with the answer: `ResponseSlot::access`.
-    http_connection_info.access = if crate::app::APP_CTX.access_log.is_on() {
-        let first_line = request_headers.get_first_line(h1_reader.loop_buffer.get_data());
-        let (method, target) = first_line.get_verb_and_path();
-
-        crate::app::APP_CTX.access_log.record(
-            http_connection_info.connection_ip.get_ip_log(),
-            request_host_for_metric
-                .as_deref()
-                .unwrap_or(end_point_info.host_endpoint.as_str()),
-            method,
-            target,
-            "HTTP/1.1",
-        )
-    } else {
-        None
-    };
+    http_connection_info.access = access_record(
+        &request_headers,
+        h1_reader.loop_buffer.get_data(),
+        &http_connection_info.connection_ip,
+        request_host_for_metric
+            .as_deref()
+            .unwrap_or(end_point_info.host_endpoint.as_str()),
+    );
 
     h1_reader.timeouts = end_point_info.timeouts;
     let write_timeout = end_point_info.timeouts.write_timeout;
@@ -683,7 +720,14 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
     // Asked first of all already (`drops`, above); kept so a drop location never goes on.
     if location.proxy_pass_to.is_drop() {
-        return ReaderStep::Close;
+        return refuse_without_a_word(
+            h1_reader,
+            &request_headers,
+            request_host_for_metric.as_deref(),
+            queue_tx,
+            http_connection_info,
+        )
+        .await;
     }
 
     // The location's own IP allow-list - the same rule the hyper path has in
@@ -1153,6 +1197,64 @@ async fn encrypt_for_the_client(
             crate::encrypted_location::EncryptedLocationRefusal::no_key_installed().h1_response(),
         ),
     }
+}
+
+/// The end of a request which is refused without a word: the connection is closed, as if nothing
+/// were here.
+///
+/// A load balancer (`load_balancer` of an endpoint) gets a bare `400` first. To it a connection
+/// closed with no answer is a failure of this proxy, and it sends nothing, of anybody, to a target
+/// which fails.
+async fn refuse_without_a_word<ReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+    h1_reader: &mut H1Reader<ReadPart>,
+    request_headers: &Http1Headers,
+    host: Option<&str>,
+    queue_tx: &ResponseQueue,
+    http_connection_info: &HttpConnectionInfo,
+) -> ReaderStep {
+    if !http_connection_info.is_of_a_load_balancer() {
+        return ReaderStep::Close;
+    }
+
+    let access = access_record(
+        request_headers,
+        h1_reader.loop_buffer.get_data(),
+        &http_connection_info.connection_ip,
+        host.unwrap_or_default(),
+    );
+    let own_answer = OwnAnswer::to(
+        request_headers,
+        h1_reader.loop_buffer.get_data(),
+        false,
+        crate::consts::DEFAULT_WRITE_TIMEOUT,
+    );
+    h1_reader.loop_buffer.commit_read(request_headers.end);
+
+    own_answer
+        .send(
+            h1_reader,
+            queue_tx,
+            crate::error_templates::BAD_REQUEST.to_vec(),
+            access,
+        )
+        .await
+}
+
+/// The record of a request of `client` for the access log - `None` while the log is off.
+fn access_record(
+    request_headers: &Http1Headers,
+    buffer: &[u8],
+    client: &ConnectionIp,
+    host: &str,
+) -> Option<crate::access_log::AccessRecord> {
+    let log = &crate::app::APP_CTX.access_log;
+
+    if !log.is_on() {
+        return None;
+    }
+
+    let (method, target) = request_headers.get_first_line(buffer).get_verb_and_path();
+    log.record(client.get_ip_log(), host, method, target, "HTTP/1.1")
 }
 
 /// Answers `400 Bad Request` to a request whose path names its resource in more

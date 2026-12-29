@@ -90,18 +90,23 @@ impl IpBlocklist {
         }
     }
 
-    /// An address no limit is kept for on its own: of `ip_blocklist_white_list`, or of
-    /// Cloudflare - which brings the connections of all its visitors.
+    /// An address no limit is kept for on its own: of `ip_blocklist_white_list`, of the
+    /// `load_balancer` of an endpoint, or of Cloudflare - the last two bring the connections of
+    /// all their clients.
     pub fn exempts(&self, ip: &IpAddr) -> bool {
         self.is_exempt(ip)
     }
 
-    /// Never counted and never blocked: an address of the global allow-list, and a server of
-    /// Cloudflare - it brings the requests of many clients at once, and blocking it would turn
-    /// away every one of them. The client of a request served by the rules of Cloudflare is
-    /// counted by its own address.
+    /// Never counted and never blocked: an address of the global allow-list, the load balancer of
+    /// an endpoint and a server of Cloudflare - these two bring the requests of many clients at
+    /// once, and blocking one would turn away every one of them. The client of a request which
+    /// came through them is counted by its own address.
     fn is_exempt(&self, ip: &IpAddr) -> bool {
         self.is_white_listed(ip)
+            || crate::app::APP_CTX
+                .current_configuration
+                .load_balancers()
+                .contains(*ip)
             || crate::app::APP_CTX.cloudflare_ip_ranges.contains(*ip) == Some(true)
     }
 

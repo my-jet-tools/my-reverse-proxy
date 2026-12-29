@@ -166,6 +166,7 @@ mod tests {
                     debug: None,
                     inject_country: None,
                     cloudflare: None,
+                    load_balancer: None,
                     request_with_header_only: None,
                     allowed_origins: None,
                     google_auth: None,

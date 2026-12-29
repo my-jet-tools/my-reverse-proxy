@@ -138,8 +138,8 @@ impl ConnectionLimits {
     }
 
     /// A slot for a connection from `ip`, held until it is dropped - with the connection.
-    /// `exempt`: the address is not limited on its own - Cloudflare, which brings the
-    /// connections of all its visitors, or an address of `ip_blocklist_white_list`.
+    /// `exempt`: the address is not limited on its own - Cloudflare or a load balancer, which
+    /// bring the connections of all their clients, or an address of `ip_blocklist_white_list`.
     pub fn take(
         &'static self,
         ip: IpAddr,

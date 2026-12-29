@@ -116,7 +116,8 @@ many keys it has, from the files and from the urls, and whether it is used.
   guessed with it. An address of `global_settings.ip_blocklist_white_list` is never counted.
   `POST /api/IpBlocklist/Unblock` (control port) lifts a block.
 - A client which is blocked is answered **429** with a `Retry-After`, whatever key it comes with - through
-  a connection it already has, and through Cloudflare, where it is counted by its `CF-Connecting-IP`.
+  a connection it already has, through Cloudflare, where it is counted by its `CF-Connecting-IP`, and
+  through the `load_balancer` of the endpoint, where it is counted by the address the balancer tells.
   A new connection of it is closed as it is accepted.
 - A connection which gets through to an endpoint - a TLS handshake and a `Host` are all it takes -
   forgives the soft failures of its address, never the hard ones. Before, every new connection took

@@ -18,6 +18,8 @@ mod rate_limiter;
 pub use rate_limiter::*;
 mod tls_min_version;
 pub use tls_min_version::*;
+mod load_balancer;
+pub use load_balancer::*;
 mod client_key;
 pub use client_key::*;
 mod client_table;

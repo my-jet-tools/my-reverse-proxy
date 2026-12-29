@@ -256,7 +256,7 @@ mod tests {
         timeout: Duration,
     ) -> (WatchedResponseBody, Arc<ConnectionCut>) {
         let lifetime = ConnectionLifetime::new();
-        let cut = ConnectionCut::new();
+        let cut = ConnectionCut::new(std::net::SocketAddr::from(([127, 0, 0, 1], 41000)).into());
 
         let body = WatchedResponseBody::new(
             inner,

@@ -52,6 +52,8 @@ mod private_file;
 mod ssl;
 mod tcp_gateway;
 #[cfg(test)]
+mod test_access_log;
+#[cfg(test)]
 mod test_ports;
 mod timers;
 mod types;

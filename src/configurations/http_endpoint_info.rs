@@ -19,6 +19,9 @@ pub struct HttpEndpointInfo {
     /// `cloudflare:` - whether the endpoint's requests come through Cloudflare: then the client of
     /// each is its `CF-Connecting-IP`. See [`crate::cloudflare`].
     pub cloudflare: crate::cloudflare::CloudflareMode,
+    /// `load_balancer:` - who brings the endpoint the requests of others, and is believed in whose
+    /// they are.
+    pub load_balancer: crate::types::LoadBalancer,
     /// `request_with_header_only:` - the headers every request to the endpoint has to come with;
     /// a request without them closes its connection without a word. See
     /// [`crate::required_headers`].
@@ -100,6 +103,7 @@ pub struct HttpEndpointInfoParams {
     pub debug: bool,
     pub inject_country: bool,
     pub cloudflare: crate::cloudflare::CloudflareMode,
+    pub load_balancer: crate::types::LoadBalancer,
     pub request_with_header_only: crate::required_headers::RequiredHeaders,
     pub allowed_origins: crate::cross_origin::AllowedOrigins,
     pub api_keys_auth: Option<String>,
@@ -137,6 +141,7 @@ impl HttpEndpointInfo {
             debug,
             inject_country,
             cloudflare,
+            load_balancer,
             request_with_header_only,
             allowed_origins,
             api_keys_auth,
@@ -186,6 +191,7 @@ impl HttpEndpointInfo {
             debug,
             inject_country,
             cloudflare,
+            load_balancer,
             request_with_header_only,
             allowed_origins,
             api_keys_auth,

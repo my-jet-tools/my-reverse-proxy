@@ -542,21 +542,7 @@ async fn https2_tls_min_version_turns_away_older_tls() {
 /// request, the status and the bytes of the body.
 #[tokio::test]
 async fn every_answer_gets_a_line_in_the_access_log() {
-    let dir = std::env::temp_dir().join(format!(
-        "my-reverse-proxy-access-log-e2e-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("access.log");
-
-    crate::app::APP_CTX
-        .access_log
-        .apply(Some(crate::access_log::AccessLogSettings {
-            path: path.clone(),
-            max_size: 100 * 1024 * 1024,
-            files: 1,
-        }));
-
+    let log = crate::test_access_log::TestAccessLog::start().await;
     let marker = format!("/access-log-{}", free_port().await);
 
     for endpoint_type in ["http", "https2"] {
@@ -574,27 +560,14 @@ async fn every_answer_gets_a_line_in_the_access_log() {
         assert_eq!(status, 200);
     }
 
-    // The lines go through the writer task: looked for a while.
-    let expected = ["http", "https2"].map(|endpoint_type| {
-        format!(" localhost \"GET {marker}-{endpoint_type} HTTP/1.1\" 200 2 ")
-    });
+    let lines = log.lines_with(&marker, 2).await;
 
-    let mut log = String::new();
-    for _ in 0..50 {
-        log = std::fs::read_to_string(&path).unwrap_or_default();
-
-        if expected.iter().all(|line| log.contains(line.as_str())) {
-            break;
-        }
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    crate::app::APP_CTX.access_log.apply(None);
-    let _ = std::fs::remove_dir_all(&dir);
-
-    for line in expected {
-        assert!(log.contains(line.as_str()), "{line} is not in:\n{log}");
+    for endpoint_type in ["http", "https2"] {
+        let expected = format!(" localhost \"GET {marker}-{endpoint_type} HTTP/1.1\" 200 2 ");
+        assert!(
+            lines.iter().any(|line| line.contains(&expected)),
+            "{expected} is not in:\n{lines:#?}"
+        );
     }
 }
 

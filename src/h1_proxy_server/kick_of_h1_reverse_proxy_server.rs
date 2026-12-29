@@ -12,10 +12,12 @@ use super::ReadAhead;
 #[derive(Clone)]
 pub struct HttpConnectionInfo {
     pub cn_user_name: Option<Arc<ClientCertificateData>>,
-    /// The client of the request being served: the peer of the connection - or, on a request
-    /// served by the rules of Cloudflare, the address of its `CF-Connecting-IP`.
-    /// Set for every request ([`Self::set_request_client`]): Cloudflare sends the requests of
-    /// all its visitors through the connections it keeps.
+    /// The client of the request being served: the peer of the connection - on a connection of the
+    /// endpoint's load balancer, the address the balancer wrote down
+    /// ([`crate::types::LoadBalancer`]) - or, on a request served by the rules of Cloudflare, the
+    /// address of its `CF-Connecting-IP`. Set for every request ([`Self::set_request_client`]):
+    /// Cloudflare and a balancer send the requests of all their clients through the connections
+    /// they keep.
     pub connection_ip: ConnectionIp,
     /// The Cloudflare server the request being served came through, when `connection_ip` is of
     /// its `CF-Connecting-IP`.
@@ -74,6 +76,15 @@ impl HttpConnectionInfo {
             ip: self.connection_ip,
             cloudflare_edge: self.cloudflare_edge,
         }
+    }
+
+    /// Whether the connection is of the load balancer of an endpoint: it carries the requests of
+    /// other clients.
+    pub fn is_of_a_load_balancer(&self) -> bool {
+        crate::app::APP_CTX
+            .current_configuration
+            .load_balancers()
+            .is_it(&self.peer_ip)
     }
 
     pub fn set_request_client(&mut self, client: crate::cloudflare::RequestClient) {

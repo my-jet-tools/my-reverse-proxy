@@ -3,9 +3,10 @@ use std::sync::{
     Arc,
 };
 
+use arc_swap::{ArcSwap, Guard};
 use tokio::sync::RwLock;
 
-use crate::types::ListenHost;
+use crate::types::{ListenHost, LoadBalancer};
 
 use super::*;
 
@@ -16,6 +17,8 @@ pub struct AppConfiguration {
     /// one-atomic-load way to notice a settings reload on a keep-alive / h2
     /// connection without taking the lock per request.
     generation: AtomicU64,
+    /// `load_balancer` of every endpoint together, as of the last `write`.
+    load_balancers: ArcSwap<LoadBalancer>,
 }
 
 impl AppConfiguration {
@@ -23,7 +26,18 @@ impl AppConfiguration {
         Self {
             inner: RwLock::new(AppConfigurationInner::new()),
             generation: AtomicU64::new(0),
+            load_balancers: ArcSwap::default(),
         }
+    }
+
+    /// The load balancers of all the endpoints. A connection from one carries the requests of many
+    /// clients, whichever endpoint they go to: no limit is kept for its address as for one of a
+    /// client, and it is not closed for one request.
+    ///
+    /// Whose a request on it is, the endpoint of the request alone tells, by its own
+    /// `load_balancer`.
+    pub fn load_balancers(&self) -> Guard<Arc<LoadBalancer>> {
+        self.load_balancers.load()
     }
 
     pub fn generation(&self) -> u64 {
@@ -69,6 +83,7 @@ impl AppConfiguration {
     pub async fn write(&self, func: impl FnOnce(&mut AppConfigurationInner)) {
         let mut inner = self.inner.write().await;
         func(&mut inner);
+        self.load_balancers.store(Arc::new(inner.load_balancers()));
         // Under the write lock, so a reader that sees the new generation also
         // sees the new maps.
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -278,5 +293,61 @@ mod pick_up_reload_tests {
             .get(|inner| inner.get_http_listen_config(&other_host))
             .await;
         assert!(live.is_none());
+    }
+}
+
+#[cfg(test)]
+mod load_balancers_tests {
+    use super::*;
+    use crate::{settings::HostSettings, settings_compiled::SettingsCompiled};
+
+    /// A port with one http endpoint: `lines` are added to it.
+    async fn port_with(lines: &str) -> ListenConfiguration {
+        let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(&format!(
+            "endpoint:\n  type: http\n{lines}locations:\n- proxy_pass_to: http://127.0.0.1:9000\n"
+        ))
+        .unwrap();
+
+        crate::scripts::compile_host_configuration(
+            &SettingsCompiled::default(),
+            EndpointHttpHostString::new("localhost:7300".to_string()).unwrap(),
+            &host_settings,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Each write leaves the balancers of the endpoints which are served from then on - whichever
+    /// reload it is of, and whether an endpoint came, changed or went.
+    #[tokio::test]
+    async fn the_load_balancers_are_the_ones_of_the_endpoints_served_now() {
+        let config = AppConfiguration::new();
+        assert!(config.load_balancers().entries().is_empty());
+
+        let behind_two = port_with("  load_balancer: [10.0.0.2, 10.0.0.3]\n").await;
+        let behind_none = port_with("").await;
+        config
+            .write(|inner| {
+                inner.listen_tcp_endpoints.insert(80, behind_two);
+                inner.listen_tcp_endpoints.insert(81, behind_none);
+            })
+            .await;
+        assert_eq!(config.load_balancers().entries(), ["10.0.0.2", "10.0.0.3"]);
+
+        let behind_another = port_with("  load_balancer: [10.0.0.4]\n").await;
+        config
+            .write(|inner| {
+                inner.listen_tcp_endpoints.insert(80, behind_another);
+            })
+            .await;
+        assert_eq!(config.load_balancers().entries(), ["10.0.0.4"]);
+
+        config
+            .write(|inner| {
+                inner.listen_tcp_endpoints.remove(&80);
+            })
+            .await;
+        assert!(config.load_balancers().entries().is_empty());
     }
 }
