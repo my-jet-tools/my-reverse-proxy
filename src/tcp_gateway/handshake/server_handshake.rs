@@ -1,7 +1,6 @@
 use std::{net::IpAddr, sync::Arc};
 
-use ed25519_dalek::VerifyingKey;
-use rand_core::OsRng;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use tokio::net::TcpStream;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 use zeroize::Zeroize;
@@ -94,9 +93,13 @@ fn admit(
 /// The handshake of a client which connected from `peer_ip`. It is let in when it signs with one of
 /// `authorized_keys`, under a name and from an address the key allows - checked before this side
 /// answers, so a client which is not let in fails its handshake.
+///
+/// `signing_key`: the key of the server, which it proves to hold in its answer; `None` - it has
+/// none, and says so.
 pub async fn perform_server_handshake(
     stream: &mut TcpStream,
     authorized_keys: &[AuthorizedClientKey],
+    signing_key: Option<&SigningKey>,
     peer_ip: IpAddr,
 ) -> Result<ServerHandshakeOutcome, String> {
     let body = read_handshake_frame(stream).await?;
@@ -123,18 +126,19 @@ pub async fn perform_server_handshake(
 
     admit(&entries, &client.gateway_name, peer_ip)?;
 
-    let server_secret = EphemeralSecret::random_from_rng(OsRng);
+    let server_secret = EphemeralSecret::random();
     let server_pub = PublicKey::from(&server_secret);
-
-    let server_frame = ServerHandshakeFrame::new(server_pub.to_bytes());
-    write_handshake_frame(stream, &server_frame.encode()).await?;
 
     let client_pub = PublicKey::from(client.client_eph_pub);
     let shared = server_secret.diffie_hellman(&client_pub);
-    let session_keys = derive_session_keys(&client_pub, &server_pub, &shared);
+    let session_keys = derive_session_keys(&client_pub, &server_pub, &shared)?;
 
     let mut shared_bytes = shared.as_bytes().to_owned();
     shared_bytes.zeroize();
+
+    let server_frame =
+        ServerHandshakeFrame::new(&client.client_eph_pub, server_pub.to_bytes(), signing_key);
+    write_handshake_frame(stream, &server_frame.encode()).await?;
 
     Ok(ServerHandshakeOutcome {
         session_keys,
@@ -146,8 +150,7 @@ pub async fn perform_server_handshake(
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::RngCore;
+    use ed25519_dalek::Signer;
     use rust_extensions::date_time::DateTimeAsMicroseconds;
     use tokio::net::TcpListener;
 
@@ -156,7 +159,7 @@ mod tests {
 
     fn signing_key() -> SigningKey {
         let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
+        getrandom::fill(&mut seed).unwrap();
         SigningKey::from_bytes(&seed)
     }
 
@@ -196,7 +199,7 @@ mod tests {
 
         write_handshake_frame(&mut client, &frame).await.unwrap();
 
-        perform_server_handshake(&mut accepted, authorized, peer.ip()).await
+        perform_server_handshake(&mut accepted, authorized, None, peer.ip()).await
     }
 
     /// The name the server lets `frame` in under.

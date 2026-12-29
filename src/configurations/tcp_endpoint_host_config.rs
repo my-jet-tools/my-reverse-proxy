@@ -58,6 +58,9 @@ impl TcpEndpointHostConfig {
             ));
         }
 
+        refuse_a_guard_of_another_layer(settings_model, &host_endpoint, host_settings)?;
+        crate::scripts::refuse_settings_of_requests(host_endpoint.as_str(), "tcp", host_settings)?;
+
         if !crate::scripts::get_endpoint_network_keys(host_settings)?.is_empty() {
             return Err(format!(
                 "Endpoint '{}' is 'type: tcp', a forward of bytes with no HTTP layer, so its \
@@ -152,6 +155,51 @@ impl TcpEndpointHostConfig {
     }
 }
 
+/// A tcp endpoint forwards bytes. It does no TLS handshake of its own, in which a client
+/// certificate could be asked for, and has no requests, in which an access token of `oauth` could
+/// come. An endpoint which names one of the two - or whose template does - is refused, as the
+/// other types which can not apply them are: it must not quietly serve everybody.
+fn refuse_a_guard_of_another_layer(
+    settings_model: &SettingsCompiled,
+    host_endpoint: &EndpointHttpHostString,
+    host_settings: &HostSettings,
+) -> Result<(), String> {
+    let client_certificate_ca = crate::scripts::get_from_host_or_templates(
+        settings_model,
+        host_settings,
+        |host_settings| host_settings.endpoint.client_certificate_ca.as_ref(),
+        |templates| templates.client_certificate_ca.as_ref(),
+    )?;
+
+    if client_certificate_ca.is_some() {
+        return Err(format!(
+            "Endpoint '{}' is 'type: tcp', a raw byte bridge with no TLS layer of its own, so \
+             'client_certificate_ca' can not be applied to it - the endpoint would pass every \
+             client through unverified. Use 'type: https' / 'type: https2', or remove \
+             'client_certificate_ca'",
+            host_endpoint.as_str()
+        ));
+    }
+
+    let oauth = crate::scripts::get_from_host_or_templates(
+        settings_model,
+        host_settings,
+        |host_settings| host_settings.endpoint.oauth.as_ref(),
+        |templates| templates.oauth.as_ref(),
+    )?;
+
+    if oauth.is_some() {
+        return Err(format!(
+            "Endpoint '{}' is 'type: tcp', a forward of bytes with no HTTP layer, so 'oauth' can \
+             not be applied to it - the endpoint would serve everybody. Use 'type: https' / \
+             'type: https2', or remove 'oauth'",
+            host_endpoint.as_str()
+        ));
+    }
+
+    Ok(())
+}
+
 /// A tcp endpoint forwards bytes: there is no request in which it could look for a header or
 /// a session. `api_keys_auth`, `google_auth` and `allowed_users` load, and the endpoint serves
 /// nobody: see [`NotServedReason`]. Its `whitelisted_ip` and `whitelisted_country` - of the
@@ -241,6 +289,56 @@ mod tests {
         compile("- proxy_pass_to: 127.0.0.1:9000\n  strip_path: false\n")
             .await
             .unwrap();
+    }
+
+    /// Neither is left out without a word, in the settings of the endpoint or of its template: the
+    /// endpoint would serve everybody.
+    #[tokio::test]
+    async fn oauth_and_a_client_certificate_of_a_tcp_endpoint_are_refused() {
+        for setting in ["oauth", "client_certificate_ca"] {
+            let mut settings = SettingsCompiled::default();
+            settings.endpoint_templates.insert(
+                "guarded".to_string(),
+                my_settings_reader::serde_yaml::from_str(&format!("{setting}: some_id")).unwrap(),
+            );
+
+            for endpoint_line in [format!("{setting}: some_id"), "template_id: guarded".into()] {
+                let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(
+                    &format!(
+                        "endpoint:\n  type: tcp\n  {endpoint_line}\nlocations:\n- proxy_pass_to: 127.0.0.1:9000\n"
+                    ),
+                )
+                .unwrap();
+
+                let Err(err) = TcpEndpointHostConfig::new(
+                    &settings,
+                    EndpointHttpHostString::new("8000".to_string()).unwrap(),
+                    &host_settings,
+                )
+                .await
+                else {
+                    panic!("{endpoint_line}: accepted");
+                };
+
+                assert!(
+                    err.contains("'type: tcp'") && err.contains(&format!("'{setting}'")),
+                    "{endpoint_line}: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_of_a_tcp_endpoint_is_refused() {
+        let Err(err) = compile("- proxy_pass_to: 127.0.0.1:9000\n  rate_limit: 10/s\n").await
+        else {
+            panic!("rate_limit of a tcp endpoint is accepted");
+        };
+
+        assert!(
+            err.contains("'type: tcp'") && err.contains("'rate_limit'"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

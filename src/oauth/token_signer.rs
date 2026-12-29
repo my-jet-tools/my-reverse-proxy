@@ -37,9 +37,9 @@ impl TokenKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedToken {
     pub scope: String,
-    /// The RFC 8707 resource the token was issued for, when the client asked for
-    /// one. `None` means the token is good for every protected path on the
-    /// endpoint.
+    /// What the token opens: the RFC 8707 resource the client asked for, or the
+    /// endpoint which issued it. `None`: a token issued by a proxy which did not
+    /// put it into every one.
     pub audience: Option<String>,
 }
 
@@ -52,9 +52,12 @@ struct TokenPayload {
     exp: i64,
     /// Granted scope.
     sc: String,
-    /// Audience (RFC 8707 `resource`), when the client requested one.
+    /// Audience: see [`VerifiedToken::audience`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aud: Option<String>,
+    /// The `oauth:` block which issued it. `None`, as in `aud`: an older token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blk: Option<String>,
 }
 
 /// Mints and verifies the tokens handed to the connector.
@@ -64,30 +67,45 @@ struct TokenPayload {
 /// working across a restart: with the signing key persisted, a token minted
 /// before the restart still verifies afterwards, and there is no token table to
 /// reload or to grow without bound.
+///
+/// A token is of the block which issued it, and says so: two blocks may have one
+/// key - the same `signing_key` or `signing_key_file` written in both -, and a
+/// client of one of them is no client of the other.
 pub struct TokenSigner {
+    oauth_id: String,
     key: Vec<u8>,
 }
 
 impl TokenSigner {
-    pub fn new(key: Vec<u8>) -> Self {
-        Self { key }
+    pub fn new(oauth_id: &str, key: Vec<u8>) -> Self {
+        Self {
+            oauth_id: oauth_id.to_string(),
+            key,
+        }
+    }
+
+    pub fn has_key(&self, key: &[u8]) -> bool {
+        self.key == key
     }
 
     pub fn mint(
         &self,
         kind: TokenKind,
         scope: &str,
-        audience: Option<&str>,
+        audience: &str,
         ttl_sec: i64,
     ) -> Result<String, String> {
-        let payload = TokenPayload {
+        self.sign(&TokenPayload {
             k: kind.as_str().to_string(),
             exp: now_unix_seconds() + ttl_sec,
             sc: scope.to_string(),
-            aud: audience.map(|itm| itm.to_string()),
-        };
+            aud: Some(audience.to_string()),
+            blk: Some(self.oauth_id.clone()),
+        })
+    }
 
-        let payload = serde_json::to_vec(&payload)
+    fn sign(&self, payload: &TokenPayload) -> Result<String, String> {
+        let payload = serde_json::to_vec(payload)
             .map_err(|err| format!("Can not serialize the token. Err: {}", err))?;
 
         let body = format!("{}.{}", VERSION, base64_url_encode(&payload));
@@ -125,6 +143,10 @@ impl TokenSigner {
             return None;
         }
 
+        if payload.blk.is_some_and(|block| block != self.oauth_id) {
+            return None;
+        }
+
         Some(VerifiedToken {
             scope: payload.sc,
             audience: payload.aud,
@@ -132,12 +154,28 @@ impl TokenSigner {
     }
 }
 
+/// A token as it was issued before the block and the endpoint were put into every one.
+#[cfg(test)]
+pub fn older_token(signer: &TokenSigner, kind: TokenKind) -> String {
+    signer
+        .sign(&TokenPayload {
+            k: kind.as_str().to_string(),
+            exp: now_unix_seconds() + DEFAULT_REFRESH_TOKEN_TTL_SEC,
+            sc: "mcp offline_access".to_string(),
+            aud: None,
+            blk: None,
+        })
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ENDPOINT: &str = "https://mcp-home.jetdev.eu";
+
     fn signer() -> TokenSigner {
-        TokenSigner::new(b"a-test-signing-key".to_vec())
+        TokenSigner::new("claude", b"a-test-signing-key".to_vec())
     }
 
     #[test]
@@ -145,34 +183,20 @@ mod tests {
         let signer = signer();
 
         let token = signer
-            .mint(TokenKind::Access, "mcp", None, DEFAULT_ACCESS_TOKEN_TTL_SEC)
+            .mint(
+                TokenKind::Access,
+                "mcp",
+                ENDPOINT,
+                DEFAULT_ACCESS_TOKEN_TTL_SEC,
+            )
             .unwrap();
 
         assert_eq!(
             signer.verify(&token, TokenKind::Access),
             Some(VerifiedToken {
                 scope: "mcp".to_string(),
-                audience: None,
+                audience: Some(ENDPOINT.to_string()),
             })
-        );
-    }
-
-    #[test]
-    fn the_requested_resource_is_carried_as_the_audience() {
-        let signer = signer();
-
-        let token = signer
-            .mint(
-                TokenKind::Access,
-                "mcp",
-                Some("https://mcp-home.jetdev.eu/mt-risks"),
-                DEFAULT_ACCESS_TOKEN_TTL_SEC,
-            )
-            .unwrap();
-
-        assert_eq!(
-            signer.verify(&token, TokenKind::Access).unwrap().audience,
-            Some("https://mcp-home.jetdev.eu/mt-risks".to_string())
         );
     }
 
@@ -181,13 +205,18 @@ mod tests {
         let signer = signer();
 
         let access = signer
-            .mint(TokenKind::Access, "mcp", None, DEFAULT_ACCESS_TOKEN_TTL_SEC)
+            .mint(
+                TokenKind::Access,
+                "mcp",
+                ENDPOINT,
+                DEFAULT_ACCESS_TOKEN_TTL_SEC,
+            )
             .unwrap();
         let refresh = signer
             .mint(
                 TokenKind::Refresh,
                 "mcp",
-                None,
+                ENDPOINT,
                 DEFAULT_REFRESH_TOKEN_TTL_SEC,
             )
             .unwrap();
@@ -199,19 +228,57 @@ mod tests {
     #[test]
     fn a_token_signed_with_another_key_is_refused() {
         let token = signer()
-            .mint(TokenKind::Access, "mcp", None, DEFAULT_ACCESS_TOKEN_TTL_SEC)
+            .mint(
+                TokenKind::Access,
+                "mcp",
+                ENDPOINT,
+                DEFAULT_ACCESS_TOKEN_TTL_SEC,
+            )
             .unwrap();
 
-        let other = TokenSigner::new(b"a-different-key".to_vec());
+        let other = TokenSigner::new("claude", b"a-different-key".to_vec());
 
         assert!(other.verify(&token, TokenKind::Access).is_none());
+    }
+
+    /// Whatever is written in the settings: one `signing_key` for both, or one file.
+    #[test]
+    fn a_token_of_another_block_with_the_same_key_is_refused() {
+        let other = TokenSigner::new("cursor", b"a-test-signing-key".to_vec());
+
+        for kind in [TokenKind::Access, TokenKind::Refresh] {
+            let token = signer().mint(kind, "mcp", ENDPOINT, 3600).unwrap();
+
+            assert!(signer().verify(&token, kind).is_some());
+            assert!(other.verify(&token, kind).is_none());
+        }
+    }
+
+    /// Issued before the block and the endpoint were put into every token: what to do with it is
+    /// for the callers.
+    #[test]
+    fn an_older_token_verifies_and_says_that_it_is_of_no_audience() {
+        let token = older_token(&signer(), TokenKind::Refresh);
+
+        assert_eq!(
+            signer().verify(&token, TokenKind::Refresh),
+            Some(VerifiedToken {
+                scope: "mcp offline_access".to_string(),
+                audience: None,
+            })
+        );
     }
 
     #[test]
     fn a_tampered_payload_is_refused() {
         let signer = signer();
         let token = signer
-            .mint(TokenKind::Access, "mcp", None, DEFAULT_ACCESS_TOKEN_TTL_SEC)
+            .mint(
+                TokenKind::Access,
+                "mcp",
+                ENDPOINT,
+                DEFAULT_ACCESS_TOKEN_TTL_SEC,
+            )
             .unwrap();
 
         // Re-encode the payload with a far-future expiry, keeping the original
@@ -222,6 +289,7 @@ mod tests {
                 exp: 99_999_999_999,
                 sc: "mcp".to_string(),
                 aud: None,
+                blk: None,
             })
             .unwrap(),
         );
@@ -236,7 +304,7 @@ mod tests {
     fn an_expired_token_is_refused() {
         let signer = signer();
 
-        let token = signer.mint(TokenKind::Access, "mcp", None, -1).unwrap();
+        let token = signer.mint(TokenKind::Access, "mcp", ENDPOINT, -1).unwrap();
 
         assert!(signer.verify(&token, TokenKind::Access).is_none());
     }

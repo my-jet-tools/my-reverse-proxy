@@ -5,10 +5,6 @@ pub struct Http1ResponseBuilder {
 }
 
 impl Http1ResponseBuilder {
-    pub fn new_as_html() -> Self {
-        Self::new(200).add_content_type("text/html; charset=UTF-8")
-    }
-
     pub fn new(status_code: u16) -> Self {
         let mut result = Self {
             headers: Http1HeadersBuilder::new(),
@@ -29,13 +25,19 @@ impl Http1ResponseBuilder {
         self
     }
 
-    pub fn build_with_body(mut self, body: &[u8]) -> Vec<u8> {
-        self.headers.push_content_length(body.len());
-        self.headers.push_cl_cr();
-        let mut result = self.headers.into_bytes();
+    pub fn build_with_body(self, body: &[u8]) -> Vec<u8> {
+        let mut result = self.build_head(body.len() as u64);
 
         result.extend_from_slice(body);
 
         result
+    }
+
+    /// The head alone, of a response whose body is sent behind it.
+    pub fn build_head(mut self, content_length: u64) -> Vec<u8> {
+        self.headers
+            .push_header("content-length", &content_length.to_string());
+        self.headers.push_cl_cr();
+        self.headers.into_bytes()
     }
 }

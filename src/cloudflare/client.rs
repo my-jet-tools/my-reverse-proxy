@@ -169,8 +169,10 @@ impl RequestClient {
     /// Whether a request header named `name`, as the client sent it, is taken away: one which
     /// tells who the client is, and is not the proxy's to pass on.
     ///
-    /// - `X-Forwarded-For`, `X-Real-IP` and `True-Client-IP` always: the first is written anew,
-    ///   and nobody the proxy trusts writes the other two.
+    /// - `X-Forwarded-For` always: it is written anew.
+    /// - `Forwarded`, `X-Real-IP`, `True-Client-IP`, `X-Client-IP` and `X-Cluster-Client-IP`
+    ///   always: nobody the proxy trusts writes them, and there are frameworks which look for the
+    ///   address of the client in one of them before `X-Forwarded-For`.
     /// - What Cloudflare writes - `CF-Connecting-IP`, `CF-Connecting-IPv6`, `CF-IPCountry` -
     ///   unless the request is served by the rules of Cloudflare: on any other it is the client's
     ///   own word.
@@ -182,7 +184,14 @@ impl RequestClient {
             return false;
         }
 
-        const ALWAYS: [&str; 3] = ["x-forwarded-for", "x-real-ip", "true-client-ip"];
+        const ALWAYS: [&str; 6] = [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "true-client-ip",
+            "x-client-ip",
+            "x-cluster-client-ip",
+        ];
         const WRITTEN_BY_CLOUDFLARE: [&str; 3] =
             [CF_CONNECTING_IP, "cf-connecting-ipv6", "cf-ipcountry"];
 
@@ -614,8 +623,11 @@ mod tests {
         for name in [
             "X-Forwarded-For",
             "x_forwarded_for",
+            "Forwarded",
             " X-Real-IP ",
             "True-Client-IP",
+            "X-Client-IP",
+            "X-Cluster-Client-IP",
         ] {
             assert!(direct.takes_away_header(name.as_bytes()), "{name}");
             assert!(via_cloudflare.takes_away_header(name.as_bytes()), "{name}");

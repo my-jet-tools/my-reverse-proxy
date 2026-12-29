@@ -5,8 +5,9 @@ use arc_swap::ArcSwap;
 use crate::{
     secure::{PrivateKeys, StoredGatewayConnection},
     tcp_gateway::{
-        client::{GatewaySigningKey, TcpGatewayClient, TcpGatewayClientParams},
+        client::{TcpGatewayClient, TcpGatewayClientParams},
         session::CompressionLevel,
+        GatewaySigningKey,
     },
 };
 
@@ -162,6 +163,7 @@ fn client_params(
             id: connection.private_key.clone(),
             keys: private_keys.clone(),
         },
+        server_public_key: connection.get_server_public_key()?,
         compression,
         allow_incoming_forward_connections: connection.allow_incoming_forward_connections,
         connect_timeout,
@@ -195,6 +197,7 @@ mod tests {
                 id: "key".to_string(),
                 keys: Arc::new(PrivateKeys::new()),
             },
+            server_public_key: None,
             compression: CompressionLevel::OFF,
             allow_incoming_forward_connections: false,
             connect_timeout: Duration::from_millis(100),

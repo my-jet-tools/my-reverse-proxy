@@ -43,8 +43,9 @@ where
         }
     }
 
-    /// Returns true if we successfully marked it as rented (was free before).
-    pub fn try_rent(&self) -> bool {
+    /// Returns true if we successfully marked it as rented (was free before). Called by
+    /// [`super::Rent`] alone, which gives it back.
+    pub(super) fn try_rent(&self) -> bool {
         self.rented
             .compare_exchange(
                 false,
@@ -55,7 +56,7 @@ where
             .is_ok()
     }
 
-    pub fn release_rent(&self) {
+    pub(super) fn release_rent(&self) {
         self.rented
             .store(false, std::sync::atomic::Ordering::Release);
     }

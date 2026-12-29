@@ -1,6 +1,8 @@
-use my_ssh::ssh_settings::OverSshConnectionSettings;
+use rust_extensions::remote_endpoint::Scheme;
 
-use crate::{configurations::*, settings::*, settings_compiled::SettingsCompiled};
+use crate::{
+    configurations::*, settings::*, settings_compiled::SettingsCompiled, types::AllowedHosts,
+};
 
 /// `endpoint_api_keys_auth`: `api_keys_auth` of the endpoint the location is of - or of its
 /// template: the location is guarded by it unless it names a set of its own, or `none`.
@@ -134,11 +136,21 @@ pub async fn compile_location_proxy_pass_to(
             ProxyPassToConfig::FilesPath(model)
         }
         LocationType::StaticContent => {
+            let status_code = location_settings.status_code.unwrap_or(200);
+
+            // Not a 1xx either: a client goes on waiting for the answer after one.
+            if !(200..=999).contains(&status_code) {
+                return Err(format!(
+                    "Endpoint '{listen_host}', location '{path}': status_code {status_code} is \
+                     not one an answer may have, it is from 200 to 999"
+                ));
+            }
+
             let body = location_settings.body.clone().unwrap_or_default();
 
             let body = get_static_content_body(body).await?;
             let model: StaticContentConfig = StaticContentConfig {
-                status_code: location_settings.status_code.unwrap_or(200),
+                status_code,
                 content_type: location_settings.content_type.clone(),
                 body,
             };
@@ -150,7 +162,8 @@ pub async fn compile_location_proxy_pass_to(
             DynamicProxyConfig {
                 request_timeout: resolved.request_timeout,
                 connect_timeout: resolved.connect_timeout,
-                allowed_hosts: location_settings.allowed_hosts.clone(),
+                allowed_hosts: AllowedHosts::new(location_settings.allowed_hosts.as_deref())
+                    .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?,
             }
             .into(),
         ),
@@ -173,21 +186,31 @@ pub async fn compile_location_proxy_pass_to(
         }
     }
 
+    if let Some(reason) = why_upstream_is_refused(&proxy_pass_to) {
+        return Err(format!(
+            "Endpoint '{listen_host}', location '{path}': proxy_pass_to '{proxy_pass_to}': {reason}"
+        ));
+    }
+
     let whitelisted_country =
         super::get_location_whitelisted_country(settings_model, location_settings)?;
 
-    let rate_limit = match location_settings.rate_limit.as_deref() {
-        Some(rate) => Some(std::sync::Arc::new(
-            crate::types::RateLimiter::parse(rate, location_settings.rate_limit_burst)
-                .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?,
-        )),
-        None => None,
-    };
+    let rate_limit = crate::types::RateLimiter::from_settings(
+        location_settings.rate_limit.as_deref(),
+        location_settings.rate_limit_burst,
+    )
+    .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?;
 
     // The keys of the upstream side of the location: its own alone.
     let network_keys = location_settings
         .get_network_keys()
         .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?;
+
+    if let Some(modify_http_headers) = location_settings.modify_http_headers.as_ref() {
+        modify_http_headers
+            .check_names()
+            .map_err(|err| format!("Endpoint '{listen_host}', location '{path}': {err}"))?;
+    }
 
     let mut result = ProxyPassLocationConfig::new(
         path,
@@ -224,6 +247,42 @@ fn unix_socket_upstream_is_refused(
     )
 }
 
+/// Why an upstream behind ssh or a gateway can not be the one its settings ask for, if it can not.
+///
+/// What goes to such an upstream goes as it is: there is no TLS inside of an ssh tunnel or a gateway
+/// connection. The settings which ask for it are refused - the requests would go in clear, and nothing
+/// would tell so.
+fn why_upstream_is_refused(proxy_pass_to: &ProxyPassToConfig) -> Option<&'static str> {
+    let (model, is_unix_socket) = match proxy_pass_to {
+        ProxyPassToConfig::Http1(model)
+        | ProxyPassToConfig::Http2(model)
+        | ProxyPassToConfig::McpHttp1(model)
+        | ProxyPassToConfig::McpHttp2(model) => (model, false),
+        #[cfg(unix)]
+        ProxyPassToConfig::UnixHttp1(model) | ProxyPassToConfig::UnixHttp2(model) => (model, true),
+        _ => return None,
+    };
+
+    let (remote_host, is_over_ssh) = match &model.remote_host {
+        MyReverseProxyRemoteEndpoint::Direct { .. } => return None,
+        MyReverseProxyRemoteEndpoint::OverSsh { remote_host, .. } => (remote_host, true),
+        MyReverseProxyRemoteEndpoint::Gateway { remote_host, .. } => (remote_host, false),
+    };
+
+    match upstream_scheme(remote_host) {
+        Scheme::Https | Scheme::Wss => Some(
+            "an upstream behind ssh: or gateway: is not connected to over TLS, the requests would \
+             go to it in clear. When that is meant, write http:// (or ws://)",
+        ),
+        Scheme::UnixSocket if is_over_ssh => Some(UNIX_SOCKET_OVER_SSH),
+        _ if is_unix_socket && is_over_ssh => Some(UNIX_SOCKET_OVER_SSH),
+        _ => None,
+    }
+}
+
+const UNIX_SOCKET_OVER_SSH: &str = "a unix socket is connected to on this host, or behind a \
+                                    gateway: - not over ssh:";
+
 /// Parses `proxy_pass_to` into the upstream model shared by every network
 /// location type. `location_type_name` only names the type in the error, `listen_host` and
 /// `path` the location.
@@ -253,6 +312,7 @@ async fn compile_model(
         request_timeout: resolved.request_timeout,
         connect_timeout: resolved.connect_timeout,
         pool_tuning: PoolTuning::from_resolved(resolved),
+        may_be_control_port: true,
     })
 }
 
@@ -290,13 +350,9 @@ async fn get_static_content_body(body: String) -> Result<Vec<u8>, String> {
                 return Ok(body.into_bytes());
             }
 
-            match OverSshConnectionSettings::try_parse(body.as_str()) {
-                Some(data_source) => {
-                    super::load_file(&data_source, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT)
-                        .await
-                }
-                None => Ok(body.into_bytes()),
-            }
+            let data_source = super::ssh::parse_over_ssh(body.as_str())?;
+
+            super::load_file(&data_source, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT).await
         }
         None => Ok(body.into_bytes()),
     }

@@ -111,9 +111,13 @@ many keys it has, from the files and from the urls, and whether it is used.
 - **401** with the `NOT_AUTHORIZED_PAGE` body. No `WWW-Authenticate` header. On an `http` / `https`
   endpoint the connection is closed after it.
 - The upstream is not contacted.
-- It is a **hard failure** of the client's address for the IP block-list: five within 15 seconds block
-  the address for 5 minutes. An address of `global_settings.ip_blocklist_white_list` is never counted.
+- A wrong key, or several keys, is a **hard failure** of the client for the IP block-list: five within
+  15 seconds block it for 5 minutes. No key at all is a soft one, thirty of which block: nothing is
+  guessed with it. An address of `global_settings.ip_blocklist_white_list` is never counted.
   `POST /api/IpBlocklist/Unblock` (control port) lifts a block.
+- A client which is blocked is answered **429** with a `Retry-After`, whatever key it comes with - through
+  a connection it already has, and through Cloudflare, where it is counted by its `CF-Connecting-IP`.
+  A new connection of it is closed as it is accepted.
 - A connection which gets through to an endpoint - a TLS handshake and a `Host` are all it takes -
   forgives the soft failures of its address, never the hard ones. Before, every new connection took
   the count back, and a client which tried one wrong key after another, each on a connection of its
@@ -137,7 +141,7 @@ locations:
       - x-api-key
 ```
 
-`modify_http_headers` of `endpoint_templates` is not applied - not there.
+It can stand in `modify_http_headers` of the endpoint, or of its template, as well.
 
 ## Changing the keys at runtime
 
@@ -186,7 +190,7 @@ No error and no log line contains a key.
 
 ## Files involved
 
-- `src/api_keys/` - checking a set, putting sets together, `request_has_api_key`, the block-list
+- `src/api_keys/` - checking a set, putting sets together, `check_api_key`, the block-list
   failure, and `ApiKeysStore`: the sets requests are checked against, swapped whole on a change.
 - `src/settings/settings.rs`, `end_point_settings.rs`, `location_settings.rs`,
   `endpoint_template_settings.rs` - `api_keys:` and `api_keys_auth:`.
@@ -200,3 +204,4 @@ No error and no log line contains a key.
 - `src/h1_proxy_server/authorize.rs` - the h1 check.
 - `src/http_proxy_pass/http_proxy_pass.rs` - the hyper check.
 - `src/app/ip_blocklist.rs` - hard failures are not forgiven by a connection which gets through.
+- `src/configurations/http_endpoint_info.rs` - `too_many_requests`: every request asks about its client.

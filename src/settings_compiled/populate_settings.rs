@@ -59,6 +59,16 @@ impl SettingsCompiled {
         Ok(result)
     }
 
+    /// What the settings file `content` compiles to, without the files it includes.
+    #[cfg(test)]
+    pub fn compile_for_tests(content: &str) -> Self {
+        let mut result = Self::default();
+        result
+            .populate(SettingsModel::parse_for_tests(content), Vec::new())
+            .unwrap();
+        result
+    }
+
     fn populate(
         &mut self,
         mut settings_model: SettingsModel,
@@ -195,10 +205,14 @@ impl SettingsCompiled {
         if let Some(ssh) = settings_model.ssh.take() {
             for (ssh_id, ssh_settings) in ssh {
                 let ssh_settings = SshConfigSettings {
-                    password: variables.apply_variables_protected_opt(ssh_settings.password)?,
+                    password: variables
+                        .apply_variables_protected_opt(ssh_settings.password)
+                        .map_err(|err| format!("ssh '{ssh_id}', password: {err}"))?,
                     private_key_file: variables
                         .apply_variables_opt(ssh_settings.private_key_file)?,
-                    passphrase: variables.apply_variables_protected_opt(ssh_settings.passphrase)?,
+                    passphrase: variables
+                        .apply_variables_protected_opt(ssh_settings.passphrase)
+                        .map_err(|err| format!("ssh '{ssh_id}', passphrase: {err}"))?,
                 };
 
                 self.ssh.insert(ssh_id, ssh_settings);
@@ -323,8 +337,21 @@ impl SettingsCompiled {
                     .map_err(|err| format!("global_settings.ip_blocklist_white_list: {err}"))?;
             }
 
+            let connection_settings = match itm.connection_settings {
+                Some(settings) => Some(ConnectionsSettings {
+                    buffer_size: settings.buffer_size,
+                    connect_to_remote_timeout: settings.connect_to_remote_timeout,
+                    session_key: variables
+                        .apply_variables_protected_opt(settings.session_key)
+                        .map_err(|err| {
+                            format!("global_settings.connection_settings.session_key: {err}")
+                        })?,
+                }),
+                None => None,
+            };
+
             let global_settings = GlobalSettings {
-                connection_settings: itm.connection_settings,
+                connection_settings,
                 all_http_endpoints: if let Some(itm) = itm.all_http_endpoints {
                     Some(AllHttpEndpointsGlobalSettings {
                         modify_http_headers: super::populate_modify_http_headers_settings(
@@ -338,6 +365,15 @@ impl SettingsCompiled {
                 show_error_description_on_error_page: itm.show_error_description_on_error_page,
                 http_control_port: itm.http_control_port,
                 http_control_ip: itm.http_control_ip,
+                http_control_hosts: match itm.http_control_hosts {
+                    Some(names) => Some(
+                        names
+                            .into_iter()
+                            .map(|name| variables.apply_variables(name))
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    None => None,
+                },
                 control_unix_socket: variables.apply_variables_opt(itm.control_unix_socket)?,
                 default_h2_livness_url: itm.default_h2_livness_url,
                 ip_blocklist_white_list: itm.ip_blocklist_white_list,
@@ -360,9 +396,11 @@ impl SettingsCompiled {
                 access_log_files: itm.access_log_files,
                 max_connections: itm.max_connections,
                 max_connections_per_ip: itm.max_connections_per_ip,
+                ssh_known_hosts: variables.apply_variables_opt(itm.ssh_known_hosts)?,
                 timeouts: itm.timeouts,
             };
 
+            global_settings.get_http_control_names()?;
             global_settings.get_control_unix_socket()?;
             global_settings.get_buffered_body_limits()?;
             global_settings.get_connection_settings()?;
@@ -370,6 +408,7 @@ impl SettingsCompiled {
             global_settings.get_max_request_body()?;
             global_settings.get_tls_min_version()?;
             global_settings.get_access_log()?;
+            global_settings.get_ssh_host_key_check()?;
 
             self.global_settings = Some(global_settings);
         }
@@ -384,14 +423,17 @@ impl SettingsCompiled {
     ) -> Result<(), String> {
         if let Some(g_auth) = settings_model.g_auth.take() {
             for (key, itm) in g_auth {
-                self.g_auth.insert(
-                    variables.apply_variables(key)?,
-                    GoogleAuthSettings {
-                        client_id: variables.apply_variables(itm.client_id)?,
-                        client_secret: variables.apply_variables_protected(itm.client_secret)?,
-                        whitelisted_domains: variables.apply_variables(itm.whitelisted_domains)?,
-                    },
-                );
+                let id = variables.apply_variables(key)?;
+
+                let settings = GoogleAuthSettings {
+                    client_id: variables.apply_variables(itm.client_id)?,
+                    client_secret: variables
+                        .apply_variables_protected(itm.client_secret)
+                        .map_err(|err| format!("g_auth '{id}', client_secret: {err}"))?,
+                    whitelisted_domains: variables.apply_variables(itm.whitelisted_domains)?,
+                };
+
+                self.g_auth.insert(id, settings);
             }
         }
 
@@ -405,20 +447,31 @@ impl SettingsCompiled {
     ) -> Result<(), String> {
         if let Some(oauth) = settings_model.oauth.take() {
             for (key, itm) in oauth {
-                self.oauth.insert(
-                    variables.apply_variables(key)?,
-                    OAuthSettings {
-                        client_id: variables.apply_variables(itm.client_id)?,
-                        client_secret: variables.apply_variables_protected(itm.client_secret)?,
-                        consent_password: variables
-                            .apply_variables_protected(itm.consent_password)?,
-                        public_url: variables.apply_variables_opt(itm.public_url)?,
-                        signing_key: variables.apply_variables_protected_opt(itm.signing_key)?,
-                        signing_key_file: variables.apply_variables_opt(itm.signing_key_file)?,
-                        access_token_ttl_sec: itm.access_token_ttl_sec,
-                        refresh_token_ttl_sec: itm.refresh_token_ttl_sec,
-                    },
-                );
+                let id = variables.apply_variables(key)?;
+                let wrong = |field: &str, err: String| format!("oauth '{id}', {field}: {err}");
+
+                let settings = OAuthSettings {
+                    // Not a secret, but as good as one here: a client has to know it.
+                    client_id: variables
+                        .apply_variables_protected(itm.client_id.into())
+                        .map_err(|err| wrong("client_id", err))?
+                        .into_string(),
+                    client_secret: variables
+                        .apply_variables_protected(itm.client_secret)
+                        .map_err(|err| wrong("client_secret", err))?,
+                    consent_password: variables
+                        .apply_variables_protected(itm.consent_password)
+                        .map_err(|err| wrong("consent_password", err))?,
+                    public_url: variables.apply_variables_opt(itm.public_url)?,
+                    signing_key: variables
+                        .apply_variables_protected_opt(itm.signing_key)
+                        .map_err(|err| wrong("signing_key", err))?,
+                    signing_key_file: variables.apply_variables_opt(itm.signing_key_file)?,
+                    access_token_ttl_sec: itm.access_token_ttl_sec,
+                    refresh_token_ttl_sec: itm.refresh_token_ttl_sec,
+                };
+
+                self.oauth.insert(id, settings);
             }
         }
 
@@ -528,6 +581,8 @@ impl SettingsCompiled {
                 port: itm.port,
                 allowed_ip: itm.allowed_ip.clone(),
                 authorized_keys,
+                ssh_credentials: variables.apply_variables_opt(itm.ssh_credentials)?,
+                private_key: variables.apply_variables_opt(itm.private_key)?,
                 debug: itm.debug,
             });
         }
@@ -548,11 +603,15 @@ impl SettingsCompiled {
                         remote_host: variables.apply_variables(itm.remote_host)?,
                         ssh_credentials: variables.apply_variables_opt(itm.ssh_credentials)?,
                         private_key: variables.apply_variables_opt(itm.private_key)?,
+                        server_public_key: variables.apply_variables_opt(itm.server_public_key)?,
                         compress: itm.compress,
                         debug: itm.debug,
                         allow_incoming_forward_connections: itm.allow_incoming_forward_connections,
                         connect_timeout: itm.connect_timeout,
-                        sync_ssl_certificates: itm.sync_ssl_certificates,
+                        sync_ssl_certificates: super::populate_vec_of_string_opt(
+                            itm.sync_ssl_certificates,
+                            variables,
+                        )?,
                     },
                 );
             }
@@ -761,7 +820,7 @@ fn compile_locations(
             trace_payload: location.trace_payload,
             api_keys_auth: variables.apply_variables_opt(location.api_keys_auth)?,
             auth_header: None,
-            allowed_hosts: location.allowed_hosts,
+            allowed_hosts: super::populate_vec_of_string_opt(location.allowed_hosts, variables)?,
             strip_path: location.strip_path,
             rate_limit: variables.apply_variables_opt(location.rate_limit)?,
             rate_limit_burst: location.rate_limit_burst,
@@ -1036,6 +1095,71 @@ mod tests {
             let err = compile_files(name, main, &[]).unwrap_err();
             assert!(err.contains("api_keys"), "{main}: {err}");
         }
+    }
+
+    /// Left in, the text of the placeholder - the one of the documentation, may be - would be the
+    /// secret. The settings say which one it is, and nothing of what is in it.
+    #[test]
+    fn a_secret_which_is_still_a_placeholder_refuses_the_settings() {
+        let oauth = |client_id: &str, client_secret: &str, consent_password: &str, more: &str| {
+            format!(
+                "oauth:\n  claude:\n    client_id: {client_id}\n    client_secret: {client_secret}\n    consent_password: {consent_password}\n{more}"
+            )
+        };
+
+        for (main, place) in [
+            (oauth("${ID}", "b", "c", ""), "oauth 'claude', client_id"),
+            (
+                oauth("a", "b-${SECRET}", "c", ""),
+                "oauth 'claude', client_secret",
+            ),
+            (
+                oauth("a", "b", "${PASSWORD}", ""),
+                "oauth 'claude', consent_password",
+            ),
+            (
+                oauth("a", "b", "c", "    signing_key: ${KEY}\n"),
+                "oauth 'claude', signing_key",
+            ),
+            (
+                "g_auth:\n  google:\n    client_id: a\n    client_secret: ${SECRET}\n    whitelisted_domains: example.com\n".to_string(),
+                "g_auth 'google', client_secret",
+            ),
+            (
+                "ssh:\n  root@10.0.0.1:\n    password: ${PASSWORD}\n".to_string(),
+                "ssh 'root@10.0.0.1', password",
+            ),
+            (
+                "ssh:\n  root@10.0.0.1:\n    passphrase: ${PASSPHRASE}\n".to_string(),
+                "ssh 'root@10.0.0.1', passphrase",
+            ),
+            (
+                "global_settings:\n  connection_settings:\n    session_key: ${SESSION_KEY}\n"
+                    .to_string(),
+                "global_settings.connection_settings.session_key",
+            ),
+        ] {
+            let err = compile_files("placeholder-in-a-secret", &main, &[]).unwrap_err();
+            assert!(err.starts_with(&format!("{place}: ")), "{main}: {err}");
+            assert!(!err.contains("b-"), "{main}: {err}");
+        }
+
+        let compiled = compile_files(
+            "variables-in-secrets",
+            &format!(
+                "variables:\n  secret: a-value\nglobal_settings:\n  connection_settings:\n    session_key: ${{secret}}\n{}",
+                oauth("${secret}", "${secret}", "${secret}", "    signing_key: ${secret}\n")
+            ),
+            &[],
+        )
+        .unwrap();
+
+        let oauth = &compiled.oauth["claude"];
+        assert_eq!(oauth.client_id, "a-value");
+        assert_eq!(oauth.client_secret, "a-value");
+        assert_eq!(oauth.consent_password, "a-value");
+        assert_eq!(oauth.signing_key.as_ref().unwrap(), &"a-value");
+        assert_eq!(compiled.get_session_key().unwrap(), &"a-value");
     }
 
     /// A location with `auth_header` left in would be open to everybody without a word.

@@ -27,7 +27,7 @@ pub async fn compile_http_configuration(
         crate::scripts::get_endpoint_users_list(settings_model, host_settings).await?;
 
     let modify_endpoints_headers =
-        crate::scripts::get_endpoint_modify_headers(settings_model, host_settings);
+        crate::scripts::get_endpoint_modify_headers(settings_model, host_settings)?;
 
     let (g_auth, ssl_cert_id, client_cert_ca) = if http_type.is_https_or_mcp() {
         let ssl_cert_id = super::make_sure_ssl_cert_exists(settings_model, host_settings).await?;
@@ -89,6 +89,14 @@ pub async fn compile_http_configuration(
         ));
     }
 
+    if matches!(http_type, ListenHttpEndpointType::Mcp) {
+        super::refuse_settings_of_requests(
+            host_endpoint.as_str(),
+            http_type.as_str(),
+            host_settings,
+        )?;
+    }
+
     // Timeout cascade: HardCode < Global < Endpoint < Location.
     // Build the global→endpoint layer once, then layer each location on top.
     let global_timeouts = settings_model.get_global_timeouts();
@@ -137,6 +145,18 @@ pub async fn compile_http_configuration(
             endpoint_api_keys_auth,
         )
         .await?;
+
+        // A location with such a path is a location of no request: its rules are of nobody, and
+        // the requests it was written for go to another one. A `type: mcp` endpoint looks for no
+        // location by the path.
+        if !matches!(http_type, ListenHttpEndpointType::Mcp) {
+            if let Some(reason) = crate::types::why_no_request_has_path(&proxy_pass_to.path) {
+                return Err(format!(
+                    "Endpoint '{}', location '{}': no request gets to it - {}",
+                    listen_host, proxy_pass_to.path, reason
+                ));
+            }
+        }
 
         // MCP never goes through a gateway - not as an mcp location, not as a 'type: mcp'
         // endpoint: such a configuration is refused rather than half supported.
@@ -228,6 +248,13 @@ pub async fn compile_http_configuration(
         }
     }
 
+    if matches!(http_type, ListenHttpEndpointType::Mcp) && locations.is_empty() {
+        return Err(format!(
+            "Endpoint '{listen_host}' is 'type: mcp', a bridge to the upstream of its location, and \
+             it has no location"
+        ));
+    }
+
     let mcp_settings = crate::configurations::McpEndpointSettings::new(
         mcp_resolved.read_timeout,
         mcp_resolved.write_timeout,
@@ -254,13 +281,11 @@ pub async fn compile_http_configuration(
     )
     .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
 
-    let rate_limit = match host_settings.endpoint.rate_limit.as_deref() {
-        Some(rate) => Some(Arc::new(
-            crate::types::RateLimiter::parse(rate, host_settings.endpoint.rate_limit_burst)
-                .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?,
-        )),
-        None => None,
-    };
+    let rate_limit = crate::types::RateLimiter::from_settings(
+        host_settings.endpoint.rate_limit.as_deref(),
+        host_settings.endpoint.rate_limit_burst,
+    )
+    .map_err(|err| format!("Endpoint '{}': {err}", host_endpoint.as_str()))?;
 
     let buffered_body_limits = settings_model
         .get_buffered_body_limits(host_settings.endpoint.max_buffered_request_body.as_deref())
@@ -341,7 +366,7 @@ fn sends_to_a_unix_socket(proxy_pass_to: &crate::configurations::ProxyPassToConf
     match &model.remote_host {
         MyReverseProxyRemoteEndpoint::Direct { remote_host } => matches!(
             crate::configurations::upstream_scheme(remote_host),
-            Some(rust_extensions::remote_endpoint::Scheme::UnixSocket)
+            rust_extensions::remote_endpoint::Scheme::UnixSocket
         ),
         _ => false,
     }
@@ -540,6 +565,83 @@ mod tests {
         compile("http2", "http2").await.unwrap();
     }
 
+    /// The rules of a location no request gets to are of nobody. A byte bridge looks for no
+    /// location by a path.
+    #[tokio::test]
+    async fn a_location_no_request_gets_to_is_refused() {
+        for path in ["api/", "/a/../b", "/search?type=x"] {
+            let location = format!("- path: {path}\n  proxy_pass_to: 'http://127.0.0.1:8000'\n");
+
+            for endpoint_type in ["http", "http2"] {
+                let Err(err) = compile_locations(endpoint_type, &location).await else {
+                    panic!("{endpoint_type}: {path} is accepted");
+                };
+                assert!(
+                    err.contains(&format!("location '{path}': no request gets to it")),
+                    "{err}"
+                );
+            }
+
+            compile_locations("mcp", &location).await.unwrap();
+        }
+    }
+
+    /// A byte bridge sees no requests to count, and must not pass for an endpoint which does.
+    #[tokio::test]
+    async fn rate_limit_of_a_byte_bridge_is_refused() {
+        let location = "- proxy_pass_to: 'http://127.0.0.1:8000'\n  rate_limit: 10/s\n";
+
+        let Err(err) = compile_locations("mcp", location).await else {
+            panic!("rate_limit of an mcp endpoint is accepted");
+        };
+        assert!(
+            err.contains("'type: mcp'") && err.contains("'rate_limit'"),
+            "{err}"
+        );
+
+        compile_locations("http", location).await.unwrap();
+    }
+
+    /// `modify_http_headers` of the template goes together with the endpoint's own, and gives way
+    /// to it where both add the same header.
+    #[tokio::test]
+    async fn the_headers_of_a_template_are_applied() {
+        let mut settings = SettingsCompiled::default();
+        settings.endpoint_templates.insert(
+            "guarded".to_string(),
+            my_settings_reader::serde_yaml::from_str(
+                "modify_http_headers:\n  add:\n    response:\n    - {name: x-one, value: template}\n    - {name: x-two, value: template}\n  remove:\n    request: [x-secret]\n",
+            )
+            .unwrap(),
+        );
+
+        let host_settings: HostSettings = my_settings_reader::serde_yaml::from_str(
+            "endpoint:\n  type: http\n  template_id: guarded\n  modify_http_headers:\n    add:\n      response:\n      - {name: x-two, value: endpoint}\nlocations:\n- proxy_pass_to: http://127.0.0.1:8000\n",
+        )
+        .unwrap();
+
+        let endpoint_info = compile_http_configuration(
+            &settings,
+            EndpointHttpHostString::new("localhost:8000".to_string()).unwrap(),
+            &host_settings,
+            ListenHttpEndpointType::Http1,
+        )
+        .await
+        .unwrap();
+
+        let mut added: Vec<(&str, &str)> = endpoint_info
+            .modify_response_headers
+            .iter_add()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        added.sort();
+
+        assert_eq!(added, [("x-one", "template"), ("x-two", "endpoint")]);
+        assert!(endpoint_info
+            .modify_request_headers
+            .has_to_be_removed("X-Secret"));
+    }
+
     /// The h1 pipeline sends to an h2 upstream, so an `mcp-h2` location is served under an
     /// `http` endpoint. A `type: mcp` endpoint relays bytes and can not serve one.
     #[tokio::test]
@@ -711,6 +813,101 @@ mod tests {
                 err.contains(crate::consts::UNIX_SOCKETS_NOT_SUPPORTED),
                 "{proxy_pass_to}: {err}"
             );
+        }
+    }
+
+    /// Every connection goes to the location of a byte bridge.
+    /// What goes to an upstream behind ssh or a gateway goes as it is. One of `https://` would get its
+    /// requests in clear, and nothing would tell so.
+    #[tokio::test]
+    async fn an_upstream_over_tls_behind_ssh_or_a_gateway_is_refused() {
+        for (location_type, proxy_pass_to) in [
+            ("http", "ssh:user@127.0.0.1:22->https://127.0.0.1:8000"),
+            ("http", "ssh:user@127.0.0.1:22->wss://127.0.0.1:8000"),
+            ("http2", "ssh:user@127.0.0.1:22->https://127.0.0.1:8000"),
+            ("mcp", "ssh:user@127.0.0.1:22->https://127.0.0.1:8000/mcp"),
+            ("http", "gateway:gw->https://127.0.0.1:8000"),
+            ("http2", "gateway:gw->https://127.0.0.1:8000"),
+        ] {
+            let err = refusal_of(location_type, proxy_pass_to).await;
+            assert!(err.contains(proxy_pass_to), "{err}");
+            assert!(err.contains("in clear"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_behind_ssh_is_refused() {
+        for (location_type, proxy_pass_to) in [
+            ("unix+http", "ssh:user@127.0.0.1:22->/var/run/app.sock"),
+            ("unix+http2", "ssh:user@127.0.0.1:22->/var/run/app.sock"),
+            ("unix+http", "ssh:user@127.0.0.1:22->http://127.0.0.1:8000"),
+            (
+                "http",
+                "ssh:user@127.0.0.1:22->unix+http:///var/run/app.sock",
+            ),
+            ("mcp", "ssh:user@127.0.0.1:22->/var/run/app.sock"),
+        ] {
+            let err = refusal_of(location_type, proxy_pass_to).await;
+            assert!(err.contains("a unix socket"), "{proxy_pass_to}: {err}");
+        }
+    }
+
+    /// An ssh host which is not one used to take the start of the proxy down with it.
+    #[tokio::test]
+    async fn an_ssh_host_written_wrong_is_refused() {
+        for proxy_pass_to in [
+            "ssh:127.0.0.1:22->http://127.0.0.1:8000",
+            "ssh:user@127.0.0.1:port->http://127.0.0.1:8000",
+        ] {
+            let err = refusal_of("http", proxy_pass_to).await;
+            assert!(err.contains("ssh:user@host"), "{proxy_pass_to}: {err}");
+        }
+    }
+
+    /// Why an `http` endpoint with one location, of this type and to this upstream, is not taken.
+    async fn refusal_of(location_type: &str, proxy_pass_to: &str) -> String {
+        let location =
+            format!("- path: /\n  type: {location_type}\n  proxy_pass_to: '{proxy_pass_to}'\n");
+
+        match compile_locations("http", &location).await {
+            Ok(_) => panic!("{location_type} to {proxy_pass_to} is taken"),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_byte_bridge_without_a_location_is_refused() {
+        let Err(err) = compile_locations("mcp", "  []\n").await else {
+            panic!("accepted");
+        };
+
+        assert!(err.contains("it has no location"), "{err}");
+
+        compile_locations("http", "  []\n").await.unwrap();
+    }
+
+    /// The answer of a `static` location has the status code as it is written.
+    #[tokio::test]
+    async fn a_status_code_no_answer_has_is_refused() {
+        let location = |status_code: u16| {
+            format!(
+                "- path: /\n  type: static\n  status_code: {status_code}\n  body: <p>hello</p>\n"
+            )
+        };
+
+        for status_code in [200, 204, 404, 599] {
+            compile_locations("http", &location(status_code))
+                .await
+                .unwrap();
+        }
+
+        for status_code in [0, 99, 100, 101, 1000] {
+            let Err(err) = compile_locations("http", &location(status_code)).await else {
+                panic!("accepted: {status_code}");
+            };
+
+            assert!(err.contains("location '/'"), "{err}");
+            assert!(err.contains(&format!("status_code {status_code}")), "{err}");
         }
     }
 

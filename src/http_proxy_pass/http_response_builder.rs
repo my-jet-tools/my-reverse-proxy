@@ -1,6 +1,6 @@
 use hyper::{
     header::{self, HeaderName, HeaderValue},
-    HeaderMap,
+    HeaderMap, StatusCode,
 };
 
 use crate::{
@@ -9,6 +9,34 @@ use crate::{
 };
 
 use super::{HttpProxyPass, HttpProxyPassIdentity, HttpProxyPassInner, LocationIndex};
+
+/// Takes away what the upstream says of its own connection: hyper says what there is to say of the
+/// one to the client, whose request came over `client_version`. A `101` is left as it is: it is the
+/// proxy's own answer to a websocket handshake.
+pub fn take_away_connection_headers(
+    client_version: hyper::Version,
+    status: StatusCode,
+    headers: &mut HeaderMap<HeaderValue>,
+) {
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
+
+    crate::h1_utils::take_away_connection_headers(headers);
+
+    // Keyed on the request's wire version, not the endpoint's configured
+    // listen type — they differ on coalesced connections (RFC 7540 §9.1.1).
+    let client_is_http1 = super::client_is_http1(client_version);
+
+    if !client_is_http1 {
+        headers.remove(header::TRANSFER_ENCODING);
+    }
+
+    // A `426` names the protocol it wants with `Upgrade` (RFC 9110 §15.5.22).
+    if !client_is_http1 || status != StatusCode::UPGRADE_REQUIRED {
+        headers.remove(header::UPGRADE);
+    }
+}
 
 /// `identity`: who the request is of - what `${CLIENT_CERT_CN}` gives.
 pub fn modify_resp_headers(
@@ -21,19 +49,6 @@ pub fn modify_resp_headers(
     client_ip: &ConnectionIp,
 ) {
     let proxy_pass_location = inner.locations.find(location_index);
-
-    if let Some(dest_http1) = proxy_pass_location.is_http1() {
-        // Keyed on the request's wire version, not the endpoint's configured
-        // listen type — they differ on coalesced connections (RFC 7540 §9.1.1).
-        if dest_http1 && !super::client_is_http1(req_parts.version) {
-            headers.remove(header::TRANSFER_ENCODING);
-            headers.remove(header::CONNECTION);
-            headers.remove(header::UPGRADE);
-            headers.remove("keep-alive");
-            headers.remove("proxy-connection");
-            headers.remove("connection");
-        }
-    }
 
     modify_headers(
         inner,
@@ -77,13 +92,19 @@ fn modify_headers(
     }
 
     for (header, value) in headers_settings.iter_add() {
-        headers.insert(
-            HeaderName::from_bytes(header.as_bytes()).unwrap(),
-            inner
-                .populate_value(value, req_host_port, identity, client_ip)
-                .as_str()
-                .parse()
-                .unwrap(),
-        );
+        // The one of the upstream goes in any case, and one with nothing in it is not written - as
+        // on the h1 pipeline.
+        headers.remove(header.as_str());
+
+        let value = inner.populate_value(value, req_host_port, identity, client_ip);
+        if value.as_str().is_empty() {
+            continue;
+        }
+        let value = crate::h1_utils::header_value_of(value.as_str());
+
+        // Always one: settings with another do not load.
+        if let Ok(name) = HeaderName::from_bytes(header.as_bytes()) {
+            headers.insert(name, value);
+        }
     }
 }

@@ -46,7 +46,7 @@ impl RequestExecutor for StaticContentExecutor {
         Ok(RequestExecutorResult {
             status_code: self.config.status_code,
             content_type: self.config.content_type.clone().map(WebContentType::Raw),
-            body: self.config.body.clone(),
+            body: self.config.body.clone().into(),
         })
     }
 }

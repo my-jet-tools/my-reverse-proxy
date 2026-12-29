@@ -3,7 +3,7 @@
 //! same key. They count besides the files of `gateway_server.authorized_keys`, from the next
 //! handshake on. See docs/secure-parameters.md.
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 mod set_gateway_authorized_key_action;
 pub use set_gateway_authorized_key_action::*;

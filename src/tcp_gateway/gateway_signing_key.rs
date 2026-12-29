@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 
-/// Where a gateway client takes the key it signs its handshake with.
+/// Where an end of a gateway takes the key it proves who it is with, in its part of the handshake.
 #[derive(Clone)]
 pub enum GatewaySigningKey {
-    /// The key itself: read at startup from the file of the `ssh:` entry `ssh_credentials` of the
-    /// client names.
+    /// The key itself: read at startup from the file of the `ssh:` entry `ssh_credentials` names.
     Key(Arc<SigningKey>),
-    /// A private key of the proxy's secure store, by its id - `private_key:` of the client. It is
-    /// taken at every connect: a key installed, or replaced, over the encrypted API is used by the
-    /// next connect, and while the store does not have it the client does not connect.
+    /// A private key of the proxy's secure store, by its id - `private_key:`. It is taken at every
+    /// handshake: a key installed, or replaced, over the encrypted API is used by the next one.
+    /// While the store does not have it, a client does not connect, and a server goes on without a
+    /// key.
     Stored {
         id: String,
         keys: Arc<crate::secure::PrivateKeys>,
@@ -18,7 +18,7 @@ pub enum GatewaySigningKey {
 }
 
 impl GatewaySigningKey {
-    /// The key to sign this connect's handshake with - `None` while the store does not have it.
+    /// The key to sign this handshake with - `None` while the store does not have it.
     pub fn resolve(&self) -> Option<Arc<SigningKey>> {
         match self {
             Self::Key(key) => Some(key.clone()),
@@ -26,7 +26,7 @@ impl GatewaySigningKey {
         }
     }
 
-    /// What the log says the client waits for, when [`Self::resolve`] gives nothing.
+    /// What the log says the end waits for, when [`Self::resolve`] gives nothing.
     pub fn describe_missing(&self) -> String {
         match self {
             Self::Key(_) => "its private key".to_string(),

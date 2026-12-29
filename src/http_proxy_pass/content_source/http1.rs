@@ -3,6 +3,7 @@ use my_http_client::http1::*;
 use crate::{
     http_client_connectors::HttpConnector,
     http_proxy_pass::ProxyPassError,
+    types::LoggedUri,
     upstream_h1_pool::{ConnectorFactory, PoolDesc, PoolParams},
 };
 
@@ -50,7 +51,9 @@ impl Http1ContentSource {
             if self.is_mcp {
                 println!(
                     "MCP upstream UNAVAILABLE (no connection): {} {} -> [{}]",
-                    method, uri, self.pool_desc.id_string
+                    method,
+                    LoggedUri(&uri),
+                    self.pool_desc.id_string
                 );
             }
             ProxyPassError::UpstreamUnavailable
@@ -59,7 +62,9 @@ impl Http1ContentSource {
         if self.is_mcp {
             println!(
                 "MCP upstream reached, sending: {} {} -> [{}]",
-                method, uri, self.pool_desc.id_string
+                method,
+                LoggedUri(&uri),
+                self.pool_desc.id_string
             );
         }
 
@@ -71,7 +76,10 @@ impl Http1ContentSource {
                 if self.is_mcp {
                     println!(
                         "MCP upstream request FAILED: {} {} -> [{}]: {:?}",
-                        method, uri, self.pool_desc.id_string, err
+                        method,
+                        LoggedUri(&uri),
+                        self.pool_desc.id_string,
+                        err
                     );
                 }
                 return Err(err.into());
@@ -84,7 +92,7 @@ impl Http1ContentSource {
                     println!(
                         "MCP upstream OK: {} {} -> [{}] status {}",
                         method,
-                        uri,
+                        LoggedUri(&uri),
                         self.pool_desc.id_string,
                         response.status()
                     );
@@ -104,7 +112,9 @@ impl Http1ContentSource {
                 if self.is_mcp {
                     println!(
                         "MCP upstream WS-UPGRADE: {} {} -> [{}]",
-                        method, uri, self.pool_desc.id_string
+                        method,
+                        LoggedUri(&uri),
+                        self.pool_desc.id_string
                     );
                 }
                 Ok(HttpResponse::WebSocketUpgrade {

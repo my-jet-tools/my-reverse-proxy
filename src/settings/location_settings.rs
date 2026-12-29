@@ -69,6 +69,7 @@ impl LocationType {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LocationSettings {
     pub path: Option<String>,
     pub proxy_pass_to: Option<String>,

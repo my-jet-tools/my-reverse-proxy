@@ -23,11 +23,17 @@ pub struct HttpConnectionInfo {
     /// The peer of the connection - what it was accepted from.
     pub peer_ip: ConnectionIp,
     pub endpoint_info: Option<Arc<HttpEndpointInfo>>,
+    /// The name of the endpoint the TLS handshake was for: a request without a `Host` is of it.
+    /// `None`: the endpoint has no name, or there was no handshake.
+    accepted_server_name: Option<String>,
     pub listen_config: Arc<HttpListenPortConfiguration>,
     /// `AppConfiguration::generation` at the moment `listen_config` was taken.
     config_generation: u64,
     /// The requests read off the connection so far: see `max_requests_per_connection`.
     pub requests: u32,
+    /// The connection is closed once the request being served is answered: the answer of the
+    /// upstream says so to the client. Set for every request that goes upstream.
+    pub closes_after_answer: bool,
     /// The line of the access log of the request being served, until its answer takes it
     /// (`ResponseSlot::access`). `None` while the log is off.
     pub access: Option<crate::access_log::AccessRecord>,
@@ -49,10 +55,15 @@ impl HttpConnectionInfo {
             cloudflare_edge: None,
             peer_ip: connection_ip,
             cn_user_name,
+            accepted_server_name: endpoint_info
+                .as_ref()
+                .and_then(|endpoint| endpoint.host_endpoint.get_server_name())
+                .map(str::to_string),
             endpoint_info,
             listen_config,
             config_generation: crate::app::APP_CTX.current_configuration.generation(),
             requests: 0,
+            closes_after_answer: false,
             access: None,
             cors_origin: None,
         }
@@ -68,6 +79,11 @@ impl HttpConnectionInfo {
     pub fn set_request_client(&mut self, client: crate::cloudflare::RequestClient) {
         self.connection_ip = client.ip;
         self.cloudflare_edge = client.cloudflare_edge;
+    }
+
+    /// The endpoint name a request goes by when it has no `Host`.
+    pub fn accepted_server_name(&self) -> Option<&str> {
+        self.accepted_server_name.as_deref()
     }
 
     /// A keep-alive connection keeps serving the port configuration it was

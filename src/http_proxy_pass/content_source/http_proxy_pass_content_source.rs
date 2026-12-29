@@ -86,7 +86,7 @@ impl HttpProxyPassContentSource {
                 println!(
                     "DROP location hit: {} {} (Host: {:?}) -> connection dropped",
                     req.method(),
-                    req.uri(),
+                    crate::types::LoggedUri(req.uri()),
                     req.headers()
                         .get(hyper::header::HOST)
                         .and_then(|v| v.to_str().ok())

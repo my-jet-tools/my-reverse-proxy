@@ -19,6 +19,23 @@ use super::{HyperRequest, HyperRequestBody};
 /// gets dropped to let the next request reconnect.
 const MAX_CONSECUTIVE_TIMEOUTS: usize = 3;
 
+/// Why the stream of a request was reset - when that is all that happened: by the upstream, or by
+/// this side because the request body broke. `None`: the error is of the connection - it is
+/// closed, is closing (GOAWAY), or its bytes make no sense.
+pub(crate) fn stream_reset_reason(err: &hyper::Error) -> Option<h2::Reason> {
+    let mut source = std::error::Error::source(err);
+
+    while let Some(err) = source {
+        if let Some(err) = err.downcast_ref::<h2::Error>() {
+            return if err.is_reset() { err.reason() } else { None };
+        }
+
+        source = err.source();
+    }
+
+    None
+}
+
 pub enum MyHttp2ConnectionState {
     Disconnected,
 
@@ -121,7 +138,12 @@ impl MyHttp2ClientInner {
                 Ok(my_http_client::utils::from_incoming_body(response))
             }
             Err(err) => {
-                self.disconnect(current_connection_id).await;
+                // What becomes of one stream is not of the connection: the other requests on it
+                // go on, and the next ones as well.
+                if stream_reset_reason(&err).is_none() {
+                    self.disconnect(current_connection_id).await;
+                }
+
                 Err(SendHyperPayloadError::HyperError { connected, err })
             }
         }

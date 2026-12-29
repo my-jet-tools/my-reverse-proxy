@@ -1,7 +1,4 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 
 use my_http_client::{
@@ -10,16 +7,15 @@ use my_http_client::{
 };
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 
-use super::{H1Entry, DISPOSABLE_COUNTER};
+use super::{DisposableSlot, H1Entry, Rent, RequestInFlight};
 
 /// h1 client handle returned by `H1Pool::get_connection` / `create_ws_connection`.
 ///
-/// - **Reusable** — the client lives in the pool. Drop releases the rent flag
+/// - **Reusable** — the client lives in the pool. Drop gives the [`Rent`] back
 ///   so the next request can pick this entry. `do_request` updates the entry's
 ///   `last_success` / `dead` based on result.
-/// - **Disposable** — overflow client (or Phase 0 race-lost). Drop decrements
-///   both the global `DISPOSABLE_COUNTER` and the owning pool's per-upstream
-///   `live_disposables`. Underlying TCP closes when Arc dies.
+/// - **Disposable** — overflow client (or Phase 0 race-lost). Drop gives its
+///   [`DisposableSlot`] back. Underlying TCP closes when Arc dies.
 /// - **Ws** — fresh client created for a WebSocket session. Drop is a no-op;
 ///   the WS-upgraded TCP keeps the Arc alive until the session closes.
 pub enum H1ClientHandle<TStream, TConnector>
@@ -29,12 +25,11 @@ where
 {
     Reusable {
         client: Arc<MyHttpClient<TStream, TConnector>>,
-        entry: Arc<H1Entry<TStream, TConnector>>,
+        rent: Rent<TStream, TConnector>,
     },
     Disposable {
         client: Arc<MyHttpClient<TStream, TConnector>>,
-        /// The owning pool's per-upstream live-disposable counter; dec'd on Drop.
-        live_disposables: Arc<AtomicUsize>,
+        _slot: DisposableSlot,
     },
     Ws {
         client: Arc<MyHttpClient<TStream, TConnector>>,
@@ -46,20 +41,21 @@ where
     TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
     TConnector: MyHttpClientConnector<TStream> + Send + Sync + 'static,
 {
-    pub(super) fn reusable(
-        client: Arc<MyHttpClient<TStream, TConnector>>,
-        entry: Arc<H1Entry<TStream, TConnector>>,
-    ) -> Self {
-        Self::Reusable { client, entry }
+    /// The client the rented entry has now.
+    pub(super) fn reusable(rent: Rent<TStream, TConnector>) -> Self {
+        Self::Reusable {
+            client: rent.entry().client.load_full(),
+            rent,
+        }
     }
 
     pub(super) fn disposable(
         client: Arc<MyHttpClient<TStream, TConnector>>,
-        live_disposables: Arc<AtomicUsize>,
+        slot: DisposableSlot,
     ) -> Self {
         Self::Disposable {
             client,
-            live_disposables,
+            _slot: slot,
         }
     }
 
@@ -75,12 +71,21 @@ where
         }
     }
 
+    /// The entry of a pooled connection. The other ones are never reused, so nothing is kept of
+    /// what becomes of them.
+    fn entry(&self) -> Option<&H1Entry<TStream, TConnector>> {
+        match self {
+            Self::Reusable { rent, .. } => Some(rent.entry()),
+            Self::Disposable { .. } | Self::Ws { .. } => None,
+        }
+    }
+
     /// The response body was dropped before its end: the connection is still in the middle of
     /// that response and can take no other request - it would queue behind a body which may never
     /// end. A pooled entry goes dead, so the next rent, or the supervisor, connects it anew; the
     /// other clients are never reused anyway.
     pub fn abandon(&self) {
-        if let Self::Reusable { entry, .. } = self {
+        if let Some(entry) = self.entry() {
             entry.dead.store(true, Ordering::Relaxed);
         }
     }
@@ -90,32 +95,16 @@ where
         req: &MyHttpRequest,
         request_timeout: Duration,
     ) -> Result<MyHttpResponse<TStream>, MyHttpClientError> {
-        let result = self.client().do_request(req, request_timeout).await;
-        if let Self::Reusable { entry, .. } = self {
-            match &result {
-                Ok(_) => entry.last_success.update(DateTimeAsMicroseconds::now()),
-                Err(_) => entry.dead.store(true, Ordering::Relaxed),
-            }
-        }
-        result
-    }
-}
+        let Some(entry) = self.entry() else {
+            return self.client().do_request(req, request_timeout).await;
+        };
 
-impl<TStream, TConnector> Drop for H1ClientHandle<TStream, TConnector>
-where
-    TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-    TConnector: MyHttpClientConnector<TStream> + Send + Sync + 'static,
-{
-    fn drop(&mut self) {
-        match self {
-            Self::Reusable { entry, .. } => entry.release_rent(),
-            Self::Disposable {
-                live_disposables, ..
-            } => {
-                DISPOSABLE_COUNTER.fetch_sub(1, Ordering::Relaxed);
-                live_disposables.fetch_sub(1, Ordering::Relaxed);
-            }
-            Self::Ws { .. } => {}
-        }
+        let in_flight = RequestInFlight::new(&entry.dead);
+        let response = self.client().do_request(req, request_timeout).await?;
+        in_flight.answered();
+
+        entry.last_success.update(DateTimeAsMicroseconds::now());
+
+        Ok(response)
     }
 }

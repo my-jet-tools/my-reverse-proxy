@@ -221,21 +221,24 @@ impl HttpEndpointInfo {
         }
     }
 
-    /// `rate_limit` of the endpoint, then of `location`, for a request of `client`: `Some` - it is
-    /// over one of them, and may come again in so many seconds (`Retry-After`). A client of a
-    /// unix socket has no address, and is not limited.
-    pub fn rate_limit_refusal(
-        &self,
-        location: &ProxyPassLocationConfig,
-        client: &crate::types::ConnectionIp,
-    ) -> Option<u64> {
-        let ip = client.get_ip_addr()?;
+    /// Whether `client` has made too many requests for this one to be looked at: `Some` - it is,
+    /// and it may come again in so many seconds (`Retry-After`). It is on the IP block-list - for
+    /// the wrong keys and passwords it has tried, or for its garbage - or over `rate_limit` of the
+    /// endpoint. A client of a unix socket has no address, and is held to neither.
+    ///
+    /// Every pipeline asks this for every request, before anything of the endpoint answers it: a
+    /// block is about the connections the client already has as well, and behind Cloudflare a
+    /// client has none of its own.
+    pub fn too_many_requests(&self, client: &crate::types::ConnectionIp) -> Option<u64> {
+        let blocked_for = crate::app::APP_CTX
+            .ip_blocklist
+            .blocked_for(&client.get_ip_addr()?);
 
-        [self.rate_limit.as_deref(), location.rate_limit.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|limiter| limiter.take(ip).err())
-            .map(crate::types::retry_after_seconds)
+        if blocked_for.is_some() {
+            return blocked_for;
+        }
+
+        self.rate_limit.as_ref()?.refusal(client)
     }
 
     /// `whitelisted_ip` and `whitelisted_country` of the endpoint, for the client at
@@ -279,10 +282,11 @@ impl HttpEndpointInfo {
 
     /// Returns `Some(domain)` if this request should emit per-domain metrics,
     /// `None` otherwise. `request_host` is the value parsed from the inbound
-    /// `Host:` header (or h2 `:authority`), already stripped of port.
+    /// `Host:` header (or h2 `:authority`), already stripped of port. Only so
+    /// many of them have metrics of their own: see [`crate::app::MetricDomains`].
     pub fn tracked_domain<'a>(&'a self, request_host: Option<&'a str>) -> Option<&'a str> {
         if self.track_metrics_by_all_domains {
-            request_host
+            request_host.map(|host| crate::app::APP_CTX.metric_domains.name_of(host))
         } else {
             self.host_endpoint.get_server_name()
         }
@@ -297,6 +301,37 @@ impl HttpEndpointInfo {
         self.locations
             .iter()
             .find(|location| crate::types::is_path_of_location(path, &location.path))
+    }
+
+    /// Whether the path of a request names its resource in more than one way: an upstream may
+    /// resolve a segment of it, or read it as a path of another location than the one it picks here.
+    /// The rules the request would be held to are not the rules of what it would get, so it is
+    /// answered `400` before a location is looked for.
+    ///
+    /// `path`: the request path as received - not decoded, without the query string.
+    pub fn path_is_ambiguous(&self, path: &str) -> bool {
+        if crate::types::has_ambiguous_segment(path) {
+            return true;
+        }
+
+        let other_readings = crate::types::other_readings(path);
+
+        if other_readings.is_empty() {
+            return false;
+        }
+
+        let picked = self
+            .locations
+            .iter()
+            .position(|location| crate::types::is_path_of_location(path, &location.path));
+
+        other_readings.iter().any(|reading| {
+            let picked_by_it = self.locations.iter().position(|location| {
+                crate::types::is_decoded_path_of_location(reading, &location.path)
+            });
+
+            picked_by_it != picked
+        })
     }
 
     /// Whether a request for `target` goes to a location of `type: drop`: its connection is

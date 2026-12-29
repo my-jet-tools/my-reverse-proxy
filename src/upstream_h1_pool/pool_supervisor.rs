@@ -10,7 +10,7 @@ use rust_extensions::date_time::DateTimeAsMicroseconds;
 
 use crate::upstream_status::UpstreamStatus;
 
-use super::{H1Entry, H1Pool};
+use super::{H1Entry, H1Pool, Rent, RequestInFlight};
 
 pub type ConnectorFactory<TConnector> = Arc<
     dyn Fn() -> (
@@ -75,22 +75,22 @@ where
             // Exclusive rent for the probe, exactly like a real request.
             // Rented == a request is in flight == the connection works;
             // nothing to probe (and probing it would corrupt the stream).
-            if !entry.try_rent() {
-                continue;
-            }
+            //
             // The tick future can be dropped at any await (MyTimer cancels a
-            // tick that exceeds its iteration timeout) — the rent must never
-            // leak, or the entry is excluded from Phase 1 and probing forever.
-            let rent = RentGuard {
-                entry: entry.clone(),
+            // tick that exceeds its iteration timeout): the rent is given back
+            // then, and the connection with the probe on it goes dead.
+            let Some(rent) = Rent::take(entry) else {
+                continue;
             };
+            let probe = RequestInFlight::new(&entry.dead);
             let alive =
                 ping_entry(entry, path, &self.desc.authority, self.params.ping_timeout).await;
             if alive {
+                probe.answered();
                 entry.last_success.update(DateTimeAsMicroseconds::now());
                 self.last_status.set(UpstreamStatus::Ok);
             } else {
-                entry.dead.store(true, Ordering::Relaxed);
+                drop(probe);
                 self.last_status.set(UpstreamStatus::Error);
             }
             drop(rent);
@@ -137,27 +137,6 @@ where
             }
             // Err → dead stays; next tick will spawn another revive task.
         });
-    }
-}
-
-/// Releases the probe's rent on every exit path — normal flow, a panic inside
-/// the ping, or the tick future being dropped mid-await. A leaked rent would
-/// exclude the entry from Phase 1 and from probing forever.
-struct RentGuard<TStream, TConnector>
-where
-    TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-    TConnector: MyHttpClientConnector<TStream> + Send + Sync + 'static,
-{
-    entry: Arc<H1Entry<TStream, TConnector>>,
-}
-
-impl<TStream, TConnector> Drop for RentGuard<TStream, TConnector>
-where
-    TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-    TConnector: MyHttpClientConnector<TStream> + Send + Sync + 'static,
-{
-    fn drop(&mut self) {
-        self.entry.release_rent();
     }
 }
 

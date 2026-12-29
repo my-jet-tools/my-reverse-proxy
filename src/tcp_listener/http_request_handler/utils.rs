@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Body;
 
 use crate::configurations::HttpListenPortConfiguration;
 use crate::error_templates::DebugPageSection;
@@ -80,6 +81,29 @@ pub async fn drop_if_a_drop_location(
     Some(Box::new(answer_of_a_cut_connection()))
 }
 
+/// The answer to a `HEAD` (RFC 9110 §9.3.2): the head of the one a `GET` gets, with the length of its
+/// body, and no body. hyper leaves the body out for an http/1.1 client and sends it to an h2 one.
+pub fn head_alone(
+    response: hyper::Response<BoxBody<Bytes, String>>,
+) -> hyper::Response<BoxBody<Bytes, String>> {
+    // What an upstream answers to a `HEAD` comes with no body, and with the length the upstream
+    // gives.
+    if response.body().is_end_stream() {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+
+    if let Some(size) = body.size_hint().exact() {
+        parts
+            .headers
+            .entry(hyper::header::CONTENT_LENGTH)
+            .or_insert(size.into());
+    }
+
+    hyper::Response::from_parts(parts, Empty::new().map_err(crate::to_hyper_error).boxed())
+}
+
 /// A request refused before it reached a location: the response to answer with.
 /// Boxed, because the lookup it comes from runs for every request and its `Ok`
 /// is a single `Arc`.
@@ -119,10 +143,70 @@ fn create_err_response_with_content_type(
     Box::new(result)
 }
 
+/// The host `req` is for: the one its endpoint is looked up by, with everything the endpoint
+/// guards. It is `:authority` of an h2 request and the `Host` header of an http/1.1 one.
+///
+/// The upstream has its own way to find the host - an http/1.1 upstream is told the `Host` header.
+/// A request which names two of them would pass the checks of one host and be served as one of the
+/// other, so it is refused, as RFC 9113 §8.3.1 and RFC 9112 §3.2 have it.
+pub fn host_of_request<B>(req: &hyper::Request<B>) -> Result<&str, BadRequestReason<'static>> {
+    let mut host_headers = req.headers().get_all(hyper::header::HOST).iter();
+    let host_header = host_headers.next();
+
+    if host_headers.next().is_some() {
+        return Err(BadRequestReason::MoreThanOneHost);
+    }
+
+    if let Some(authority) = req.uri().authority() {
+        if let Some(host_header) = host_header {
+            if !names_the_same_host(authority, host_header.as_bytes(), req.uri().scheme_str()) {
+                return Err(BadRequestReason::MoreThanOneHost);
+            }
+        }
+
+        return Ok(authority.host());
+    }
+
+    host_header
+        .and_then(|host| host.to_str().ok())
+        .map(|host| host.split(':').next().unwrap_or(host).trim())
+        .filter(|host| !host.is_empty())
+        .ok_or(BadRequestReason::HostNotDetected)
+}
+
+/// Whether `Host: <host_header>` is the host and the port of `authority`: in any case, and with
+/// the default port of `scheme` written or not.
+fn names_the_same_host(
+    authority: &http::uri::Authority,
+    host_header: &[u8],
+    scheme: Option<&str>,
+) -> bool {
+    if host_header.eq_ignore_ascii_case(authority.as_str().as_bytes()) {
+        return true;
+    }
+
+    let Ok(host_header) = http::uri::Authority::try_from(host_header) else {
+        return false;
+    };
+
+    let default_port = match scheme {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+
+    !host_header.as_str().contains('@')
+        && host_header.host().eq_ignore_ascii_case(authority.host())
+        && host_header.port_u16().or(default_port) == authority.port_u16().or(default_port)
+}
+
 /// Why a request was refused before an endpoint was resolved for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadRequestReason<'s> {
     /// Neither the request uri nor the `Host` header names a host.
     HostNotDetected,
+    /// The `Host` header is there twice, or it is not the host of the request uri.
+    MoreThanOneHost,
     /// No endpoint of this listener is configured for the request's host.
     NoConfigurationForHost(&'s str),
 }
@@ -163,6 +247,11 @@ fn bad_request_response<B>(
         BadRequestReason::HostNotDetected => (
             "Can not detect host",
             "Neither the request uri nor the Host header names a host".to_string(),
+        ),
+        BadRequestReason::MoreThanOneHost => (
+            "More than one host",
+            "The Host header is there twice, or it names another host than the request uri"
+                .to_string(),
         ),
         BadRequestReason::NoConfigurationForHost(host) => (
             "No configuration found",
@@ -497,6 +586,93 @@ mod tests {
             content_type,
             String::from_utf8(body.to_vec()).unwrap(),
         )
+    }
+
+    fn request_for(uri: &str, hosts: &[&str]) -> hyper::Request<()> {
+        let mut request = hyper::Request::builder().uri(uri);
+
+        for host in hosts {
+            request = request.header("host", *host);
+        }
+
+        request.body(()).unwrap()
+    }
+
+    #[test]
+    fn a_request_is_for_the_host_of_its_uri_or_of_its_host_header() {
+        for (uri, hosts, host) in [
+            ("https://a.example.com/", &[][..], "a.example.com"),
+            ("https://a.example.com:8443/", &[], "a.example.com"),
+            ("/", &["a.example.com"], "a.example.com"),
+            ("/", &["a.example.com:8443"], "a.example.com"),
+            // The same host, written another way.
+            (
+                "https://a.example.com/",
+                &["a.example.com"],
+                "a.example.com",
+            ),
+            (
+                "https://a.example.com/",
+                &["A.Example.com"],
+                "a.example.com",
+            ),
+            (
+                "https://a.example.com/",
+                &["a.example.com:443"],
+                "a.example.com",
+            ),
+            (
+                "http://a.example.com:80/",
+                &["a.example.com"],
+                "a.example.com",
+            ),
+            (
+                "https://a.example.com:8443/",
+                &["a.example.com:8443"],
+                "a.example.com",
+            ),
+        ] {
+            assert_eq!(
+                host_of_request(&request_for(uri, hosts)),
+                Ok(host),
+                "{uri} {hosts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_which_names_two_hosts_is_for_none_of_them() {
+        for (uri, hosts) in [
+            ("https://a.example.com/", &["b.example.com"][..]),
+            ("https://a.example.com/", &["a.example.com:8443"]),
+            ("https://a.example.com:8443/", &["a.example.com"]),
+            ("https://a.example.com/", &["b.example.com@a.example.com"]),
+            ("https://a.example.com/", &["a.example.com b.example.com"]),
+            ("https://a.example.com/", &[""]),
+            (
+                "https://a.example.com/",
+                &["a.example.com", "a.example.com"],
+            ),
+            ("/", &["a.example.com", "b.example.com"]),
+            ("/", &["a.example.com", "a.example.com"]),
+        ] {
+            assert_eq!(
+                host_of_request(&request_for(uri, hosts)),
+                Err(BadRequestReason::MoreThanOneHost),
+                "{uri} {hosts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_host_is_for_nobody() {
+        for hosts in [&[][..], &[""], &[":8443"]] {
+            assert_eq!(
+                host_of_request(&request_for("/", hosts)),
+                Err(BadRequestReason::HostNotDetected),
+                "{hosts:?}"
+            );
+        }
     }
 
     #[tokio::test]

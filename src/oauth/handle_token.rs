@@ -55,7 +55,7 @@ pub fn handle_token(context: &OAuthContext, request: &OAuthRequest) -> OAuthHttp
 
     match parameters.get("grant_type").map(String::as_str) {
         Some("authorization_code") => exchange_authorization_code(context, &parameters),
-        Some("refresh_token") => refresh(context, &parameters),
+        Some("refresh_token") => refresh(context, &parameters, context.base_url(request.base_url)),
         Some(other) => oauth_error_response(
             400,
             ERROR_UNSUPPORTED_GRANT_TYPE,
@@ -106,10 +106,15 @@ fn exchange_authorization_code(
         );
     }
 
-    mint(context, &issued.scope, issued.resource.as_deref())
+    mint(context, &issued.scope, &issued.resource)
 }
 
-fn refresh(context: &OAuthContext, parameters: &HashMap<String, String>) -> OAuthHttpResponse {
+/// `base_url`: the endpoint the request came to.
+fn refresh(
+    context: &OAuthContext,
+    parameters: &HashMap<String, String>,
+    base_url: &str,
+) -> OAuthHttpResponse {
     let refresh_token = get(parameters, "refresh_token");
     if refresh_token.is_empty() {
         return oauth_error_response(400, ERROR_INVALID_REQUEST, "refresh_token is required");
@@ -125,11 +130,14 @@ fn refresh(context: &OAuthContext, parameters: &HashMap<String, String>) -> OAut
 
     // The client is confidential — it proved itself with its secret above — so
     // the token is not rotated. The scope is carried over rather than re-read
-    // from the request: a refresh may never widen what was granted.
-    mint(context, &verified.scope, verified.audience.as_deref())
+    // from the request: a refresh may never widen what was granted. An older token
+    // which does not say what it is for gets one for this endpoint.
+    let audience = verified.audience.as_deref().unwrap_or(base_url);
+
+    mint(context, &verified.scope, audience)
 }
 
-fn mint(context: &OAuthContext, scope: &str, audience: Option<&str>) -> OAuthHttpResponse {
+fn mint(context: &OAuthContext, scope: &str, audience: &str) -> OAuthHttpResponse {
     let minted = match context.mint_tokens(scope, audience) {
         Ok(minted) => minted,
         Err(err) => {
@@ -172,20 +180,20 @@ fn presented_client(
     authorization: Option<&str>,
     parameters: &HashMap<String, String>,
 ) -> Option<PresentedClient> {
-    if let Some(authorization) = authorization {
-        let trimmed = authorization.trim();
+    let basic = authorization.and_then(|authorization| {
+        crate::types::after_prefix_ignoring_case(authorization.trim(), "Basic ")
+    });
 
-        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("Basic ") {
-            let decoded = base64_standard_decode(trimmed[6..].trim()).ok()?;
-            let decoded = String::from_utf8(decoded).ok()?;
-            let (client_id, client_secret) = decoded.split_once(':')?;
+    if let Some(credentials) = basic {
+        let decoded = base64_standard_decode(credentials.trim()).ok()?;
+        let decoded = String::from_utf8(decoded).ok()?;
+        let (client_id, client_secret) = decoded.split_once(':')?;
 
-            return Some(PresentedClient {
-                client_id: client_id.to_string(),
-                client_secret: client_secret.to_string(),
-                from_basic: true,
-            });
-        }
+        return Some(PresentedClient {
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            from_basic: true,
+        });
     }
 
     let client_id = get(parameters, "client_id");
@@ -240,9 +248,11 @@ mod tests {
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     const REDIRECT_URI: &str = "https://claude.ai/api/mcp/auth_callback";
+    const ENDPOINT: &str = "https://mcp-home.jetdev.eu";
 
     fn context() -> OAuthContext {
         OAuthContext::new(
+            "claude",
             &OAuthSettings {
                 client_id: "claude".to_string(),
                 client_secret: "the-secret".into(),
@@ -261,7 +271,7 @@ mod tests {
         OAuthRequest {
             method: OAuthMethod::Post,
             route: OAuthRoute::Token,
-            base_url: "https://mcp-home.jetdev.eu",
+            base_url: ENDPOINT,
             query: None,
             body: body.as_bytes(),
             content_type: Some(FORM_CONTENT_TYPE),
@@ -270,7 +280,7 @@ mod tests {
         }
     }
 
-    fn issue_code(context: &OAuthContext, resource: Option<&str>) -> String {
+    fn issue_code(context: &OAuthContext, resource: &str) -> String {
         let code = "the-code".to_string();
 
         context.codes.issue(
@@ -279,7 +289,7 @@ mod tests {
                 redirect_uri: REDIRECT_URI.to_string(),
                 code_challenge: CHALLENGE.to_string(),
                 scope: "mcp offline_access".to_string(),
-                resource: resource.map(|itm| itm.to_string()),
+                resource: resource.to_string(),
             },
         );
 
@@ -300,7 +310,7 @@ mod tests {
     #[test]
     fn a_valid_exchange_returns_an_access_and_a_refresh_token() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let response = handle_token(&context, &post(&exchange_body(&code), None));
 
@@ -322,7 +332,7 @@ mod tests {
     #[test]
     fn the_response_is_never_cached() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let response = handle_token(&context, &post(&exchange_body(&code), None));
 
@@ -335,7 +345,7 @@ mod tests {
     #[test]
     fn the_requested_resource_becomes_the_token_audience() {
         let context = context();
-        let code = issue_code(&context, Some("https://mcp-home.jetdev.eu/mt-risks"));
+        let code = issue_code(&context, "https://mcp-home.jetdev.eu/mt-risks");
 
         let response = handle_token(&context, &post(&exchange_body(&code), None));
 
@@ -357,7 +367,7 @@ mod tests {
     #[test]
     fn a_code_can_not_be_replayed() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         assert_eq!(
             handle_token(&context, &post(&exchange_body(&code), None)).status_code,
@@ -373,7 +383,7 @@ mod tests {
     #[test]
     fn a_wrong_code_verifier_is_refused() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_verifier=not-the-verifier&client_id=claude&client_secret=the-secret",
@@ -389,7 +399,7 @@ mod tests {
     #[test]
     fn a_mismatched_redirect_uri_is_refused() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9000%2Fcallback&code_verifier={}&client_id=claude&client_secret=the-secret",
@@ -404,7 +414,7 @@ mod tests {
     #[test]
     fn a_wrong_client_secret_is_an_invalid_client() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_verifier={}&client_id=claude&client_secret=wrong",
@@ -421,7 +431,7 @@ mod tests {
     #[test]
     fn http_basic_client_authentication_is_accepted() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_verifier={}",
@@ -455,9 +465,22 @@ mod tests {
     }
 
     #[test]
+    fn a_header_which_is_no_basic_authentication_leaves_it_to_the_form() {
+        // `Basic ` would end inside the letter.
+        for header in ["Basic", "Bearer abc", "Basic\u{e9}abc"] {
+            let context = context();
+            let code = issue_code(&context, ENDPOINT);
+
+            let response = handle_token(&context, &post(&exchange_body(&code), Some(header)));
+
+            assert_eq!(response.status_code, 200, "{header}");
+        }
+    }
+
+    #[test]
     fn a_refresh_token_yields_a_fresh_pair_with_the_same_grant() {
         let context = context();
-        let code = issue_code(&context, Some("https://mcp-home.jetdev.eu/mt-risks"));
+        let code = issue_code(&context, "https://mcp-home.jetdev.eu/mt-risks");
 
         let first = body_of(&handle_token(&context, &post(&exchange_body(&code), None)));
         let refresh_token = first["refresh_token"].as_str().unwrap();
@@ -486,10 +509,59 @@ mod tests {
         );
     }
 
+    /// Its audience is the endpoint the refresh was asked at.
+    #[test]
+    fn a_refresh_of_an_older_token_gives_tokens_which_say_what_they_are_for() {
+        let context = context();
+
+        let audiences_after_a_refresh_of = |token: &str| {
+            let body = format!(
+                "grant_type=refresh_token&refresh_token={}&client_id=claude&client_secret=the-secret",
+                token
+            );
+
+            let response = handle_token(&context, &post(&body, None));
+            assert_eq!(response.status_code, 200);
+
+            let body = body_of(&response);
+
+            [
+                ("access_token", TokenKind::Access),
+                ("refresh_token", TokenKind::Refresh),
+            ]
+            .map(|(name, kind)| {
+                let token = body[name].as_str().unwrap();
+                context
+                    .signer
+                    .verify(token, kind)
+                    .unwrap()
+                    .audience
+                    .unwrap()
+            })
+        };
+
+        let older = older_token(&context.signer, TokenKind::Refresh);
+        assert_eq!(audiences_after_a_refresh_of(&older), [ENDPOINT, ENDPOINT]);
+
+        let of_a_location = context
+            .signer
+            .mint(
+                TokenKind::Refresh,
+                "mcp offline_access",
+                "https://mcp-home.jetdev.eu/mt-risks",
+                3600,
+            )
+            .unwrap();
+        assert_eq!(
+            audiences_after_a_refresh_of(&of_a_location),
+            ["https://mcp-home.jetdev.eu/mt-risks"; 2]
+        );
+    }
+
     #[test]
     fn an_access_token_is_not_accepted_as_a_refresh_token() {
         let context = context();
-        let code = issue_code(&context, None);
+        let code = issue_code(&context, ENDPOINT);
 
         let access_token = body_of(&handle_token(&context, &post(&exchange_body(&code), None)))
             ["access_token"]

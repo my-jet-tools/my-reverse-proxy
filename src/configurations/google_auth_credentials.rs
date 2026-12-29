@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::types::Email;
 
+#[derive(PartialEq, Eq)]
 pub struct GoogleAuthCredentials {
     pub client_id: String,
     pub client_secret: crate::types::ProtectedString,
@@ -60,7 +61,10 @@ impl GoogleAuthCredentialsList {
         self.items.get(key).cloned()
     }
 
-    pub fn has_credentials(&self, key: &str) -> bool {
-        self.items.contains_key(key)
+    /// Whether the block is loaded with exactly these credentials, so a reload can leave it alone.
+    pub fn is_up_to_date(&self, key: &str, credentials: &GoogleAuthCredentials) -> bool {
+        self.items
+            .get(key)
+            .is_some_and(|item| item.as_ref() == credentials)
     }
 }

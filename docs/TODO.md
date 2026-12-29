@@ -35,9 +35,11 @@ Optionally make those three error templates also use `generate_layout_with_close
 
 ---
 
-## 2. Bound `domain_rps` cardinality (MEDIUM priority — observability)
+## 2. Bound `domain_rps` cardinality (MEDIUM priority — observability) — ✅ RESOLVED by `MetricDomains`
 
-**Where:** `src/app/rps_accumulator.rs`, `snapshot_and_reset`.
+`src/app/metric_domains.rs`: an endpoint with `track_metrics_by_all_domains` counts the first 1000 names of hosts on their own, and everything else under `other` - for every metric with the label `domain`, not for `domain_rps` alone. The other endpoints count under the names of the settings.
+
+**Where (historical):** `src/app/rps_accumulator.rs`, `snapshot_and_reset`.
 
 **Problem.** `RpsAccumulator::snapshot_and_reset` zeroes counts but **keeps every key** forever. For real product domains that's fine (a few dozen entries). But on a dev box exposed to the internet a scanner can send each request with a different `Host` (random subdomains, IP literals, fuzz strings) and the map will grow unbounded. Each label permanently lives in the prometheus registry → memory bloat + slower `/metrics` scrapes + label cardinality explosion in Grafana.
 
@@ -102,4 +104,4 @@ Feature parity with the old byte path is complete (http1/mcp/unix+http1 upstream
 - **Detached worker cleanup on connection close.** Workers are `spawn_named` fire-and-forget; when the reader hits `Close`/`Upgrade`, in-flight workers self-terminate only up to `read_timeout`. Track them in a `JoinSet` / per-connection `CancellationToken` and abort on connection end (slow cleanup, not a leak).
 - **Dead-code cleanup (5 warnings):** `trace_payload` field; `error_templates::ENDPOINT_CAN_NOT_BE_UPGRADED_TO_WEB_SOCKET`; `inner.rs` `flush_it`/`write_to_socket`/`shutdown_socket` (orphaned by removing Upstream's `NetworkStreamWritePart` impl); `H1PoolHolder::new_global` (kept for the future global pool).
 
-**Replay semantics (by design, confirm in prod):** a WRITE failure to the upstream (head or body — request did not get through) is retried on a fresh connection (head+body buffered, `MAX_DELIVERY_ATTEMPTS=2`). A READ failure (response timeout/disconnect/garbage — may have been processed) is NEVER replayed: socket marked dead + classified 5xx (timeout→ERROR_TIMEOUT, disconnect→REMOTE_RESOURCE_IS_NOT_AVAILABLE, unparseable→UPSTREAM_IS_NOT_HTTP); next request's `acquire` reconnects. MCP upstreams are never pooled (fresh per request).
+**Replay semantics (by design, confirm in prod):** the rule of the h2 pools - see [pool-invisibility-plan.md](pool-invisibility-plan.md). A WRITE failure to the upstream (head or body — the request did not get through) is retried on a fresh connection, whatever the method is (the head and the first 64 KB of the body are kept, `MAX_DELIVERY_ATTEMPTS=2`). A READ failure may mean that the request was processed: it is replayed only when a REUSED connection ended before the answer and the method is idempotent (GET/HEAD/PUT/DELETE/OPTIONS/TRACE). Anything else - a POST, a timeout, garbage, a fresh connection - is answered with a classified 5xx (timeout→ERROR_TIMEOUT, disconnect→REMOTE_RESOURCE_IS_NOT_AVAILABLE, unparseable→UPSTREAM_IS_NOT_HTTP), and the next request's `acquire` reconnects. A kept connection which ended while nobody used it is noticed before anything is written to it, so a POST meets this only when the upstream closes the connection at that very moment.

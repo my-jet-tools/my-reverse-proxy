@@ -19,6 +19,11 @@ pub struct SetGatewayConnectionInputData {
     pub private_key: String,
 
     #[property(
+        description = "The public key of the gateway server, `ssh-ed25519 AAAA...`: the client connects to the server which proves to hold it, and to no other. Take it from the proxy which runs the gateway server - get_public_key there, with the id gateway_server.private_key names, or its log - and not from this side of the connection. Left out - the client connects to whoever answers at remote_host."
+    )]
+    pub server_public_key: Option<String>,
+
+    #[property(
         description = "Compression level of the gateway connection: 0 or left out - off, from 1 on - a row of the table in docs/gateway-compression.md."
     )]
     pub compress: Option<u64>,
@@ -61,6 +66,7 @@ impl McpToolCallEx<SetGatewayConnectionInputData, GatewayConnectionMcpModel>
                 id: model.id,
                 remote_host: model.remote_host,
                 private_key: model.private_key,
+                server_public_key: model.server_public_key,
                 compress: model.compress,
                 connect_timeout: model.connect_timeout,
                 allow_incoming_forward_connections: model.allow_incoming_forward_connections,

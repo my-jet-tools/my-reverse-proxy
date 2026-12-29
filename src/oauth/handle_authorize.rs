@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use super::{
     generate_consent_page, generate_error_page, is_allowed_redirect_uri, method_not_allowed,
-    percent_encode, random_secret, AuthCodes, ConsentPageParams, IssuedAuthCode, OAuthContext,
-    OAuthHttpResponse, OAuthMethod, OAuthRequest, ERROR_INVALID_REQUEST,
+    path_on_endpoint, percent_encode, random_secret, AuthCodes, ConsentPageParams, IssuedAuthCode,
+    OAuthContext, OAuthHttpResponse, OAuthMethod, OAuthRequest, ERROR_INVALID_REQUEST,
     ERROR_UNSUPPORTED_RESPONSE_TYPE,
 };
 
@@ -42,7 +42,7 @@ pub fn handle_authorize(context: &OAuthContext, request: &OAuthRequest) -> OAuth
             .into_credential_failure();
     }
 
-    issue_code(&context.codes, &validated)
+    issue_code(&context.codes, &validated, base_url)
 }
 
 /// Everything `/authorize` needs once the request has been checked over, shared
@@ -147,7 +147,7 @@ fn validate<'s>(
 
     // RFC 8707: a resource that is not on this server can not be granted.
     if let Some(resource) = resource {
-        if !resource.trim_end_matches('/').starts_with(base_url) {
+        if path_on_endpoint(base_url, resource).is_none() {
             return Validated::Rejected(redirect_with_error(
                 redirect_uri,
                 state,
@@ -184,7 +184,13 @@ fn consent_page(validated: &ValidatedAuthorizeRequest, error: Option<&str>) -> O
     )
 }
 
-fn issue_code(codes: &AuthCodes, validated: &ValidatedAuthorizeRequest) -> OAuthHttpResponse {
+/// `base_url`: the endpoint itself — what is granted to a client which asked for
+/// no resource.
+fn issue_code(
+    codes: &AuthCodes,
+    validated: &ValidatedAuthorizeRequest,
+    base_url: &str,
+) -> OAuthHttpResponse {
     let code = random_secret(AUTH_CODE_BYTES);
 
     codes.issue(
@@ -193,7 +199,7 @@ fn issue_code(codes: &AuthCodes, validated: &ValidatedAuthorizeRequest) -> OAuth
             redirect_uri: validated.redirect_uri.to_string(),
             code_challenge: validated.code_challenge.to_string(),
             scope: validated.granted_scope.clone(),
-            resource: validated.resource.map(|itm| itm.to_string()),
+            resource: validated.resource.unwrap_or(base_url).to_string(),
         },
     );
 

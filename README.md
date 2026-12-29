@@ -30,14 +30,16 @@ global_settings:
                           # served HERE - never on the ports under `hosts:`. A bare port is served on
                           # 127.0.0.1; the whole address opens it up: 0.0.0.0:9000, "[::]:9000".
                           # Absent = 127.0.0.1:8000 (see "Certificates provided at runtime")
+  http_control_hosts: [proxy1.example.com] # Optional: names it is reached under besides its address, `localhost`, a name with no dot and the hosts below which lead to it
   control_unix_socket: /var/run/my-reverse-proxy/control.sock # the same, on a unix socket too
   connection_settings:
     buffer_size: 512Kb # Buffer, which is allocated twice (read/write) per connection to pass traffic by
     connect_to_remote_timeout: 5000 # ms — timeout to connect to remote host (type: tcp endpoints)
-    session_key: # key to encrypt session data. Not having this field means that key is going to be randomly generated
+    session_key: # what Google sign-ins are sealed with: 16 characters or more, better `openssl rand -base64 32`. Without it the key is random, and everybody signs in again after a restart
   show_error_description_on_error_page: false # Optional: the error behind a 4xx/5xx page of the proxy, on the page - for the debug_ip sources only; everybody else gets the title alone
   default_h2_livness_url: /health # Optional: HTTP path used by the h2 upstream pool supervisor as an active liveness probe (see "HTTP/2 upstream pool" section)
   debug_ip: 10.0.0.5 # Optional: source ip (or a list of them) shown a detailed page instead of a bare 400 (see "Debug ip" section)
+  ssh_known_hosts: ~/.ssh/known_hosts # the keys of ssh servers are checked against this file; without it any key is taken (see "Settings up SSH tunnels")
   
 hosts:
   localhost:8000:
@@ -103,6 +105,11 @@ client_certificate_ca:
 variables:
   my_ssh_config: ssh:user@10.12.13.14:22
 ```
+
+A key the proxy does not know refuses the settings: one with a typo in it (`whitelisted_ips`), or one in a
+place where it is not looked for (`allowed_users` of an endpoint template). Left out without a word, a guard
+with a typo in its name would guard nothing. At start-up the proxy says which key it is and where, and does not
+run; a reload leaves what is served as it is.
 
 ## Reaching a remote resource by ip (no A record needed)
 
@@ -185,6 +192,10 @@ ssl_certificates:
   only), and for `real_time_configurations.urls`.
 - A unix socket is a file of this host: one behind `ssh:...->` is refused. There are no unix sockets on
   Windows.
+
+A url behind `ssh:...->` can only be an `http://` one: what goes through an ssh tunnel goes as it is, without
+TLS, and a private key would come in clear from the host of the url to the ssh host. An `https://` one is
+refused.
 
 ## More names for one host (`additional_hosts`)
 
@@ -305,7 +316,8 @@ give only the list of names it is served under - as if they were written in `add
   be on a port of its own: that port's listener is started, and stopped once it has no hosts left. A read that
   gives the same as the read before changes nothing.
 - **A failed read changes nothing of that url** - but its ip lists, after five. If a url does not answer,
-  answers with anything but `2xx`, or with something that is not a real-time configuration, what it gave
+  answers with anything but `2xx`, or with something that is not a real-time configuration - one with a key
+  the proxy does not know is not, as a settings file with one is not settings -, what it gave
   before - hosts and keys - stays served. The failure is printed once, and so is the url coming back.
 - **Five failed reads in a row empty the ip lists of that url.** They stay declared, and let nobody in, until
   the url answers again: a whitelist is not served for ever from a source which is gone. Its hosts and keys
@@ -501,6 +513,35 @@ A value which is neither a port nor an address with a port, an `http_control_ip`
 address given in both settings fail the settings load, the same way a wrong `debug_ip` does - the port does not
 end up on an address nobody meant. The address is bound at startup: a change takes effect after a restart.
 
+The browser of whoever runs the proxy reaches the control port too, and so could a page of any site it opens.
+So the control port answers only under a name which nobody outside can point at it, and only to pages of its
+own; anything else gets `403`:
+
+- by an address (`127.0.0.1:9000`), by a name with no dot (`localhost`, the name of a container), by a name of
+  `.localhost`, `.local`, `.internal` or `.home.arpa`;
+- by the name of a host of `hosts:` with a location which leads to the control port - the usual way to open it
+  to the operator: the endpoint in front has the guards. The names of `additional_hosts` are not among them;
+- through a [gateway](#gateway), by any name: the proxy on the other end serves it under a name of its own, and
+  the endpoint there has the guards. This is for its address, `gateway:<id>->http://127.0.0.1:9000`, and not for
+  its unix socket;
+- by any other name - the control port reached at `proxy1.example.com:9000`, or through a front which is not this
+  proxy - only when the settings have it:
+
+  ```yaml
+  global_settings:
+    http_control_hosts:
+    - proxy1.example.com     # no scheme, no port; `*` - any name
+  ```
+
+- a request with an `Origin` has to be of a page the control port served itself, or of a page of a host of
+  `http_control_hosts`. A client which is not a browser sends none.
+
+`http_control_hosts` is read at startup, as the address is.
+
+A request to a [`dynamic`](#dynamic-proxy) location does not get there either: it reaches the control port - it
+is on the same host, `127.0.0.1` for it too - only when `allowed_hosts` of that location names it with its port:
+`127.0.0.1:9000`.
+
 The control port can be served on a unix socket as well - the same admin ui, `/api`, `/swagger` and `/mcp`:
 
 ```yaml
@@ -545,7 +586,7 @@ only to give it a source).
 | Configuration | Result |
 | --- | --- |
 | `client_certificate_ca` id on an endpoint, not declared in the `client_certificate_ca` section | **host** fails to compile |
-| `client_certificate_ca` on a `type: http` / `http2` / `tcp` endpoint | **host** fails to compile - there is no TLS handshake of its own to present a client certificate in |
+| `client_certificate_ca` on a `type: http` / `http2` / `tcp` endpoint, or on its template | **host** fails to compile - there is no TLS handshake of its own to present a client certificate in |
 | the same `id` twice in `ssl_certificates` or `client_certificate_ca` | the **settings load** fails - the duplicate would be silently ignored |
 | `ssl_certificate` id on an endpoint, not declared in the `ssl_certificates` section | fine - the endpoint listens and reports `ssl_cert_missing: true` until something is uploaded under that id |
 | an `ssl_certificates` entry with only one of `certificate:` / `private_key:` | not caught at load time - the endpoint behaves as if the entry were manual (`ssl_cert_missing: true`) and the reason is printed to the log |
@@ -659,6 +700,7 @@ A **client certificate CA**:
 | `The pasted material contains a PRIVATE KEY block` | the wrong file, or a cert+key bundle | paste only the `-----BEGIN CERTIFICATE-----` block; treat the pasted key as compromised |
 | `... is currently loaded with a DIFFERENT authority` | the uploaded ca is not a renewal of the loaded one (subject + public key differ), so it changes which clients are trusted | intended rotation: repeat with `replace_different_ca=true` |
 | `... declares 'revocation_list: ...' which can not be read` | the configured revocation list is unreachable | fix the source, or upload the CRL together with the ca - the proxy refuses to install a ca without the revocations it is configured to enforce |
+| `There is no '-----BEGIN X509 CRL-----' block signed by the ca ...`, `The provided CRL says it is of ... and is not signed with the key of that ca` | the CRL is of another ca, or of the same one with an older key | take the CRL of the ca which is uploaded; a file with the CRLs of a whole chain is fine, the ones of other cas in it are passed over |
 | `Can not read the configuration to resolve the revocation list ...` | the settings files do not compile right now | fix the configuration; the upload reads it to find the ca entry |
 
 ### 5. Read back, and undo
@@ -689,6 +731,11 @@ curl -X POST http://127.0.0.1:9000/api/configuration/ReloadPort     -F 'port=443
 `endpoint_id` is the host key itself (`partners.example.com:443`), without the quotes it may carry in the yaml. Uploaded certificates survive a reload - they
 live in the process, not in the configuration. **A restart does not**: see "Lifecycle".
 
+Either of the two takes what its hosts name by an id - the ip and country lists, `allowed_users`, `g_auth`,
+`oauth`, the certificates, the endpoint template, the api keys - from the files as they are now. A list or a
+login is one for all the hosts which name it, so it changes for the others too. `global_settings` are applied
+by a full reload only.
+
 ### 6. From an agent (MCP)
 
 The control port also serves MCP at `/mcp`. The workflow is status -> inspect -> upload:
@@ -697,7 +744,7 @@ The control port also serves MCP at `/mcp`. The workflow is status -> inspect ->
 | --- | --- |
 | `get_ssl_endpoints_status` / `get_client_ca_endpoints_status` | which endpoints are missing material, with the `cert_id` / `ca_id` to use |
 | `get_ssl_certificate` / `get_client_certificate_ca` | metadata of what is loaded under an id (check before replacing) |
-| `init_ssl_certificate` / `init_client_certificate_ca` | the upload, same validation as the REST endpoints |
+| `init_ssl_certificate` / `init_client_certificate_ca` | the upload, same validation as the REST endpoints - in admin mode only (see "MCP admin mode") |
 
 Over plain REST the equivalent of the two status tools is `GET /api/configuration/Current`, whose endpoint
 objects carry `ssl_cert_id` / `ssl_cert_missing` and `client_cert_id` / `client_cert_missing`.
@@ -707,13 +754,18 @@ objects carry `ssl_cert_id` / `ssl_cert_missing` and `client_cert_id` / `client_
 At the TLS handshake, in this order - failing any of them rejects the connection:
 
 1. it is inside its own validity window - **unless** the ca entry declares `unlimited_expiration: true`;
-2. it is signed by the loaded ca (the signature is verified against the ca's public key);
-3. its serial is not in the ca's revocation list;
-4. the client proves it holds the certificate's private key (rustls hands the CertificateVerify signature to
+2. it is issued for a client: a certificate which names its purposes (Extended Key Usage) has to have
+   `clientAuth` or `anyExtendedKeyUsage` among them, so the certificate of a server, `serverAuth` alone, does
+   not get its owner in. One which names none is taken;
+3. it is signed by the loaded ca (the signature is verified against the ca's public key);
+4. its serial is not in the ca's revocation list - of an X.509 CRL what this ca has signed counts, so it may be
+   read over plain http; a list nobody signed, a YAML array, is only as good as its source;
+5. the client proves it holds the certificate's private key (rustls hands the CertificateVerify signature to
    the proxy, which verifies it against the presented certificate - so a copy of someone else's certificate,
    or of the ca certificate itself, is not enough to authenticate).
 
-All four run on every connection: an endpoint which requires a client certificate never resumes a TLS session
+Which of them a certificate did not pass is in the log of the endpoint; the client gets a TLS alert with no
+reason in it. All five run on every connection: an endpoint which requires a client certificate never resumes a TLS session
 (see [TLS session resumption](#tls-session-resumption)).
 
 Per request, two more things are checked, because mTLS is bound to the handshake and a connection can carry
@@ -723,8 +775,8 @@ under `unlimited_expiration` is refused by an endpoint that does not declare it.
 Request`, so the client re-opens a dedicated connection and performs mTLS against this endpoint.
 
 `unlimited_expiration: true` turns off **only step 1**, and only for that ca - the escape hatch for a partner
-whose certificates have expired but who still has to connect. The signature, the revocation list, the proof of
-possession and the per-request rules above all stay in force. It is reported by the dashboard, by
+whose certificates have expired but who still has to connect. The purpose, the signature, the revocation list,
+the proof of possession and the per-request rules above all stay in force. It is reported by the dashboard, by
 `GET /api/configuration/Current` (`client_cert_unlimited_expiration`), by `GET /api/ClientCertificates/Ca`,
 by both MCP tools and by the upload result, so it can not be quietly forgotten. Because the flag is read from the
 `client_certificate_ca:` entry into the endpoint's compiled configuration - not into the loaded certificate -
@@ -737,6 +789,8 @@ What is deliberately **not** enforced, and worth knowing before relying on it:
   ignored, which is why an upload refuses a multi-certificate PEM;
 - **the ca's own expiry** is not checked (an expired ca keeps verifying clients); it is reported as `expired`
   on every surface instead;
+- **the `nextUpdate` of a CRL** does not end it: when it is over, the list goes on refusing the certificates it
+  names, and the log says each time it is read that a certificate revoked since may not be in it;
 - mTLS identity is decided **during the handshake**: replacing a compromised ca, uploading a new revocation
   list or deleting the ca does not drop connections that are already open.
 
@@ -757,9 +811,24 @@ The one exception is a client ca whose entry declares a `revocation_list:` **and
 refreshed from its source by the CRL timer. An uploaded `crl` is the operator's explicit list and is never
 overwritten from a source.
 
+A client ca which was loaded from its source follows its entry: when `ca:` or `revocation_list:` names another
+file, a reload loads the ca from there. If the file can not be read, the host which requires the ca fails to
+compile - it does not go on with a ca, or with revocations, its settings do not name any more. The same `ca:`
+with other content in the file is not noticed by a reload: that is what `RefreshCaCertificate` is for. (The
+content of the revocation list is read again by the CRL timer.) An uploaded ca is not touched by a reload, but
+for a `revocation_list:` which changed, under the rule above.
+
 ## Http request endpoints
 ### Headers
 By default all the headers of each request are passed to headers of each response accordingly both ways (ServerRequest->RemoteRequest and RemoteResponse->ServerResponse);
+
+What a request or an answer says of the connection it came through goes no further than the proxy
+(RFC 9110 §7.6.1): `Connection` and every header it names, `Keep-Alive`, `Proxy-Connection`, `TE`
+other than `trailers`, and `Upgrade` - other than the one of a websocket, or of a `426`. They are
+taken away before the proxy adds headers of its own, so a client cannot name `X-Forwarded-For` or
+another of them in its `Connection` and have it dropped on the way. `Connection: close` of a client
+closes the client's connection behind the answer; the one of an upstream closes no connection of
+a client, and no other request is sent through the upstream's.
 
 It is possible to add custom headers to request by adding yaml section:
 
@@ -773,9 +842,9 @@ global_settings:
         - name: x-real-ip
           value: '${ENDPOINT_IP}'
         response:
-        - name: header-name1: 
+        - name: header-name1
           value: value1
-        - name: header-name2: 
+        - name: header-name2
           value: value2
       remove:
         request:
@@ -831,7 +900,7 @@ hosts:
           - name: header-name1
             value: value1
           - name: header-name2
-            value: value2:
+            value: value2
         remove:
           request:
           - header-name1
@@ -840,6 +909,9 @@ hosts:
           - header-name3
           - header-name4 
 ```
+
+A name no header can have (a space or a `:` in it) refuses the endpoint, and the message names it. What can not be
+in a value - a line break an environment variable ends with, say - is written as a space.
 
 ## Serving the folder with files
 
@@ -879,7 +951,7 @@ hosts:
       default_file: index.html
 ```
 
-The folder is one on the other end of the gateway `gateway_name`. Through a gateway a file travels as a single frame, so it can be at most about 4.9 MiB: a bigger one is answered 404.
+The folder is one on the other end of the gateway `gateway_name`: any folder its proxy can read, with nothing to set there. Through a gateway a file travels as a single frame, so it can be at most about 4.9 MiB: a bigger one is answered 404.
 
 ### How a request picks a file
 
@@ -892,11 +964,13 @@ Whatever the folder is - local, behind ssh or behind a gateway:
 - On Windows a name has more spellings than these, and a path which uses one is answered `400 Bad Request` too: a segment which ends with `.` or a space (`/private./x` is `/private/x` to Windows), holds a `\` or a `:` (`/private\x`, `/private::$INDEX_ALLOCATION/x`), is a device name - `CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`, with an extension or without - or has a `~` and a digit in it, the way a short 8.3 name ends (`/PRIVAT~1/x` for `private-files`). That is wider than a short name: `report~2.html` is refused as well. The check is made by a proxy which runs on Windows, for every folder it serves; a folder on a Windows host behind ssh or a gateway is read by that host, and a proxy on Linux does not make it. And it does not cover all: letters other than `a`-`z` are told apart by case by a location and not by the file system, and short names on other file systems (an SMB share) take other forms. On Windows, do not guard a subfolder of a served folder with a location of its own - serve it from a folder of its own.
 - It is the request path which is checked. A symbolic link inside the folder is followed wherever it points, a file whose name begins with a dot is served like any other, and `default_file` and the folder are taken from the settings as they are.
 - A file name is not percent-decoded: `/my%20file.txt` is a file named `my%20file.txt`, not `my file.txt`.
-- A file which is not there is answered 404. So is a path which is there and is not a file - a directory - and a name longer than the file system takes, behind ssh the same as in a local folder.
+- A file goes with the `Content-Type` its extension tells, one of an unknown extension with none, and each with `X-Content-Type-Options: nosniff`: a browser does not look into a file for a page - somebody could have uploaded one under the name of a picture. `modify_http_headers` of the location can take the header off (`remove`) or give it another value (`add`).
+- A file which is not there is answered 404. So is a path which is there and is not a file - a directory, a pipe, a device - and a name longer than the file system takes, behind ssh the same as in a local folder.
+- A file of up to 256 KB is read at once. A bigger one is sent piece by piece, each piece read once the client has taken the one before: the proxy does not hold the file whole, however big it is and however slowly it is taken. The client gets as many bytes as the file had when it was asked for; a file which is cut shorter meanwhile breaks the answer. Two kinds of files are held whole: one behind a gateway (see its limit above), and one of an endpoint with `network_key`, where the answer is encrypted - it can be at most `max_buffered_request_body`, a bigger one is answered 502.
 
 Two things depend on the path of the request through the proxy:
 
-- To the http/1.1 clients of `http` / `http2` endpoints and of `https` ones only `GET` and `HEAD` are served, any other method is answered 404. A `HEAD` is answered with the head of the response the same `GET` gets, and no body. The h2 clients of `http` / `http2` endpoints, and `https2` endpoints, do not get the method looked at.
+- To the http/1.1 clients of `http` / `http2` endpoints and of `https` ones only `GET` and `HEAD` are served, any other method is answered 404. A `HEAD` is answered with the head of the response the same `GET` gets, and no body. The h2 clients of `http` / `http2` endpoints, and the clients of `https2` ones, get a `HEAD` answered the same way, and any other method as if it were a `GET`.
 - When the ssh host or the gateway can not be reached, the answer is 503 to those http/1.1 clients, and 500 to the h2 clients of `http` / `http2` and on `https2` endpoints.
 
 
@@ -915,6 +989,8 @@ Example of serving static content with custom headers and body
       content_type: text/html
       body: <h2>Body H2</h2><h3>Body H3</h3>
 ```
+
+`status_code` is a number from 200 to 999, `200` when it is not set. Any other refuses the endpoint.
 
 
 Example of serving redirect to the same url but with https schema
@@ -939,7 +1015,7 @@ Example of serving redirect to the same url but with https schema
 
 * ${ENDPOINT_IP} - ip of the client (through Cloudflare - of `CF-Connecting-IP`);
 * ${ENDPOINT_SCHEMA} - http or https schema of listen endpoint;
-* ${CLIENT_CERT_CN} - Common name of client certificate if endpoint is protected by client certificate, or the email of the Google sign-in on an endpoint with `google_auth` - the same user `X-Forwarded-User` carries (see "Auto-injected request headers");
+* ${CLIENT_CERT_CN} - Common name of client certificate if endpoint is protected by client certificate, or the email of the Google sign-in on an endpoint with `google_auth` - the same user `X-Forwarded-User` carries (see "Auto-injected request headers"), and empty where that header is not sent;
 * ${PATH_AND_QUERY} - path and query of request;
 * ${HOST_PORT} - host and port of request;
 
@@ -954,9 +1030,12 @@ Priory of reading is:
 
 
 ### Variable tips.
-* All the system variables are upper cased;
-* All the environment variables are upper cased;
-* All the custom variables are lower case;
+* A `${lower_case}` name is put in when the settings are read, wherever it stands: from `variables:`, else from
+  the environment variable of the very same - lower cased - name. One which is in neither refuses the settings;
+* An `${UPPER_CASE}` name is put in per request, and into a header of `modify_http_headers` only: a system
+  variable, else the environment variable of that name. Anywhere else it stays as it is written - so a secret
+  with one in it (`client_secret`, `consent_password`, `signing_key`, `session_key`, a `password`, an api key) is
+  refused: it would be the very text of the placeholder;
 
 
 Example of custom variable:
@@ -992,6 +1071,40 @@ inside the body of the first and serve it past the checks of the location (reque
 
 The request line has to be `METHOD SP target SP HTTP/1.1`, with no other whitespace and no
 control character.
+
+A request without a `Host` is of the endpoint without a name (`8000:` in `hosts`), on `https` of the
+endpoint of the TLS handshake - never of the one the request before it on the connection was for. When
+there is no such endpoint, the connection is closed.
+
+A chunked body is checked on its way: a size line which is not a plain hex number, data which goes
+on past the size of its chunk, trailers which are not `name: value` lines or take more than 16 Kb
+break the request, and the connections of both sides are closed. They are closed as well when the
+client leaves in the middle of a body: an upstream connection with half a request in it serves no
+other request. Trailers are read to their end and dropped, those of answers too.
+
+An answer the proxy gives itself - a static page, a file, a `400`, a `401` of [oauth](#oauth-21-authorization-server) -
+does not wait for the body of the request. The body is read behind the answer and thrown away, for the
+next request of the connection comes after it: at most 16 Mb of it, for at most 30 seconds. Past that,
+and when the client waits for a `100 Continue` before it sends the body, the connection is closed
+behind the answer.
+
+The body of an answer ends where its head says: at its `Content-Length`, at its last chunk, or -
+with neither of the two - where the upstream closes the connection. A body of that last kind goes to
+the client in chunks as it comes, and the connection of the client goes on behind it. An answer to a
+`HEAD`, a `204` and a `304` have no body, whatever length their heads give. An answer which gives the
+length twice, and not the same one, `Content-Length` together with `Transfer-Encoding`, or a
+`Transfer-Encoding` other than `chunked` is a `502`, as in nginx: the client could find another end of
+it than the proxy did.
+
+An h2 request - and an http/1.1 one of an `https2` endpoint - which names two hosts gets `400`: a
+`Host` header twice, or one which is not the `:authority` of the request. The endpoint, with its
+access settings, is looked up by one of the names, and the upstream could serve the site of the
+other.
+
+A connection becomes a websocket when both sides say so: the request is a handshake - a `GET` with
+`Upgrade: websocket`, `Connection: Upgrade` and a `Sec-WebSocket-Key` - and the upstream answers
+`101`. Any other answer is an ordinary one, whatever its `Upgrade` says, and nothing the client
+sends after it goes upstream unchecked. A `101` to a request which is no handshake is a `502`.
 
 ### Http2
 ```yaml
@@ -1276,11 +1389,19 @@ The match is by the start of the string, not by whole segments: the location `/a
 
 The paths are compared percent-decoded (one pass) and without the case of letters: `/%73ecure/x` is a request of the location `/secure`, the same as `/secure/x` and `/SECURE/x`. An upstream decodes a path, so a location picked by the path as it is written would let such a request past the rules of `/secure`. The query string is not a part of the path.
 
+A `path` starts with `/`. A host with a `path` no request can have - `api/`, `/a/../b`, `/search?type=x` - is
+refused when the settings load: the rules of such a location would be of nobody, and the requests it was
+written for would go to another one.
+
 So a request is taken only when its path names the resource in one way. A path with a `..`, a `.` or an empty segment is answered `400 Bad Request` before a location is looked for, on every http endpoint and for every type of location:
 
 - `/open/../secure/x`, `//secure/x`, `/./secure/x` - an upstream resolves such a segment, and would serve `/secure/x` to a request which was let in by another location;
 - the same segment percent-encoded or set apart by a backslash - `%2e%2e`, `.%2e`, `%2e`, `..%2f`, `%2f` in the place of an empty segment, `..\`, `..%5c`;
-- `..;` and `.;` - to an upstream which takes path parameters off first they are `..` and `.`.
+- `..;` and `.;` - to an upstream which takes path parameters off first they are `..` and `.`, and `/;x/secure` is `//secure`.
+
+A path is also refused when an upstream may read it as a path of another location. To some upstreams a backslash is a separator, and some take the path parameters - `;` and what follows it in a segment - off: `/api\admin/x`, `/api%5Cadmin/x` and `/api;x/admin/x` are `/api/admin/x` to them. Next to a location `/api/admin/` such a request is answered `400`. Where every reading is of the same location it is served, and the path goes on as it was received: `/api/users/CORP%5Cjohn`, `/api/orders;year=2026/total`. For the same reason a `path` with a `;` or a backslash in it is refused when the settings load.
+
+A request line with a `#` in its target is answered `400` too: a target has no fragment, and the upstream would get what follows the `#` while the location is picked without it. (In a name it is written `%23`.)
 
 The last segment may be empty (`/api/`), dots inside a name are a part of the name (`/a..b`, `/.well-known/x`), and the query string is not looked at. The request is answered as an ordinary one: its body is read, the connection goes on, nothing is counted against the source ip.
 
@@ -1583,8 +1704,8 @@ hosts:
       connect_timeout: 5000     # ms — optional, default 5s
       request_timeout: 15000    # ms — optional, default 15s
       allowed_hosts:            # optional whitelist (case-insensitive)
-      - api.example.com
-      - cdn.example.com
+      - api.example.com         # any port of it
+      - cdn.example.com:8443    # this port of it
 ```
 
 Equivalent shorthand using the `type` field:
@@ -1599,35 +1720,50 @@ Request flow:
 
 1. Client sends `proxy-to: https://target.example` (header name is
    case-insensitive) together with the original request.
-2. The proxy parses the header value as a base URL, strips the `proxy-to`
-   header, rewrites the request `Host` to the target host, and forwards the
-   original path + query as-is (without the location path when the location
-   has `strip_path`, see [strip_path](#strip_path)).
-3. The proxy opens a **fresh HTTP/1.1 connection per request** (no pooling)
-   using the parsed scheme — `http` / `ws` use plain TCP, `https` / `wss`
-   use TLS with the system CA bundle.
+2. The proxy parses the header value as a base URL: `http`, `https`, `ws` or
+   `wss`, a host, and a port when it is not the usual one of the scheme (a path
+   of it is not used). It strips the `proxy-to` header, rewrites the request
+   `Host` to the target host, and forwards the original path + query as-is
+   (without the location path when the location has `strip_path`, see
+   [strip_path](#strip_path)).
+3. The proxy connects to the target over HTTP/1.1 using the parsed scheme —
+   `http` / `ws` use plain TCP, `https` / `wss` use TLS with the system CA
+   bundle.
 4. The upstream response is returned to the client unchanged.
 
 Behavior notes:
 
 - **HTTP version to upstream is always HTTP/1.1**, regardless of the listen
-  endpoint type. WebSocket upgrade is not supported in the first version.
-- **`allowed_hosts` is optional**. When present, only listed hosts (matched
-  case-insensitively against the parsed host) are accepted; anything else
-  returns **403**. When absent, any host is allowed — the location behaves
-  as an open proxy and the caller is responsible for authentication
+  endpoint type. A websocket goes through as to any other http/1.1 upstream.
+- **`allowed_hosts` is optional**. When present, only listed hosts are
+  accepted: `api.example.com` at any port, `api.example.com:8443` at this one;
+  an IPv6 address is in brackets, `[::1]:8443`. The host of `proxy-to` is
+  compared as it is written, letter case aside; anything else returns **403**.
+  An entry which is not a host - a url, a wildcard, a subnet - refuses the
+  settings of the location. When absent, any host is allowed — the location
+  behaves as an open proxy and the caller is responsible for authentication
   (combine with `api_keys_auth` / `google_auth` / `whitelisted_ip`).
-- **No connection reuse** — every request creates and tears down its own
-  upstream connection. This is intentional: the target host is unbounded,
-  and a per-host pool with a TTL is not worth the complexity here.
+- **The control port of this proxy is not reached** by whatever name `proxy-to`
+  has for it: **403**. Nothing on it asks for a login. Only `allowed_hosts`
+  which has it with its port - `127.0.0.1:8000`, not `127.0.0.1` - lets the
+  requests of the location there. It is told by the address the connection got
+  to: one published once more under another address - a port mapping of Docker,
+  a NAT - is another host for the proxy.
+- **No pool of connections** — no upstream connection is shared between
+  clients. An http/1.1 client which names the same target again on its
+  connection goes on with the upstream connection it has; an h2 request, and
+  any request on an `https2` endpoint, opens one of its own. This is
+  intentional: the target host is unbounded, and a per-host pool with a TTL is
+  not worth the complexity here.
 
 Error responses:
 
 | Condition                                | Status |
 |------------------------------------------|--------|
 | `proxy-to` header missing                | 421 Misdirected Request |
-| `proxy-to` value cannot be parsed as URL | 421 Misdirected Request |
+| `proxy-to` value is not the URL of a host | 421 Misdirected Request |
 | Target host not in `allowed_hosts`       | 403 Forbidden |
+| The control port of this proxy, not in `allowed_hosts` with its port | 403 Forbidden |
 | Cannot connect to upstream               | 503 Upstream unavailable |
 
 Example with auth and whitelist:
@@ -1691,6 +1827,9 @@ A request never waits for the file: the lines go through a queue to a writer of 
 disk can not keep up, the lines which do not fit are dropped, and the log tells how many in a line
 starting with `#`. A reload of the settings starts, moves or stops the log.
 
+The query of a request is in its line, as in nginx's: a token in a url is in this log too. The files are
+created for their owner and its group alone (`0640`); one which is there already keeps its permissions.
+
 ## Debugging endpoints
 
 Adding debug flag to endpoint will print all the traffic errors to the console
@@ -1702,6 +1841,11 @@ hosts:
       type: http
       debug: true
 ```       
+
+The logs of the proxy - this one, the ones of `/api/logs` and of the MCP tool `get_proxy_logs`, the console -
+tell a request by its uri and headers without the secrets in them: every value of the query, `Authorization`,
+`Cookie`, `X-Api-Key` and the headers of `request_with_header_only` are written as `***`. Neither the body of a
+request nor a message of a websocket is logged.
 
 ### Debug ip
 
@@ -1715,8 +1859,11 @@ configured on that listener.
 ```yaml
 global_settings:
   debug_ip: 10.0.0.5
+```
 
-# or several of them
+or several of them:
+
+```yaml
 global_settings:
   debug_ip:
   - 10.0.0.5
@@ -1758,9 +1905,11 @@ Regardless of `modify_http_headers` configuration, the reverse-proxy always inje
 the following headers into proxied HTTP/1.1 and HTTP/2 requests:
 
 * **`X-Forwarded-For`** — the address of the client, always the proxy's own: what
-  the client sent under this name is removed (so are `X-Real-IP`, `True-Client-IP`
-  and, unless the request came through Cloudflare, `CF-Connecting-IP` and
-  `CF-IPCountry`). For a request through Cloudflare (see
+  the client sent under this name is removed (so are `Forwarded`, `X-Real-IP`,
+  `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP` and, unless the request
+  came through Cloudflare, `CF-Connecting-IP` and `CF-IPCountry`). An upstream
+  which looks for one of the others gets it from `modify_http_headers`:
+  `X-Real-IP: ${ENDPOINT_IP}`. For a request through Cloudflare (see
   [Behind Cloudflare](#behind-cloudflare-cloudflare)) it is
   `<client>, <Cloudflare server>`. No header is added for Unix socket clients.
   This cannot be disabled.
@@ -1839,7 +1988,9 @@ hosts:
   country is the one of the country database the proxy carries; `-` - an address it has no
   country for (a private one, one it does not know). So is every Cloudflare server which
   connects to a `false` endpoint.
-* `mcp` and `tcp` endpoints read no HTTP: with `cloudflare: true` they serve nobody.
+* `mcp` and `tcp` endpoints read no HTTP: with `cloudflare: true` they serve nobody. Without it
+  their client is the address of the connection, a Cloudflare server too, and `whitelisted_ip` and
+  `whitelisted_country` are checked against it.
 
 ### Required headers (`request_with_header_only`)
 
@@ -1946,6 +2097,41 @@ ssh:
     passphrase: passphrase
 ```
 
+### What an upstream behind ssh can be
+
+`ssh:user@host->` or `ssh:user@host:port->`, and then the upstream as the ssh host sees it: `http://10.0.0.5:5123`,
+`ws://`, or `10.0.0.5:5123` with no scheme. The settings are refused at load time where the proxy can not do what they
+say:
+
+- an `https://` or a `wss://` upstream. A tunnel ends at the ssh host, and from there the requests would go on in
+  clear: the proxy does not speak TLS through it. The same holds behind `gateway:...->`;
+- a unix socket. On this host and behind a gateway it works;
+- an ssh host written in another way, with the password in it for instance.
+
+### The key of the server
+
+```yaml
+global_settings:
+  ssh_known_hosts: ~/.ssh/known_hosts
+```
+
+With this setting the key of every ssh server the proxy connects to - for an upstream, a folder, a
+certificate, a private key - is checked against the file, as `StrictHostKeyChecking yes` of OpenSSH
+does it: a server which is not there, or is there with another key, is not connected to, and the log
+says which.
+
+**Without it any key is taken.** Whoever gets between the proxy and the server can answer as the
+server then - and be given the password, and hand out the certificates and private keys which are
+loaded over ssh. The log says so once.
+
+- A server is written in the file as it is in the settings - by its ip, or by its name; with a port
+  other than 22 as `[10.0.0.5]:2222`. `ssh-keyscan -p 22 10.0.0.5 >> ~/.ssh/known_hosts` adds it with
+  all the keys it has: compare them with the ones on the server (`ssh-keygen -lf
+  /etc/ssh/ssh_host_ed25519_key.pub`) before they are trusted.
+- What is in the file is read at every connection: a server which is added there needs no restart. The
+  name of the file is read at startup.
+- A file which can not be read is an error of the settings.
+
 
 
 ## API keys
@@ -2011,10 +2197,10 @@ The check:
   to the upstream, which might read the other one.
 - Every key of the set is compared, each in a time which does not depend on where the two differ.
 - A missing key and a wrong one get the same 401.
-- A refused request counts as a **hard failure** for the IP block-list: five within 15 seconds block the
-  address for 5 minutes. An address of `global_settings.ip_blocklist_white_list` is never counted, and a block
-  is lifted with `POST /api/IpBlocklist/Unblock` on the control port. A connection which gets through to an
-  endpoint does not take a hard failure back - only the soft ones.
+- A request with a wrong key counts as a **hard failure** for the IP block-list: five within 15 seconds block
+  the client for 5 minutes. One with no key at all guesses nothing and counts as a soft failure: thirty of them
+  block. A connection which gets through to an endpoint does not take a hard failure back - only the soft ones.
+  See "The IP block-list".
 - The key is checked before anything of the request goes on, and before the headers of the endpoint and of
   the location are applied. On an endpoint with `oauth`, a guarded location takes a request which carries
   both: the token in `Authorization`, and the key in `X-Api-Key`.
@@ -2024,8 +2210,8 @@ The check:
   of the settings: `variables`, `client_secret` of `g_auth` and of `oauth`, `consent_password`, `signing_key`,
   the `password` and `passphrase` of `ssh` - are kept as such from the moment the settings are read.
 - `X-Api-Key` is **forwarded to the upstream as it came**: the upstream may tell its clients apart by it. To
-  keep it from the upstream, take it off with `modify_http_headers` of the location or of the endpoint (not of
-  `endpoint_templates`, where `modify_http_headers` is not applied):
+  keep it from the upstream, take it off with `modify_http_headers` of the location, of the endpoint or of its
+  template:
 
 ```yaml
     - path: /mcp
@@ -2076,7 +2262,27 @@ g_auth:
     whitelisted_domains: domain1.com;domain2.com
 ```
 
-If 'whitelisted_domains' property is missing - any email from any domain passed thought google authentication is allowed.
+`whitelisted_domains` is required: the domains of the emails which are let in, separated by `;` or `,`.
+`"*"` lets in any email Google signs in. An account is let in only with an email which Google has verified. A reload
+applies a changed `g_auth` block at once: who is signed in with an email of a domain which is not in the list any
+more is refused from the next request on.
+
+Two paths of the endpoint are the proxy's own and never reach the upstream: `/authorized`, where Google sends the
+browser back to - register `https://<host>[:<port>]/authorized` as a redirect URI of the client at Google -, and
+`/logout`, which ends the sign-in. Who is not signed in gets a page with the link to Google in place of whatever
+was asked for; these pages are not to be cached (`Cache-Control: no-store`).
+
+A sign-in lasts 24 hours. It is kept in the cookie `x-authorized`, encrypted with a key derived from
+`session_key` of `global_settings.connection_settings`, and it is good for the `g_auth` block it was made
+with. Without a `session_key`, or with one shorter than 16 characters, the key is random: everybody signs in
+again after the proxy restarts. The cookie is between the browser and the proxy: the upstream gets the other
+cookies of the request and never this one.
+
+No script of a page sees the cookie (`HttpOnly`), and it does not come with the requests which pages of other sites
+make (`SameSite=Lax`) - so an application opened in a frame of another site asks to sign in. An endpoint with
+`allowed_origins` is called by the pages of the listed sites on behalf of its user: there the cookie is
+`SameSite=None`, and it is the check of `Origin` which tells the listed sites from the rest (see "Cross-site
+requests").
 
 `google_auth` works on `https` and `https2` endpoints. An endpoint of another type which names it serves nobody: see "An endpoint which can not apply an access setting".
 
@@ -2095,9 +2301,9 @@ configured with a static key in a header. Use `oauth` when it cannot.
 ```yaml
 oauth:
   claude:
-    client_id: "${env:MCP_OAUTH_CLIENT_ID}"
-    client_secret: "${env:MCP_OAUTH_CLIENT_SECRET}"
-    consent_password: "${env:MCP_CONSENT_PASSWORD}"
+    client_id: "${mcp_oauth_client_id}"
+    client_secret: "${mcp_oauth_client_secret}"
+    consent_password: "${mcp_consent_password}"
 
 hosts:
   "mcp-home.jetdev.eu:443":
@@ -2123,13 +2329,14 @@ the proxy renders.
 | `client_secret` | yes | Checked on the token endpoint, via the form body or HTTP Basic. |
 | `consent_password` | yes | What a human types on the consent screen to approve the connector. |
 | `public_url` | no | Issuer override. Defaults to the request's own scheme + `Host`. Set it when something in front rewrites either. |
-| `signing_key` | no | Pins the token signing key. Any sufficiently random string. |
+| `signing_key` | no | Pins the token signing key. A random string of 32 characters or more: `openssl rand -base64 32`. |
 | `signing_key_file` | no | Where a generated key is kept. Default `~/.my-reverse-proxy-oauth/{block_id}.json`. |
 | `access_token_ttl_sec` | no | Default `3600`. |
 | `refresh_token_ttl_sec` | no | Default `2592000` (30 days). |
 
 All fields go through `${variable}` substitution, so the secrets can stay out of
-the settings file. `oauth` can also be set on an `endpoint_templates` entry.
+the settings file: a name is lower cased, in `variables:` and in the environment
+alike. `oauth` can also be set on an `endpoint_templates` entry.
 
 ### Behavior
 
@@ -2150,9 +2357,13 @@ the settings file. `oauth` can also be set on an `endpoint_templates` entry.
   the upstream needs its own credential, add it with endpoint-level
   `modify_http_headers.add`.
 - Tokens are stateless and signed; the signing key is generated once and kept on
-  disk so a restart does not log the connector out.
+  disk so a restart does not log the connector out. Delete its file and reload the
+  settings to take back every token of the block.
+- A token opens the resource the client asked for - or, when it named none, the
+  endpoint it was authorized at - and only with the `oauth:` block it was issued
+  by. Another endpoint with the same block asks for a token of its own.
 - A wrong consent password or client secret counts as a hard failure for the IP
-  block-list.
+  block-list: see "The IP block-list".
 - `whitelisted_ip`, `client_certificate_ca` and `allowed_users` still apply, and
   they apply to the OAuth endpoints too. `api_keys_auth` is checked in addition
   to the OAuth gate, on the proxied requests: those carry the token in
@@ -2161,10 +2372,10 @@ the settings file. `oauth` can also be set on an `endpoint_templates` entry.
 ### Endpoint type
 
 `oauth` works on `type: http`, `https`, `http2` and `https2`. It does **not**
-work on `type: mcp`, which is a raw TCP bridge that never parses HTTP — that
-combination is rejected when the configuration is compiled and the proxy will
-not start. Use `type: https` on the endpoint with `type: mcp` on the location,
-as in the example above.
+work on `type: mcp` and `type: tcp`, which are raw bridges that never parse
+HTTP: a host with that combination is refused when the configuration is
+compiled, and is not served. Use `type: https` on the endpoint with `type: mcp`
+on the location, as in the example above.
 
 Full details, the request flow and troubleshooting: [docs/mcp-oauth.md](docs/mcp-oauth.md).
 
@@ -2250,8 +2461,34 @@ hosts:
   connection is closed after it.
 - A client is its address - through Cloudflare the one of `CF-Connecting-IP` -
   and an IPv6 client its /64 network. A client of a unix socket is not limited.
-- Counted before `api_keys_auth`, so guessing a key is limited as well. A reload of the settings
-  starts every count anew.
+- Counted before `api_keys_auth`, so guessing a key is limited as well. The one of the endpoint covers
+  everything the endpoint answers: the pages of its `oauth` server too. A reload of the settings starts every
+  count anew.
+- A `type: tcp` and a `type: mcp` endpoint see no requests: with a `rate_limit`, of their own or of a location, they
+  are refused, and so they are with `max_request_body` and `allowed_origins`. The connections of one client are
+  limited by `max_connections_per_ip` of `global_settings`.
+
+## The IP block-list
+
+A client which misbehaves is not served for 5 minutes. Counted within 15 seconds:
+
+- **5 hard failures** block it: a wrong key of `api_keys_auth`, a wrong consent password or client secret of
+  `oauth`, bytes on a TLS port which are no TLS;
+- **30 soft ones** do: a request without a key where `api_keys_auth` asks for one, malformed HTTP, a TLS
+  handshake which fails or is for a host nothing here serves. A connection which gets through to an endpoint
+  forgives them.
+
+A new connection of a blocked client is closed as it is accepted. A request of it - through a connection it had
+already, or through Cloudflare - is answered `429 Too Many Requests` with a `Retry-After`. The connections of
+`tcp` and `mcp` endpoints which are open stay open.
+
+A client is counted as it is for `rate_limit`: by its address - through Cloudflare the one of
+`CF-Connecting-IP` - and an IPv6 one by its /64 network. The servers of Cloudflare themselves are never
+counted, and neither is an address of `global_settings.ip_blocklist_white_list`: put there whoever brings the
+requests of many people from one address - an office, a front proxy, the servers of a hosted MCP client.
+
+`GET /api/IpBlocklist/Check?ip=` of the control port tells whether an address is blocked, and
+`POST /api/IpBlocklist/Unblock` lifts its block.
 
 ## Country whitelisting
 
@@ -2332,9 +2569,9 @@ endpoint_templates:
         - name: x-real-ip
           value: '${ENDPOINT_IP}'
         response:
-        - name: header-name1: 
+        - name: header-name1
           value: value1
-        - name: header-name2: 
+        - name: header-name2
           value: value2
       remove:
         request:
@@ -2345,7 +2582,11 @@ endpoint_templates:
         - header-name4
 ```
 
-
+A template takes `ssl_certificate`, `client_certificate_ca`, `google_auth`, `oauth`, `whitelisted_ip`,
+`whitelisted_country` and `api_keys_auth` - an endpoint which names its own one has that one in the place of
+the template's - and `modify_http_headers`, which goes together with the endpoint's own: first the headers of
+`global_settings`, then those of the template, then those of the endpoint, a header of the same name added by
+the later one. Every other setting is one of an endpoint, and refuses the settings in a template.
 
 ## Allowed users list
 
@@ -2432,7 +2673,13 @@ Values are in milliseconds (`1000` = 1 second). Both are part of the [timeout ca
 
 Two or more instances of reverse proxy can be connected as network and forward traffic through gateway.
 
-Gateway authentication is based on SSH Ed25519 keys. The server holds a list of authorized public keys; each client signs the handshake with its private key. There are no shared secrets.
+A gateway is there to use everything on the other machine as if from that machine itself, and there is nothing to list for it: every address and unix socket it reaches - the control port of its proxy too, which asks for no login -, any file its proxy can read, up to about 4.9 MiB, and the certificates of the server with their private keys. The client has all of it on the server. The server has the files of the client, and connects to what the client reaches once the client has `allow_incoming_forward_connections`.
+
+So connect machines which are all yours, and see that nobody else is let in: `authorized_keys` and `allowed_ip` of the server say who is, `server_public_key` of the client says which server it takes for its own.
+
+Gateway authentication is based on SSH Ed25519 keys, both ways. The server holds a list of authorized public keys; each client signs the handshake with its private key. The server signs it with a key of its own, and a client which knows the public half connects to that server and to no other one. There are no shared secrets.
+
+The two ends of a gateway speak the same version of the protocol: update them together. An end of another version is refused, with both versions in the log.
 
 ## Generating a key pair
 
@@ -2447,13 +2694,18 @@ It writes two files:
 - `~/gateway_keys/client_identity` — the private key, referenced from the client's `ssh:` registry entry (`private_key_file`).
 - `~/gateway_keys/client_identity.pub` — the public key, added to the server's `gateway_server.authorized_keys`.
 
-Generate one key pair per client.
+Generate one key pair per client, and one for the server: its private key stays with the server (`gateway_server.ssh_credentials`), the line of its `.pub` file goes to every client (`server_public_key`).
 
 ## Server side
 
 ```yaml
+ssh:
+  gateway_server_identity:
+    private_key_file: ~/gateway_keys/server_identity
+
 gateway_server:
   port: 30000
+  ssh_credentials: gateway_server_identity   # the key the clients know this server by
   authorized_keys:
     - ~/gateway_keys/client_identity.pub
     - ~/gateway_keys/another_client.pub
@@ -2463,6 +2715,7 @@ gateway_server:
   debug: false       # optional, default false
 ```
 
+- `ssh_credentials` or `private_key` - optional, one of them. The key of the server: the id of an `ssh:` entry with a `private_key_file` (Ed25519), or the id of a private key of the secure store. The clients which have its public half in `server_public_key` connect to this server and to no other one. The server says the line for them in its log when it starts. Without a key the server works, and its clients can not check that it is the one they connect to; a key of the secure store counts from the next handshake after it is installed, and until then the server goes on without it.
 - `authorized_keys` - optional. List of paths to OpenSSH public key files (one per allowed client), read at startup. Must be Ed25519. A key of a file comes in under any gateway name. Besides them the server lets in the keys the secure store authorizes - each under its own gateway name and from its own ip white list only, set over the encrypted API or MCP and counted from the next handshake on, with no restart (see "Gateways set over the API or MCP" below). With no files the server lets in only those: nobody until the proxy is initialized.
 - `allowed_ip` - optional. If present, only connections from the listed IPs are accepted; any other connection is closed right after `accept`, before the handshake. Entries are IPv4 addresses, `from-to` ranges and subnets (`10.0.0.0/24`), the same as in `ip_white_lists`. An invalid entry fails the startup.
 
@@ -2478,6 +2731,7 @@ gateway_clients:
   gateway_name:
     remote_host: 10.0.0.0:30000
     ssh_credentials: gateway_identity   # id of the ssh: registry entry above
+    server_public_key: ssh-ed25519 AAAA...   # the key of the server: the client connects to no other one
     connect_timeout: 5000 # ms, optional, default 5000
     compress: 2 # compression level, optional, default 0 - no compression
     allow_incoming_forward_connections: true
@@ -2488,6 +2742,7 @@ gateway_clients:
 
 - `ssh_credentials` - id of an entry in the `ssh:` registry that points to the client's private key (`private_key_file`). The key must be Ed25519; password-only ssh entries are not supported for gateway. Either this or `private_key`.
 - `private_key` - the id of a private key of the secure store, installed over the encrypted API (see "A gateway key in the secure store" below). Either this or `ssh_credentials`.
+- `server_public_key` - optional, and worth setting: the public key of the gateway server, the line `ssh-ed25519 AAAA...` itself and not a file. The client connects to the server which proves to hold the key; with any other one - or with one which has no key - the handshake fails, and nothing is sent to it. Take the line from the server: its log, its `.pub` file, or `/api/gateway-server/v1/get`. Without the setting the client connects to whoever answers at `remote_host`, and its log says so once, with the key it was shown. A line which is not a key fails the startup.
 - `compress` - is optional: the compression level of this gateway connection. `0`, the default, is no compression; `1` is LZ4, the fastest; `2`, `3`, `4` and `5` are Zstandard of its levels 1, 3, 6 and 9 - they pack better than LZ4 and slower, the higher the level the slower; `6`, `7`, `8` and `9` are the same Zstandard levels as one stream for the whole connection - every batch is packed with what went before it, so small requests and answers pack 3 to 5 times better than at `2`-`5`, at the cost of a stream kept on both ends. Everything that travels over the connection is packed with the level, in both directions: the client says it in its handshake, and the server packs what it sends to it with the same. The server has no setting of its own. What can not be made smaller - TLS, media, what is packed already - travels as it is. A level which is not in the table fails the startup. How much every level saves and how fast it is - measured on real data - and which one suits which link: [docs/gateway-compression.md](docs/gateway-compression.md).
 - allow_incoming_forward_connections - is optional. Without this parameters - no Forward connections are allowed through gateway from Server side to Client side. Forward connections from Client side to Server side need no setting.
 - sync_ssl_certificates - is optional. List of SSL certificate ids to pull from the remote Gateway Server. See the `SSL Certificate Sync via Gateway` section below.
@@ -2508,6 +2763,9 @@ gateway_clients:
 The client takes the key at every connect. Until the proxy is initialized and the key is installed it does
 not connect, and says once that it waits. A key installed, or replaced, is used by the next connect.
 
+`private_key:` of `gateway_server` names the key of the server the same way. A server does not wait for it: until
+the key is there it lets in the clients which do not check it.
+
 The keys are installed over the encrypted API of the control port: every call is encrypted with a network
 key, and answered encrypted with the same key. Body encryption is supported by FlUrl and my-http-server;
 `bin/encrypted_call` is a client for it, which reads the network key from a file:
@@ -2525,6 +2783,10 @@ echo '{"id": "london"}' | encrypted_call http://127.0.0.1:8000 /api/private-keys
 - `passphrase` goes with a key encrypted with one: `{id, private_key, passphrase}`. The store keeps the key
   itself, so the passphrase is not needed later.
 - The control port may be its unix socket: `http+unix:///var/run/my-reverse-proxy/control.sock`.
+- The first line of the encrypted body names the route the call is for - `POST /api/private-keys/v1/delete`,
+  and the JSON after it: the path of a request is outside its encryption, and a body which came to another
+  route than its own is refused with `400`. `encrypted_call` writes the line; a client of your own should too.
+  A body without it is taken as it is, except by the calls which change something and say nothing of it (`{}`).
 - A call in plain text is refused with `415`, one before initialize with `503`. Only
   `/api/private-keys/v1/download` gives a private key; every other answer carries the public halves only, and
   MCP never gives a private key.
@@ -2549,10 +2811,10 @@ in its admin mode too), and in effect at once - no settings file, no restart.
 
 | Route (encrypted, `POST`) | Body | Answer |
 |---|---|---|
-| `/api/gateway-server/v1/set` | `{port, allowed_ip?, debug?}` | the server as kept |
+| `/api/gateway-server/v1/set` | `{port, private_key?, allowed_ip?, debug?}` | the server as kept |
 | `/api/gateway-server/v1/delete` | `{}` | `{deleted}` |
-| `/api/gateway-server/v1/get` | `{}` | `{secure_store, running: {source, listen, clients}}` |
-| `/api/gateway-connections/v1/set` | `{id, remote_host, private_key, compress?, connect_timeout?, allow_incoming_forward_connections?, sync_ssl_certificates?, debug?}` | the connection as kept |
+| `/api/gateway-server/v1/get` | `{}` | `{secure_store, running: {source, listen, public_key, clients}}` |
+| `/api/gateway-connections/v1/set` | `{id, remote_host, private_key, server_public_key?, compress?, connect_timeout?, allow_incoming_forward_connections?, sync_ssl_certificates?, debug?}` | the connection as kept |
 | `/api/gateway-connections/v1/delete` | `{id}` | `{id, deleted}` |
 | `/api/gateway-connections/v1/list` | `{}` | `{gateway_connections: [{..., connected}]}` |
 | `/api/gateway-authorized-keys/v1/set` | `{id, public_key, ip_white_list}` | `{id, public_key, ip_white_list}` |
@@ -2564,7 +2826,8 @@ in its admin mode too), and in effect at once - no settings file, no restart.
   again, it replaces the one before, whose clients are disconnected: on another port the new one listens
   first, and a port which can not be had is refused with `409`, the one before running on untouched; on the
   same port the one before stops first. Removed, its port is closed. While the settings have a
-  `gateway_server`, the one of the store is refused.
+  `gateway_server`, the one of the store is refused. `private_key` names the key of the server, which has to be
+  in the store; `running.public_key` is its public half - the `server_public_key` of the clients.
 - A connection has the fields of an entry of `gateway_clients`, and signs its handshake with the private key
   of the store `private_key` names - which has to be there. Its client starts as soon as it is set, and after
   every initialize from then on; routes name it as `gateway:<id>->...`. Set again, it is replaced: its client
@@ -2582,8 +2845,11 @@ Two ways to connect proxy B to the gateway server of proxy A, with no file on ei
 ```sh
 # The link is named `b` on both sides: routes name it as gateway:b->... on A and on B.
 
-# 0. The gateway server of A.
-echo '{"port": 30000}' | encrypted_call http://a:8000 /api/gateway-server/v1/set ~/.network-key-a
+# 0. The gateway server of A, with a key of its own: B connects to the one which holds it.
+server_key=$(echo '{"id": "gateway-server"}' \
+  | encrypted_call http://a:8000 /api/private-keys/v1/generate ~/.network-key-a | jq -r .public_key)
+echo '{"port": 30000, "private_key": "gateway-server"}' \
+  | encrypted_call http://a:8000 /api/gateway-server/v1/set ~/.network-key-a
 
 # 1. The key made by A, given to B over the encrypted API.
 public_key=$(echo '{"id": "for-b"}' \
@@ -2592,12 +2858,14 @@ jq -n --arg key "$public_key" '{id: "b", public_key: $key, ip_white_list: ["203.
   | encrypted_call http://a:8000 /api/gateway-authorized-keys/v1/set ~/.network-key-a
 echo '{"id": "for-b"}' | encrypted_call http://a:8000 /api/private-keys/v1/download ~/.network-key-a \
   | jq '{id: "to-a", private_key}' | encrypted_call http://b:8000 /api/private-keys/v1/set ~/.network-key-b
-echo '{"id": "b", "remote_host": "a.example.com:30000", "private_key": "to-a"}' \
+jq -n --arg key "$server_key" \
+  '{id: "b", remote_host: "a.example.com:30000", private_key: "to-a", server_public_key: $key}' \
   | encrypted_call http://b:8000 /api/gateway-connections/v1/set ~/.network-key-b
 
 # 2. The key made by B - it never leaves B - which is what MCP does in admin mode:
 #    generate_private_key on B -> get_public_key on B
-#    -> set_gateway_authorized_key on A (id b, B's address) -> set_gateway_connection b on B.
+#    -> set_gateway_authorized_key on A (id b, B's address) -> set_gateway_connection b on B, with
+#    get_public_key of the server's key on A as its server_public_key.
 ```
 
 ### Secure settings: hosts in the secure store
@@ -2654,10 +2922,12 @@ mode, or from an address of the admin-read-mode-ip-whitelist (see "MCP admin mod
 
 ### MCP admin mode
 
-The MCP tools which change the proxy work only while admin mode is open: `reload_settings`,
-`generate_private_key`, `set_gateway_connection`, `delete_gateway_connection`, `set_gateway_authorized_key`,
+The MCP tools which change the proxy work only while admin mode is open: `set_dynamic_settings`,
+`reload_settings`, `init_ssl_certificate`, `init_client_certificate_ca`, `generate_private_key`,
+`set_gateway_connection`, `delete_gateway_connection`, `set_gateway_authorized_key`,
 `delete_gateway_authorized_key`, `set_secure_settings`, `set_admin_read_mode_ip_whitelist`; and so do the tools
-which read what admin mode guards - `get_secure_settings`, `get_admin_read_mode_ip_whitelist` - but these work
+which read what admin mode guards - `get_dynamic_settings` (the file is given as it is, the secrets in it too),
+`get_secure_settings`, `get_admin_read_mode_ip_whitelist` - but these work
 without it too, for an MCP session from an address of the admin-read-mode-ip-whitelist. Only the operator opens
 admin mode, with an encrypted call - no MCP tool does - and it is open for the address that call came from only:
 
@@ -2670,9 +2940,11 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
 - An MCP session from another address is refused, and so is one which has come from more than one address:
   the tools need the session to come from the address admin mode was opened from. Closing it is a call from any
   address.
-- The address of the call which opens it - encrypted, so its sender holds a network key - is the first entry of
+- The call may name the address to open it for: `{"minutes": 10, "ip": "203.0.113.7"}` - inside the
+  encryption, so nobody on the way changes it. Without `ip` it is the address of the call - encrypted, so its
+  sender holds a network key: the first entry of
   its `X-Forwarded-For` when it is an address, the real address of the client, from whatever peer, over the unix
-  socket as over TCP; without it, the peer address.
+  socket as over TCP; without it, the peer address. The answer says which address it is open for.
 - The address of an MCP request - not signed by anything - is, when it comes from this host (the loopback or
   the unix socket, one as the other: the proxy relays to either after its own rules), the first entry of the
   `X-Forwarded-For` the proxy writes: the client - the address Cloudflare gives for a request through
@@ -2702,6 +2974,9 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
   `get_gateway_authorized_keys`.
 - A private key never leaves the proxy over MCP: `generate_private_key` and `get_public_key` give public keys
   only.
+- Admin mode is of `/mcp`. The admin ui and the rest of `/api` - the reloads, the uploads of certificates,
+  `Unblock` - are the operator's and work without it: whoever reaches them runs the proxy. Give an agent
+  `/mcp` alone, not the whole control port.
 
 To Setup location through gateway
 ```yaml
@@ -2732,7 +3007,8 @@ Gateway locations work on `http` and `http2` endpoints, for http/1.1 upstreams a
 cleartext http2 (h2c) upstreams (`type: http2`). A unix socket
 upstream works the same way - `gateway:gateway_name->unix+http:///var/run/app.sock` - since
 the far side connects to the socket path itself. The gateway only carries the connection:
-TLS to the upstream through a gateway is not supported. Neither is MCP: a location of
+TLS to the upstream through a gateway is not supported, and an `https://` one is refused at
+load time. Neither is MCP: a location of
 `type: mcp` / `type: mcp-h2`, or an endpoint of `type: mcp`, whose `proxy_pass_to` is a
 gateway is refused at load time.
 
@@ -2748,9 +3024,9 @@ SSL certificates can be distributed centrally from the Gateway Server to one or 
 
 ### How it works
 
-1. The Gateway Server holds the source of truth: certificates are loaded from `ssl_certificates:` (local files, SSH, etc.) the same way as a standalone proxy.
+1. The Gateway Server holds the source of truth: certificates are loaded from `ssl_certificates:` (local files, SSH, etc.) the same way as a standalone proxy. It gives any of them, with its private key, to any client it lets in. One which no host of the server uses is loaded when a client asks for it.
 2. Each Gateway Client lists the certificate ids it wants in `sync_ssl_certificates`.
-3. Right after the handshake, the client sends a `SyncSslCertificatesRequest` with its list. For each requested id the server replies either with a `SyncSslCertificates` packet (if it has that cert) or with `SyncSslCertificateNotFound` (if it does not). The client caches received certs in-memory, overwriting any existing entry with the same id.
+3. Right after the handshake, the client sends a `SyncSslCertificatesRequest` with its list. For each requested id the server replies either with a `SyncSslCertificates` packet (if it has that cert) or with `SyncSslCertificateNotFound` (if it does not). The client caches received certs in-memory, overwriting any existing entry with the same id. It takes only the ids of its own list: a certificate it did not ask for is not taken, whatever the server sends.
 4. A timer on the client wakes up every 60 seconds, checks the cached sync-origin certificates, and re-requests any id that is missing or has 1 day or less before expiry. Fresh certs on the server are therefore picked up automatically without a reconnect.
 5. If the server responds with `SyncSslCertificateNotFound` for a previously cached gateway-pushed cert, the client removes it from its cache. Local (non-gateway-pushed) certificates with the same id are never touched — the client's own `ssl_certificates:` entries are safe. If the server restarts and a cert hasn't finished loading when a request arrives, the client temporarily loses it and then re-fetches it on the next 60s tick — so transient gaps self-heal in under a minute.
 6. On client reconnect the full list is requested again, so transient disconnects never leave the client out of date.
@@ -2998,7 +3274,7 @@ memory and sends it on in one piece. On `http2` / `https2` endpoints that is the
 
 - to a location whose upstream is not an h2 one - an h2 request to an http/1.1 upstream always;
 - to a location with `compress: true`;
-- of a websocket handshake (one with `sec-websocket-key`).
+- of a websocket handshake.
 
 A body streamed to an h2 upstream, and every body on `http` / `https` endpoints (the proxy's own
 pipeline), is not held: it goes through as it comes.
@@ -3326,10 +3602,17 @@ The MCP server exposes tools to read and write this file without touching the
 main config:
 
 - **`get_dynamic_settings`** — returns the resolved path, whether the file
-  exists, and its raw YAML content (empty if it does not exist yet).
+  exists, and its raw YAML content (empty if it does not exist yet) - the
+  secrets in it too, so it works in MCP admin mode, or for a session from an
+  address of the admin-read-mode-ip-whitelist.
 - **`set_dynamic_settings`** — full-file replace. The YAML is validated against
-  the settings schema before writing; on a parse error nothing is written.
-  Empty or whitespace-only content is accepted as-is (no data).
+  the settings schema before writing; on a parse error nothing is written, and
+  the error tells the place without quoting a value of the file.
+  Empty or whitespace-only content is accepted as-is (no data). A file which is
+  not there yet is created for its owner alone (`0600`); one which is keeps its
+  permissions. It works in
+  MCP admin mode only: what is written is applied by any reload, and by the
+  next start.
 - **`reload_settings`** — applies the written file to the running proxy, with the files and the secure
   settings. It works in MCP admin mode only (see "MCP admin mode").
 
@@ -3360,10 +3643,8 @@ from Linux.
 - NASM on `PATH`, for `aws-lc-sys` - or set `AWS_LC_SYS_PREBUILT_NASM=1`, and it uses the NASM objects it ships;
 - Git, to get the repository.
 
-`my-ssh` 0.1.2, the version `Cargo.toml` names, builds on Windows: the tag points at the commit which makes the
-unix-socket port forward and the unix-socket ssh agent unix-only (on Windows the agent is the OpenSSH named pipe, see
-"Other differences"). A `Cargo.lock` written before the tag was moved there (2026-10-24) still pins the old commit,
-which does not build on Windows - `cargo generate-lockfile` refreshes it.
+`my-ssh` builds on Windows since 0.1.2: the unix-socket port forward and the unix-socket ssh agent are unix-only
+there (on Windows the agent is the OpenSSH named pipe, see "Other differences").
 
 CMake is not needed: `aws-lc-sys` needs it only for its FIPS build, which is not used here.
 

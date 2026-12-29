@@ -11,6 +11,18 @@ use crate::consts::ACCEPT_ERROR_DELAY;
 use crate::tcp_gateway::handshake::{perform_server_handshake, HANDSHAKE_TIMEOUT};
 use crate::types::WhiteListedIpList;
 
+pub struct TcpGatewayServerParams {
+    /// The address to listen at: `0.0.0.0:<port>`.
+    pub listen: String,
+    /// Who is let in.
+    pub authorized_keys: GatewayServerKeys,
+    /// Where the server takes the key its clients know it by; `None` - it has none.
+    pub signing_key: Option<GatewaySigningKey>,
+    /// Who may connect at all, before the handshake; `None` - anybody.
+    pub allowed_ip: Option<WhiteListedIpList>,
+    pub debug: bool,
+}
+
 pub struct TcpGatewayServer {
     inner: Arc<TcpGatewayInner>,
     next_connection_id: AtomicU32,
@@ -21,27 +33,29 @@ pub struct TcpGatewayServer {
 }
 
 impl TcpGatewayServer {
-    /// Listens at `listen` by the time it returns. A port which can not be had is the error of
-    /// this call - the startup ends on it - and not a panic of the accept loop's task, which
-    /// would end the task alone and leave the process running with no gateway listener.
-    pub fn new(
-        listen: String,
-        authorized_keys: impl Into<GatewayServerKeys>,
-        allowed_ip: Option<WhiteListedIpList>,
-        debug: bool,
-    ) -> Result<Self, String> {
-        println!("Starting TCP Gateway Server at address: {}", listen);
+    /// Listens by the time it returns. A port which can not be had is the error of this call - the
+    /// startup ends on it - and not a panic of the accept loop's task, which would end the task
+    /// alone and leave the process running with no gateway listener.
+    pub fn new(mut params: TcpGatewayServerParams) -> Result<Self, String> {
+        let allowed_ip = params.allowed_ip.take();
+        let debug = params.debug;
 
-        let listener = bind(listen.as_str())?;
+        println!("Starting TCP Gateway Server at address: {}", params.listen);
 
-        println!("GATEWAY bind happened to {}", listen);
+        let listener = bind(params.listen.as_str())?;
+
+        println!("GATEWAY bind happened to {}", params.listen);
 
         let inner = Arc::new(TcpGatewayInner::new_server(
             "ServerGateway".to_string(),
-            listen,
-            authorized_keys.into(),
+            params,
         ));
         println!("GATEWAY spawning {}", inner.gateway_host.as_str(),);
+        println!(
+            "Gateway server at {}: {}",
+            inner.gateway_host,
+            describe_key(inner.signing_key.as_ref())
+        );
 
         // Plain tokio::spawn here (not spawn_named): this runs inside
         // `AppContext::new`, and `APP_CTX` is not there until it has returned.
@@ -65,15 +79,23 @@ impl TcpGatewayServer {
         self.inner.gateway_host.as_str()
     }
 
+    /// The public half of the key its clients know the server by: a line for their
+    /// `server_public_key`. `None` - it has none, or the store does not have it yet.
+    pub fn public_key(&self) -> Option<String> {
+        let key = self.inner.signing_key.as_ref()?.resolve()?;
+        Some(crate::secure::openssh_public_key(&key))
+    }
+
     /// Stops the server for good, and returns once its port is closed - another server may listen
     /// at it then. The connections of its clients, and everything tunnelled through them, are
-    /// closed.
+    /// closed; a client which is in the middle of its handshake is not let in.
     pub async fn shutdown(&self) {
         println!(
             "Stopping TCP Gateway Server at address: {}",
             self.inner.gateway_host
         );
 
+        // First: a connection registered after the look below sees it, and closes itself.
         self.inner.stop();
         self.listener_task.abort();
 
@@ -194,6 +216,24 @@ async fn connection_loop(
     }
 }
 
+/// What the log says of the key of a server which starts.
+fn describe_key(signing_key: Option<&GatewaySigningKey>) -> String {
+    let Some(signing_key) = signing_key else {
+        return "it has no key of its own - private_key or ssh_credentials - so its clients can not check that they are connected to it".to_string();
+    };
+
+    match signing_key.resolve() {
+        Some(key) => format!(
+            "its clients know it by the key '{}' - their server_public_key",
+            crate::secure::openssh_public_key(&key)
+        ),
+        None => format!(
+            "the clients which check its key do not connect yet: it waits for {}",
+            signing_key.describe_missing()
+        ),
+    }
+}
+
 /// `allowed_ip` holds IPv4 addresses and ranges; an IPv6 peer passes only as an IPv4-mapped
 /// address.
 pub fn is_ip_allowed(allowed_ip: &WhiteListedIpList, ip: IpAddr) -> bool {
@@ -226,11 +266,28 @@ async fn handle_inbound(
         }
     };
 
+    // The same with its own key. One the store does not have yet keeps nobody out but the clients
+    // which check it.
+    let signing_key = tcp_gateway
+        .signing_key
+        .as_ref()
+        .and_then(|signing_key| signing_key.resolve());
+
     let handshake = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        perform_server_handshake(&mut stream, authorized_keys.as_slice(), peer_ip),
-    )
-    .await;
+        perform_server_handshake(
+            &mut stream,
+            authorized_keys.as_slice(),
+            signing_key.as_deref(),
+            peer_ip,
+        ),
+    );
+
+    let handshake = tokio::select! {
+        // The server is stopped, and the keys the handshake is checked against are of the past.
+        _ = tcp_gateway.stopped() => return,
+        handshake = handshake => handshake,
+    };
 
     let outcome = match handshake {
         Ok(Ok(outcome)) => outcome,
@@ -291,6 +348,14 @@ async fn handle_inbound(
             outcome.gateway_name
         );
         displaced.disconnect_gateway();
+    }
+
+    // Stopped while the connection was being registered: `shutdown` may have looked at the
+    // connections before it was there.
+    if !tcp_gateway.is_running() {
+        gateway_connection.disconnect_gateway();
+        tcp_gateway.remove_gateway_connection(outcome.gateway_name.as_str(), &gateway_connection);
+        return;
     }
 
     crate::app::spawn_named(

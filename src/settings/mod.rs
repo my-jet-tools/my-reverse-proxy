@@ -49,11 +49,15 @@ mod gateway_server_settings;
 pub use gateway_server_settings::*;
 mod gateway_client_settings;
 pub use gateway_client_settings::*;
+mod gateway_signing_key;
+pub use gateway_signing_key::*;
 mod real_time_configurations_settings;
 pub use real_time_configurations_settings::*;
 
 mod home_dir;
 pub use home_dir::*;
+mod reading_error;
+pub use reading_error::*;
 mod expand_home;
 pub use expand_home::*;
 mod settings_file_path;
@@ -63,3 +67,6 @@ pub use settings_file_path::*;
 mod explicit_settings_file;
 #[cfg(windows)]
 pub use explicit_settings_file::*;
+
+#[cfg(test)]
+mod documentation_tests;

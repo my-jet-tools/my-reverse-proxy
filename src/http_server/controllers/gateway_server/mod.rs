@@ -4,7 +4,7 @@
 //! is started as soon as it is set, and after every initialize from then on. See
 //! docs/secure-parameters.md.
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 mod set_gateway_server_action;
 pub use set_gateway_server_action::*;

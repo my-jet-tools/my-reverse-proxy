@@ -51,20 +51,29 @@ async fn load_content(
     if let Some(scheme) = remote_endpoint.get_scheme() {
         match scheme {
             rust_extensions::remote_endpoint::Scheme::Http => {
-                load_from_http_or_https(
-                    remote_endpoint,
-                    content_source.ssh_credentials.as_ref(),
-                    connect_timeout,
-                )
-                .await
+                match content_source.ssh_credentials.as_ref() {
+                    Some(ssh_credentials) => {
+                        load_content_from_http_via_ssh(
+                            ssh_credentials,
+                            remote_endpoint,
+                            connect_timeout,
+                        )
+                        .await
+                    }
+                    None => load_over_flurl(remote_endpoint.as_str()).await,
+                }
             }
             rust_extensions::remote_endpoint::Scheme::Https => {
-                load_from_http_or_https(
-                    remote_endpoint,
-                    content_source.ssh_credentials.as_ref(),
-                    connect_timeout,
-                )
-                .await
+                // What goes through an ssh tunnel goes as it is: a private key would be asked for,
+                // and answered, in clear between the ssh host and the one of the url.
+                if content_source.ssh_credentials.is_some() {
+                    return Err(format!(
+                        "{}: a url behind ssh is not read over TLS, it can only be an http:// one",
+                        content_source.remote_resource_string
+                    ));
+                }
+
+                load_over_flurl(remote_endpoint.as_str()).await
             }
             rust_extensions::remote_endpoint::Scheme::UnixSocket => {
                 // The socket is a file of this host: there is nothing to reach it over ssh.
@@ -104,19 +113,6 @@ async fn load_content(
     }
 }
 
-async fn load_from_http_or_https<'s>(
-    remote_endpoint: RemoteEndpoint<'s>,
-    ssh_credentials: Option<&Arc<SshCredentials>>,
-    connect_timeout: Duration,
-) -> Result<(Vec<u8>, Option<String>), String> {
-    if let Some(ssh_credentials) = ssh_credentials {
-        return load_content_from_http_via_ssh(ssh_credentials, remote_endpoint, connect_timeout)
-            .await;
-    }
-
-    load_over_flurl(remote_endpoint.as_str()).await
-}
-
 /// A `GET` of `url` - `http(s)://`, or a unix socket - which asks for the answer encrypted.
 async fn load_over_flurl(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
     // FlUrl::new never panics: a malformed `https://domain@ip:port/...` source fails the request
@@ -150,10 +146,8 @@ async fn loading_file_from_ssh<'s>(
     ssh_credentials: &Arc<SshCredentials>,
     remote_endpoint: RemoteEndpoint<'s>,
 ) -> Result<Vec<u8>, String> {
-    let ssh_session = super::ssh::get_ssh_session(ssh_credentials).await?;
-
     let result = super::ssh::download_remote_file(
-        &ssh_session,
+        ssh_credentials,
         remote_endpoint.as_str(),
         Duration::from_secs(5),
     )
@@ -278,6 +272,20 @@ mod tests {
             .unwrap_err();
 
         assert!(err.contains("ws://127.0.0.1/a.pem"), "{err}");
+    }
+
+    /// The ssh host is not connected to: a url of `https://` would be asked in clear from it.
+    #[tokio::test]
+    async fn a_url_behind_ssh_is_not_read_when_it_is_one_over_tls() {
+        let source =
+            crate::scripts::ssh::parse_over_ssh("ssh:user@127.0.0.1:1->https://127.0.0.1/key.pem")
+                .unwrap();
+
+        let err = super::load_file(&source, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("not read over TLS"), "{err}");
     }
 
     /// `RemoteEndpoint` refuses `C:/...` - a scheme `C` - and reads `C:\...` as a path.

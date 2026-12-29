@@ -1,6 +1,7 @@
 # Clippy and the tests on Linux, clippy and the build on Windows - the way fl-url checks a push.
 # The tests do not run on Windows. Not named test.yml: ci-utils `with_ci_test()` in build.rs would
-# overwrite that name with a Linux-only workflow.
+# overwrite that name with a Linux-only workflow. The actions are named by commit: a tag can be moved
+# onto another one.
 name: Checks
 on:
   push:
@@ -17,8 +18,8 @@ jobs:
     name: Clippy and tests (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
           components: clippy
@@ -36,8 +37,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6.0.2
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
           components: clippy

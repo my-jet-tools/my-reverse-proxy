@@ -340,3 +340,37 @@ async fn start_head_echo() -> u16 {
 
     port
 }
+
+/// The endpoint - with what it guards - is looked up by `:authority` of an h2 request, and an
+/// http/1.1 upstream finds its site by `Host`. The two are one name, or the request is refused.
+#[tokio::test]
+async fn an_h2_request_which_names_two_hosts_is_refused() {
+    let upstream = Upstream::start().await;
+
+    let port = start_endpoint_with_locations(
+        ListenHttpEndpointType::Http2,
+        &format!(
+            "- path: /\n  type: http\n  proxy_pass_to: http://127.0.0.1:{}\n",
+            upstream.port
+        ),
+    )
+    .await;
+
+    let own = format!("localhost:{port}");
+    let own_in_another_case = format!("LocalHost:{port}");
+
+    for (hosts, status) in [
+        (vec![], 200),
+        (vec![own.as_str()], 200),
+        (vec![own_in_another_case.as_str()], 200),
+        (vec!["guarded.example.com"], 400),
+        (vec![own.as_str(), own.as_str()], 400),
+    ] {
+        let mut client = H2Client::connect(port).await;
+
+        let headers: Vec<_> = hosts.iter().map(|host| ("host", *host)).collect();
+        let response = client.get_with_headers("/page", &headers).await;
+
+        assert_eq!(response.status, status, "{hosts:?}");
+    }
+}

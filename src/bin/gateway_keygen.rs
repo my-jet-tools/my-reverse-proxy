@@ -7,11 +7,14 @@
 //! Writes:
 //!     <out_path>          — OpenSSH-format private key (referenced from
 //!                            settings.ssh.<id>.private_key_file)
-//!     <out_path>.pub      — OpenSSH-format public key (drop the path into
-//!                            gateway_server.authorized_keys)
+//!     <out_path>.pub      — OpenSSH-format public key. Of a client: drop the
+//!                            path into gateway_server.authorized_keys. Of the
+//!                            gateway server: its line is server_public_key of
+//!                            every client
+
+use std::io::Write;
 
 use ed25519_dalek::SigningKey;
-use rand_core::{OsRng, RngCore};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{LineEnding, PrivateKey};
 
@@ -23,7 +26,7 @@ fn main() {
     };
 
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    getrandom::fill(&mut seed).expect("the system gives random bytes");
     let signing = SigningKey::from_bytes(&seed);
     let public_bytes = signing.verifying_key().to_bytes();
     let private_bytes = signing.to_bytes();
@@ -55,13 +58,7 @@ fn main() {
 
     let public_path = format!("{out_path}.pub");
 
-    std::fs::write(&out_path, private_pem.as_bytes()).expect("Failed to write private key file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(&out_path, perms).expect("Failed to chmod private key file");
-    }
+    write_private_key(&out_path, private_pem.as_bytes()).expect("Failed to write private key file");
 
     let public_line = format!("{public_openssh} {comment}\n");
     std::fs::write(&public_path, public_line.as_bytes()).expect("Failed to write public key file");
@@ -69,4 +66,47 @@ fn main() {
     println!("Wrote {out_path} (priv) and {public_path} (pub).");
     println!("Public key OpenSSH line:");
     println!("    {public_openssh} {comment}");
+}
+
+/// Puts the key into a file only its owner reads - from its first byte on, and whatever the
+/// permissions of the file which was there before were.
+fn write_private_key(path: &str, key: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    options.open(path)?.write_all(key)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_private_key_is_of_its_owner_alone_whatever_was_there_before() {
+        let path = std::env::temp_dir().join(format!("mrp-keygen-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+
+        std::fs::write(path, "an older and a longer key").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_key(path, b"a new key").unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), b"a new key");
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+
+        std::fs::remove_file(path).unwrap();
+    }
 }

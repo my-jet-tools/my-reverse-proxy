@@ -1,16 +1,28 @@
+use std::{collections::HashMap, sync::Arc};
+
 use ed25519_dalek::VerifyingKey;
 use serde::*;
 use ssh_key::PublicKey;
 
-use crate::types::WhiteListedIpList;
+use crate::{tcp_gateway::GatewaySigningKey, types::WhiteListedIpList};
+
+use super::SshConfigSettings;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayServerSettings {
     pub port: u16,
     /// Files of OpenSSH public keys: who the server lets in, besides the keys the secure store
     /// authorizes (`/api/gateway-authorized-keys/v1/...`). May be left out: then only those.
     #[serde(default)]
     pub authorized_keys: Vec<String>,
+    /// An entry of `ssh:` whose `private_key_file` is the key of the server: its clients know the
+    /// server by the public half - their `server_public_key`. Either this or `private_key`; neither
+    /// of them - the server has no key, and no client can check that this is the server it wants.
+    pub ssh_credentials: Option<String>,
+    /// A private key of the secure store, by its id: in place of `ssh_credentials`. It is taken at
+    /// every handshake; until the store has it the server goes on without a key.
+    pub private_key: Option<String>,
     pub allowed_ip: Option<Vec<String>>,
     pub debug: Option<bool>,
 }
@@ -18,6 +30,21 @@ pub struct GatewayServerSettings {
 impl GatewayServerSettings {
     pub fn is_debug(&self) -> bool {
         self.debug.unwrap_or(false)
+    }
+
+    /// Where the server takes the key its clients know it by; `None` - it has none.
+    pub fn get_signing_key(
+        &self,
+        ssh_registry: &HashMap<String, SshConfigSettings>,
+        private_keys: &Arc<crate::secure::PrivateKeys>,
+    ) -> Result<Option<GatewaySigningKey>, String> {
+        super::get_gateway_signing_key(
+            "Gateway server",
+            self.ssh_credentials.as_deref(),
+            self.private_key.as_deref(),
+            ssh_registry,
+            private_keys,
+        )
     }
 
     /// The keys of the files of `authorized_keys`. None is no error: the server lets in the keys
@@ -72,5 +99,65 @@ impl GatewayServerSettings {
         }
 
         Ok(Some(WhiteListedIpList::new(items)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+
+    fn key_of(
+        lines: &str,
+        ssh: &HashMap<String, SshConfigSettings>,
+    ) -> Result<Option<GatewaySigningKey>, String> {
+        let settings: GatewayServerSettings =
+            serde_yaml::from_str(&format!("port: 30000\n{lines}")).unwrap();
+
+        settings.get_signing_key(ssh, &Arc::new(crate::secure::PrivateKeys::new()))
+    }
+
+    /// Without a key the server works as well - and one which is named wrong is not going without.
+    #[test]
+    fn a_server_may_have_a_key_and_names_it_one_way() {
+        let path = std::env::temp_dir().join(format!("mrp-gateway-server-{}", std::process::id()));
+        let key = SigningKey::from_bytes(&[5; 32]);
+        std::fs::write(&path, &*crate::secure::openssh_private_key(&key, "server")).unwrap();
+
+        let ssh = HashMap::from([(
+            "of-server".to_string(),
+            SshConfigSettings {
+                password: None,
+                private_key_file: Some(path.to_str().unwrap().to_string()),
+                passphrase: None,
+            },
+        )]);
+
+        let from_file = key_of("ssh_credentials: of-server\n", &ssh);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            from_file.unwrap().unwrap().resolve().unwrap().to_bytes(),
+            key.to_bytes()
+        );
+
+        assert!(key_of("", &ssh).unwrap().is_none());
+        assert!(matches!(
+            key_of("private_key: of-server\n", &ssh),
+            Ok(Some(GatewaySigningKey::Stored { id, .. })) if id == "of-server"
+        ));
+
+        for lines in [
+            "private_key: ''\n",
+            "ssh_credentials: unknown\n",
+            "ssh_credentials: of-server\nprivate_key: of-server\n",
+            // Its file is gone.
+            "ssh_credentials: of-server\n",
+        ] {
+            let err = key_of(lines, &ssh)
+                .err()
+                .unwrap_or_else(|| panic!("{lines}"));
+            assert!(err.starts_with("Gateway server: "), "{err}");
+        }
     }
 }

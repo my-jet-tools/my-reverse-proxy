@@ -15,7 +15,7 @@ impl MyTimerTick for CrlRefresherTimer {
         }
 
         for (id, crl_file_source) in list_of_crl {
-            crate::scripts::update_crl(id, &crl_file_source).await;
+            crate::scripts::update_crl(&id, &crl_file_source).await;
         }
 
         RepeatTimerIteration::WithInterval

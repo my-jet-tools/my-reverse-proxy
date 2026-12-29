@@ -1,12 +1,20 @@
+use tokio::sync::mpsc;
+
 use crate::error_templates as tpl;
 use crate::h1_utils::Http1ResponseBuilder;
-use crate::http_content_source::{FileRequestPath, FilesContentSource, RequestExecutorResult};
+use crate::http_content_source::{
+    ContentBody, FileRequestPath, FileStream, FilesContentSource, RequestExecutorResult,
+};
 use crate::http_proxy_pass::ProxyPassError;
 
-/// The answer to a request for a files location: a whole response, ready to be
-/// written to the client.
+use super::ResponseEvent;
+
+/// The answer to a request for a files location, ready to be written to the client.
 pub struct FilesAnswer {
+    /// The whole response - its head alone, when `file` is the body.
     pub bytes: Vec<u8>,
+    /// A file too big to be held whole: it goes behind `bytes`, see [`send_file`].
+    pub file: Option<FileStream>,
     /// `Some((status, failure))` when `bytes` is a 5xx page — the caller records
     /// it in the proxy logs, as every 5xx page returned to a client is.
     pub returned_5xx: Option<(u16, String)>,
@@ -16,7 +24,41 @@ impl FilesAnswer {
     fn page(page: &[u8]) -> Self {
         Self {
             bytes: page.to_vec(),
+            file: None,
             returned_5xx: None,
+        }
+    }
+
+    /// The answer with its file read whole behind the head - to be encrypted. A file bigger than
+    /// `max_size` is not read: like any answer which can not be taken whole, it is a `502`.
+    pub async fn taken_whole(self, path: &str, max_size: usize) -> Self {
+        let Some(file) = self.file else {
+            return self;
+        };
+
+        let read = if file.size() > max_size as u64 {
+            Err("it is larger than max_buffered_request_body".to_string())
+        } else {
+            file.read_whole().await.map_err(|err| err.to_string())
+        };
+
+        match read {
+            Ok(content) => Self {
+                bytes: [self.bytes, content].concat(),
+                file: None,
+                returned_5xx: self.returned_5xx,
+            },
+            Err(reason) => Self {
+                bytes: tpl::ERROR_GETTING_CONTENT_FROM_REMOTE_RESOURCE.to_vec(),
+                file: None,
+                returned_5xx: Some((
+                    502,
+                    format!(
+                        "the file {} is not encrypted for network_key: {reason}",
+                        crate::types::path_for_log(path)
+                    ),
+                )),
+            },
         }
     }
 
@@ -38,8 +80,13 @@ impl FilesAnswer {
                 for (name, value) in response_headers {
                     builder = builder.add_header(name, value);
                 }
+                let (bytes, file) = match file.body {
+                    ContentBody::Whole(content) => (builder.build_with_body(&content), None),
+                    ContentBody::File(file) => (builder.build_head(file.size()), Some(file)),
+                };
                 Self {
-                    bytes: builder.build_with_body(&file.body),
+                    bytes,
+                    file,
                     returned_5xx: None,
                 }
             }
@@ -49,6 +96,7 @@ impl FilesAnswer {
             // file which is missing, so this is not a 404.
             Err(err) => Self {
                 bytes: tpl::REMOTE_RESOURCE_IS_NOT_AVAILABLE.to_vec(),
+                file: None,
                 returned_5xx: Some((
                     503,
                     format!(
@@ -85,6 +133,36 @@ pub async fn answer_files_request(
     }
 
     FilesAnswer::of_file(&path, source.get_file(&path).await, response_headers)
+}
+
+/// Sends `head` and `file` behind it to the slot of the request, piece by piece as the client takes
+/// them. A file which can not be read to its end breaks the answer: the client was told how long
+/// it is, and its connection is closed. `Err`: why, for the log.
+pub async fn send_file(
+    head: Vec<u8>,
+    mut file: FileStream,
+    response_tx: mpsc::Sender<ResponseEvent>,
+) -> Result<(), std::io::Error> {
+    let mut next = Some(head);
+
+    while let Some(piece) = next {
+        if response_tx.send(ResponseEvent::Chunk(piece)).await.is_err() {
+            // The client is gone.
+            return Ok(());
+        }
+
+        next = match file.next_piece().await {
+            Ok(piece) => piece,
+            Err(err) => {
+                let _ = response_tx.send(ResponseEvent::Abort).await;
+                return Err(err);
+            }
+        };
+    }
+
+    let _ = response_tx.send(ResponseEvent::Done).await;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -220,6 +298,69 @@ mod tests {
         }
 
         assert!(tpl::BAD_REQUEST.starts_with(b"HTTP/1.1 400 Bad Request\r\ncontent-length: "));
+    }
+
+    /// The answer to a file which is too big to be held whole, sent: the events of its slot.
+    async fn sent(answer: FilesAnswer) -> (Vec<u8>, ResponseEvent) {
+        let (response_tx, mut response_rx) = mpsc::channel(1);
+        tokio::spawn(send_file(answer.bytes, answer.file.unwrap(), response_tx));
+
+        let mut bytes = Vec::new();
+
+        loop {
+            match response_rx.recv().await.unwrap() {
+                ResponseEvent::Chunk(chunk) => bytes.extend_from_slice(&chunk),
+                end => return (bytes, end),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_big_file_goes_behind_its_head() {
+        let site = TestSite::new();
+        let content = big_content(1024 * 1024 + 7);
+        let file_name = format!("{}/big.bin", site.root());
+        std::fs::write(&file_name, &content).unwrap();
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+            content.len()
+        );
+
+        let answer = answer_files_request(&local(&site), "GET", "/big.bin", &[]).await;
+        assert_eq!(answer.bytes, head.as_bytes());
+        let (bytes, end) = sent(answer).await;
+        assert!(bytes == response(&head, &content));
+        assert!(matches!(end, ResponseEvent::Done));
+
+        // Cut shorter before it was sent: there is no such length any more.
+        let answer = answer_files_request(&local(&site), "GET", "/big.bin", &[]).await;
+        std::fs::write(&file_name, b"short").unwrap();
+        let (_, end) = sent(answer).await;
+        assert!(matches!(end, ResponseEvent::Abort));
+    }
+
+    #[tokio::test]
+    async fn a_big_file_is_taken_whole_only_within_the_limit() {
+        let site = TestSite::new();
+        let content = big_content(1024 * 1024);
+        std::fs::write(format!("{}/big.bin", site.root()), &content).unwrap();
+        let source = local(&site);
+
+        let answer = answer_files_request(&source, "GET", "/big.bin", &[]).await;
+        let answer = answer.taken_whole("/big.bin", content.len()).await;
+        assert!(answer.file.is_none());
+        assert!(answer.bytes.ends_with(&content));
+        assert!(answer.returned_5xx.is_none());
+
+        let answer = answer_files_request(&source, "GET", "/big.bin", &[]).await;
+        let answer = answer.taken_whole("/big.bin", content.len() - 1).await;
+        assert!(answer.file.is_none());
+        assert_eq!(
+            answer.bytes,
+            tpl::ERROR_GETTING_CONTENT_FROM_REMOTE_RESOURCE.as_slice()
+        );
+        assert_eq!(answer.returned_5xx.unwrap().0, 502);
     }
 
     #[tokio::test]

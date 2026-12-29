@@ -60,10 +60,20 @@ impl Http1HeadersBuilder {
         self.push_cl_cr();
     }
 
+    /// What can not be in a value is written as a space: see [`super::is_out_of_header_values`].
     pub fn push_header(&mut self, name: &str, value: &str) {
         self.payload.extend_from_slice(name.as_bytes());
         self.payload.extend_from_slice(": ".as_bytes());
+
+        let value_start = self.payload.len();
         self.payload.extend_from_slice(value.as_bytes());
+
+        for byte in &mut self.payload[value_start..] {
+            if super::is_out_of_header_values(*byte) {
+                *byte = b' ';
+            }
+        }
+
         self.push_cl_cr();
     }
 
@@ -101,5 +111,22 @@ impl Http1HeadersBuilder {
         H1HeadersFirstLine {
             data: &self.payload[..index],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_stays_one_header() {
+        let mut headers = Http1HeadersBuilder::new();
+        headers.push_header("Location", "http://localhost/x?state=a b;c\u{e9}");
+        headers.push_header("X-User", "a\r\nX-Another: b\n\0");
+
+        assert_eq!(
+            std::str::from_utf8(headers.as_slice()).unwrap(),
+            "Location: http://localhost/x?state=a b;c\u{e9}\r\nX-User: a  X-Another: b  \r\n"
+        );
     }
 }

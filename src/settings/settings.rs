@@ -5,6 +5,7 @@ use crate::types::ProtectedString;
 use serde::*;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsModel {
     /// Not required in any file: the hosts may all be in the files the main one includes, and a
     /// file may hold nothing but certificates or variables. `hosts:` with nothing under it is no
@@ -77,8 +78,8 @@ impl SettingsModel {
     }
 
     /// The secure settings of the store: the schema of the settings file, merged like the dynamic
-    /// settings file; a blank document holds nothing. The error never quotes the document - a
-    /// value of it may be a secret: it says where, or which field is unknown or missing.
+    /// settings file; a blank document holds nothing. The error quotes no value of the document
+    /// ([`super::reading_error`]).
     pub fn parse_secure_settings(content: &str) -> Result<Option<Self>, String> {
         if Self::is_blank_content(content.as_bytes()) {
             return Ok(None);
@@ -87,20 +88,10 @@ impl SettingsModel {
         my_settings_reader::serde_yaml::from_str::<Self>(content)
             .map(Some)
             .map_err(|err| {
-                let text = err.to_string();
-
-                if text.contains("unknown field") || text.contains("missing field") {
-                    return format!("The secure settings are not settings YAML: {text}");
-                }
-
-                match err.location() {
-                    Some(location) => format!(
-                        "The secure settings are not settings YAML: at line {} column {}",
-                        location.line(),
-                        location.column()
-                    ),
-                    None => "The secure settings are not settings YAML".to_string(),
-                }
+                format!(
+                    "The secure settings are not settings YAML: {}",
+                    super::reading_error(&err)
+                )
             })
     }
 
@@ -117,7 +108,8 @@ impl SettingsModel {
             Ok(result) => Ok(result),
             Err(err) => Err(format!(
                 "Invalid yaml format of file: {}. Err: {}",
-                file_name, err
+                file_name,
+                super::reading_error(&err)
             )),
         }
     }
@@ -249,6 +241,7 @@ mod tests {
                 remote_host: "127.0.0.1:3000".to_string(),
                 ssh_credentials: None,
                 private_key: Some("london".to_string()),
+                server_public_key: None,
                 debug: None,
                 compress: None,
                 allow_incoming_forward_connections: None,
@@ -299,6 +292,91 @@ mod tests {
 
         let result = SettingsModel::from_dynamic_yaml("dynamic", b"\n  not a settings file\n");
         assert!(result.is_err());
+    }
+
+    /// A guard with a typo in its name, or in a place where nobody looks for it, would be left out
+    /// without a word.
+    #[test]
+    fn a_key_which_is_not_known_refuses_the_settings_wherever_it_is() {
+        let host = |endpoint: &str, location: &str| {
+            format!(
+                "hosts:\n  localhost:8000:\n    endpoint:\n      type: http\n      read_timeout: 1000\n{endpoint}    locations:\n    - path: /\n      read_timeout: 1000\n{location}"
+            )
+        };
+
+        SettingsModel::from_yaml("settings", host("", "").as_bytes()).unwrap();
+
+        for (content, key) in [
+            (host("      whitelisted_ips: office\n", ""), "whitelisted_ips"),
+            (host("", "      api_key_auth: clients\n"), "api_key_auth"),
+            (host("    template_id: a\n", ""), "template_id"),
+            (
+                host(
+                    "",
+                    "      modify_http_headers:\n        remove:\n          requests: [x-one]\n",
+                ),
+                "requests",
+            ),
+            (
+                "ip_whitelists:\n  office: [10.0.0.1]\n".to_string(),
+                "ip_whitelists",
+            ),
+            (
+                "global_settings:\n  max_connection: 5\n".to_string(),
+                "max_connection",
+            ),
+            (
+                "global_settings:\n  connection_settings:\n    session_keys: a\n".to_string(),
+                "session_keys",
+            ),
+            (
+                "endpoint_templates:\n  office:\n    allowed_users: admins\n".to_string(),
+                "allowed_users",
+            ),
+            (
+                "g_auth:\n  google:\n    client_id: a\n    client_secret: b\n    whitelisted_domains: c\n    whitelisted_users: d\n"
+                    .to_string(),
+                "whitelisted_users",
+            ),
+            (
+                "oauth:\n  claude:\n    client_id: a\n    client_secret: b\n    consent_password: c\n    redirect_uris: d\n"
+                    .to_string(),
+                "redirect_uris",
+            ),
+            (
+                "ssh:\n  root@10.0.0.1:\n    private_key: a\n".to_string(),
+                "private_key",
+            ),
+            (
+                "ssl_certificates:\n- id: a\n  key: b\n".to_string(),
+                "key",
+            ),
+            (
+                "client_certificate_ca:\n- id: a\n  crl: b\n".to_string(),
+                "crl",
+            ),
+            (
+                "gateway_server:\n  port: 30000\n  allowed_ips: [10.0.0.1]\n".to_string(),
+                "allowed_ips",
+            ),
+            (
+                "gateway_clients:\n  b:\n    remote_host: 10.0.0.1:30000\n    allow_forward: true\n"
+                    .to_string(),
+                "allow_forward",
+            ),
+        ] {
+            let err = SettingsModel::from_yaml("settings", content.as_bytes()).unwrap_err();
+            assert!(
+                err.contains(&format!("unknown field `{key}`")),
+                "{content}: {err}"
+            );
+
+            // One of the first level is told without a line: it is of the whole file.
+            assert!(
+                err.contains(" at line ") || content.starts_with(key),
+                "{content}: {err}"
+            );
+        }
     }
 
     /// The hosts may all be in the included files: a file without them - or with `hosts:` and

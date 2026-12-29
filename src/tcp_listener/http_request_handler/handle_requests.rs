@@ -41,7 +41,7 @@ pub async fn handle_requests(
     let endpoint = proxy_pass.endpoint_info.host_endpoint.as_str();
     let endpoint_debug = crate::app::APP_CTX.debug_flags.is_endpoint_debug(endpoint);
     let ip = connection_ip.get_ip_log();
-    let req_str: String = format!("[{}]{:?}", req.method(), req.uri());
+    let req_str: String = format!("[{}]{}", req.method(), crate::types::LoggedUri(req.uri()));
     let sw = StopWatch::new();
     if endpoint_debug {
         crate::app::APP_CTX.proxy_logs.write(

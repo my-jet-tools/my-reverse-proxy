@@ -38,7 +38,7 @@ use crate::types::{ConnectionIp, ProtectedString};
 /// Headers which can not be required (as [`header_name_is`] takes a name): a request can not go
 /// on without them - they carry its host, its body, its connection -, or the proxy writes them
 /// itself, or their value is never the same twice.
-const NOT_REQUIRABLE: [&str; 19] = [
+const NOT_REQUIRABLE: [&str; 22] = [
     "host",
     "content-length",
     "transfer-encoding",
@@ -51,8 +51,11 @@ const NOT_REQUIRABLE: [&str; 19] = [
     "expect",
     "cookie",
     "x-forwarded-for",
+    "forwarded",
     "x-real-ip",
     "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
     "cf-connecting-ip",
     "cf-connecting-ipv6",
     "cf-ipcountry",

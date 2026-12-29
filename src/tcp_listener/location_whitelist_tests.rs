@@ -1301,12 +1301,6 @@ async fn x_forwarded_user_is_the_email_of_a_google_sign_in() {
 
     const EMAIL: &str = "someone@example.com";
 
-    let cookie = format!(
-        "{}={}",
-        crate::consts::AUTHORIZED_COOKIE_NAME,
-        crate::google_auth::token::generate(EMAIL)
-    );
-
     let endpoints = [
         Endpoint::Https,
         Endpoint::Https2OverH2,
@@ -1317,6 +1311,11 @@ async fn x_forwarded_user_is_the_email_of_a_google_sign_in() {
 
     for endpoint in endpoints {
         let id = unique_id("forwarded_user");
+        let cookie = format!(
+            "{}={}",
+            crate::consts::AUTHORIZED_COOKIE_NAME,
+            crate::google_auth::token::generate(&format!("{id}_g_auth"), EMAIL)
+        );
 
         let sent = forwarded_user_probe(
             endpoint,
@@ -1340,6 +1339,100 @@ async fn x_forwarded_user_is_the_email_of_a_google_sign_in() {
         endpoints
             .map(|endpoint| (endpoint, expected.clone()))
             .to_vec()
+    );
+}
+
+/// The sign-in of `google_auth` is between the client and the proxy: the upstream gets the other
+/// cookies of the client and not this one, whether they come in one `Cookie` header or - as
+/// browsers send them over h2 - in several, and the sign-in is found in any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upstream_gets_every_cookie_but_the_google_sign_in() {
+    my_tls::install_default_crypto_providers();
+
+    let mut seen = Vec::new();
+
+    for endpoint in [
+        Endpoint::Https,
+        Endpoint::Https2OverH2,
+        Endpoint::Https2OverHttp1,
+    ] {
+        let id = unique_id("sign_in_cookie");
+        let g_auth_id = format!("{id}_g_auth");
+
+        let sign_in = format!(
+            "{}={}",
+            crate::consts::AUTHORIZED_COOKIE_NAME,
+            crate::google_auth::token::generate(&g_auth_id, "someone@example.com")
+        );
+
+        let in_one_header = format!("theme=dark; {sign_in}; lang=en");
+
+        let mut requests = vec![
+            vec![("cookie", in_one_header.as_str())],
+            vec![("cookie", sign_in.as_str())],
+        ];
+
+        if endpoint == Endpoint::Https2OverH2 {
+            requests.push(vec![
+                ("cookie", "theme=dark"),
+                ("cookie", sign_in.as_str()),
+                ("cookie", "lang=en"),
+            ]);
+        }
+
+        let upstream = Upstream::start().await;
+        let port = free_port().await;
+
+        apply_settings(&format!(
+            "hosts:\n  localhost:{port}:\n    endpoint:\n      type: {endpoint_type}\n      google_auth: {g_auth_id}\n    locations:\n    - proxy_pass_to: {proxy_pass_to}\ng_auth:\n  {g_auth_id}:\n    client_id: test-client-id\n    client_secret: test-client-secret\n    whitelisted_domains: example.com\n",
+            endpoint_type = endpoint.type_name(),
+            proxy_pass_to = endpoint.proxy_pass_to(upstream.port),
+        ))
+        .await;
+        serve(port);
+
+        for headers in &requests {
+            let reply = send(
+                endpoint.client(),
+                port,
+                "localhost",
+                &format!("localhost:{port}"),
+                headers,
+            )
+            .await;
+
+            assert_eq!(reply.status, Some(200), "{endpoint:?}: {reply:?}");
+        }
+
+        let cookies: Vec<Vec<String>> = upstream
+            .requests()
+            .iter()
+            .map(|request| {
+                request
+                    .lines()
+                    .filter(|line| line.starts_with("cookie:"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+
+        println!("  {:<24} {cookies:?}", endpoint.column());
+        seen.push(cookies);
+    }
+
+    let in_one_header = vec!["cookie: theme=dark; lang=en".to_string()];
+    let in_several = vec![
+        "cookie: theme=dark".to_string(),
+        "cookie: lang=en".to_string(),
+    ];
+
+    assert_eq!(
+        seen,
+        [
+            vec![in_one_header.clone(), vec![]],
+            vec![in_one_header.clone(), vec![], in_several],
+            vec![in_one_header, vec![]],
+        ]
     );
 }
 
@@ -1388,6 +1481,75 @@ async fn x_forwarded_user_and_clientcertid_are_the_cn_and_serial_of_a_client_cer
             .map(|endpoint| (endpoint, expected.clone()))
             .to_vec()
     );
+}
+
+/// A CN is whatever the ca wrote. One with a line break in it is no name a header can carry: the
+/// upstream gets neither a part of it nor another header, and the request is served as one of nobody
+/// - of the user `modify_http_headers` puts into a header of its own too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cn_which_can_not_be_in_a_header_is_not_sent() {
+    my_tls::install_default_crypto_providers();
+
+    let certificate = ClientCertificate::issue("admin\r\nX-Added: by-the-cn", 43).await;
+
+    for endpoint in [
+        Endpoint::Https,
+        Endpoint::Https2OverH2,
+        Endpoint::Https2OverHttp1,
+    ] {
+        let upstream = Upstream::start().await;
+        let port = free_port().await;
+
+        let user = "- name: x-user\n            value: ${CLIENT_CERT_CN}";
+        let yaml = format!(
+            r#"hosts:
+  localhost:{port}:
+    endpoint:
+      type: {endpoint_type}
+      client_certificate_ca: {ca_id}
+    locations:
+    - proxy_pass_to: http://127.0.0.1:{upstream_port}
+      modify_http_headers:
+        add:
+          request:
+          {user}
+          response:
+          {user}
+client_certificate_ca:
+- id: {ca_id}
+"#,
+            endpoint_type = endpoint.type_name(),
+            ca_id = certificate.ca_id,
+            upstream_port = upstream.port,
+        );
+
+        apply_settings(&yaml).await;
+        serve(port);
+
+        let reply = send_with_certificate(
+            endpoint.client(),
+            port,
+            "localhost",
+            &format!("localhost:{port}"),
+            &[],
+            Some(&certificate),
+        )
+        .await;
+
+        let outcome = Outcome::new(reply, &upstream).await;
+        assert!(outcome.served(), "{endpoint:?}: {outcome:#?}");
+
+        let request = outcome.upstream_requests[0].to_ascii_lowercase();
+        let response = outcome.response_headers.to_ascii_lowercase();
+        for header in ["x-user", "x-forwarded-user", "x-added", "admin"] {
+            assert!(!request.contains(header), "{endpoint:?}: {request}");
+            assert!(!response.contains(header), "{endpoint:?}: {response}");
+        }
+        assert!(
+            request.contains("x-forwarded-clientcertid: 43"),
+            "{request}"
+        );
+    }
 }
 
 /// The h1 pipeline passes a head on as the client wrote it, so a client can spell the header in
@@ -1543,7 +1705,7 @@ fn forwarded_user_lines(upstream_request: &str) -> Vec<String> {
 /// A client-certificate ca made for one test - loaded into the proxy under an id of its own,
 /// since the certificate cache is shared by every test - and a certificate it issued, with the
 /// serial `serial` as ca-api numbers them.
-struct ClientCertificate {
+pub(super) struct ClientCertificate {
     ca_id: String,
     cert: CertificateDer<'static>,
     key: Vec<u8>,
@@ -1941,7 +2103,9 @@ fn settings_yaml(
     }
 
     if setup.location_countries_are_not_declared {
-        location_lines.push_str(&format!("      whitelisted_country: {id}_location_countries\n"));
+        location_lines.push_str(&format!(
+            "      whitelisted_country: {id}_location_countries\n"
+        ));
     }
 
     if let Some(countries) = setup.endpoint_countries {
@@ -1951,7 +2115,9 @@ fn settings_yaml(
     }
 
     if setup.endpoint_countries_are_not_declared {
-        endpoint_lines.push_str(&format!("      whitelisted_country: {id}_endpoint_countries\n"));
+        endpoint_lines.push_str(&format!(
+            "      whitelisted_country: {id}_endpoint_countries\n"
+        ));
     }
 
     if setup.location_api_keys_auth {
@@ -2006,7 +2172,7 @@ fn yaml_list(items: &[&str]) -> String {
         .collect()
 }
 
-fn unique_id(prefix: &str) -> String {
+pub(super) fn unique_id(prefix: &str) -> String {
     format!(
         "{prefix}_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -2023,7 +2189,7 @@ fn unique_id(prefix: &str) -> String {
 /// `~/.my-reverse-proxy`, and `${variables}` are not substituted (the settings here have none, so
 /// `SettingsCompiled::populate` would copy every field as it is). The flow swaps the whole port
 /// map in; here the ports are added to it, to leave the ports of other tests alone.
-async fn apply_settings(yaml: &str) {
+pub(super) async fn apply_settings(yaml: &str) {
     if let Err(err) = try_apply_settings(yaml).await {
         panic!("{err}\n{yaml}");
     }
@@ -2089,7 +2255,7 @@ async fn try_apply_settings(yaml: &str) -> Result<(), String> {
 
 /// The accept loop the proxy runs for a tcp port. `sync_endpoints` starts it on 0.0.0.0; here it
 /// is on the loopback.
-fn serve(port: u16) {
+pub(super) fn serve(port: u16) {
     super::start_listen_tcp_server(SocketAddr::from(([127, 0, 0, 1], port)));
 }
 
@@ -2316,7 +2482,7 @@ async fn connect_from(peer: Peer, port: u16) -> TcpStream {
     panic!("nothing listens on {}", SocketAddr::new(ip, port));
 }
 
-async fn connect_tls(
+pub(super) async fn connect_tls(
     port: u16,
     server_name: &str,
     alpn: &[u8],
@@ -2344,7 +2510,8 @@ async fn connect_tls_offering(
     alpn: &[&[u8]],
     certificate: Option<&ClientCertificate>,
 ) -> Result<TlsStream<TcpStream>, String> {
-    let builder = rustls::ClientConfig::builder()
+    let builder = crate::ssl::client_config_builder(rustls::DEFAULT_VERSIONS)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert));
 
@@ -2679,8 +2846,11 @@ const HTTP_ENDPOINTS: [Endpoint; 5] = [
 const CLIENT_IP_FORGED: &[(&str, &str)] = &[
     ("x-forwarded-for", "8.8.8.8"),
     ("x_forwarded_for", "8.8.8.8"),
+    ("forwarded", "for=8.8.8.8"),
     ("x-real-ip", "8.8.8.8"),
     ("true-client-ip", "8.8.8.8"),
+    ("x-client-ip", "8.8.8.8"),
+    ("x-cluster-client-ip", "8.8.8.8"),
 ];
 
 /// An endpoint of `endpoint`'s type in front of the upstream, with `endpoint_lines` added to it,
@@ -2746,11 +2916,14 @@ async fn client_ip_probe_from(
 
 /// The lines of an upstream request's head which tell who the client is, sorted.
 fn client_ip_lines(upstream_request: &str) -> Vec<String> {
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 11] = [
         "x-forwarded-for:",
         "x_forwarded_for:",
+        "forwarded:",
         "x-real-ip:",
         "true-client-ip:",
+        "x-client-ip:",
+        "x-cluster-client-ip:",
         "cf-connecting-ip:",
         "cf_connecting_ip:",
         "cf-ipcountry:",
@@ -4056,5 +4229,36 @@ async fn a_websocket_of_an_app_naming_its_socket_url_is_not_refused() {
             !outcome.refused_as_cross_site() && outcome.upstream_requests.len() == 1,
             "{endpoint:?}, {request:?}: {outcome:#?}"
         );
+    }
+}
+
+/// The bridge of a `type: mcp` endpoint reads no request, so no `CF-Connecting-IP` either: its
+/// allow-list is of the peer of the connection, a Cloudflare server too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_allow_list_of_an_mcp_endpoint_is_of_the_peer_whoever_it_is() {
+    my_tls::install_default_crypto_providers();
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+    if no_cloudflare_peer_here() {
+        return;
+    }
+
+    for peer in [Peer::Direct, Peer::Cloudflare] {
+        for cloudflare_line in ["", "      cloudflare: false\n"] {
+            for (listed, is_served) in [("198.51.100.4", false), ("*", true)] {
+                let list_id = unique_id("mcp-peer");
+                let endpoint_lines = format!("{cloudflare_line}      whitelisted_ip: {list_id}\n");
+                let sections = format!("ip_white_lists:\n  {list_id}:\n    - \"{listed}\"\n");
+
+                let outcome =
+                    client_ip_probe_from(peer, Endpoint::Mcp, &endpoint_lines, &sections, &[])
+                        .await;
+
+                assert_eq!(
+                    (outcome.served(), outcome.refused()),
+                    (is_served, !is_served),
+                    "{peer:?}, {cloudflare_line:?}, {listed} is let in: {outcome:#?}"
+                );
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! of the store; its client is started as soon as it is set, and stopped when it is removed. See
 //! docs/secure-parameters.md.
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 mod set_gateway_connection_action;
 pub use set_gateway_connection_action::*;

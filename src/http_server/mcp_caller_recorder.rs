@@ -6,6 +6,9 @@ use rust_extensions::date_time::DateTimeAsMicroseconds;
 /// In front of MCP: writes down where every request of an MCP session comes from - the tools run
 /// apart from the requests which call them, and the ones which need admin mode check the session
 /// against the address it was opened from. It answers nothing itself.
+///
+/// Whatever the path of the request is: the ones MCP answers are for the MCP middleware to tell, and
+/// a second opinion about them here would leave out some of them.
 pub struct McpCallerRecorder;
 
 #[async_trait::async_trait]
@@ -14,13 +17,6 @@ impl HttpServerMiddleware for McpCallerRecorder {
         &self,
         ctx: &mut HttpContext,
     ) -> Option<Result<HttpOkResult, HttpFailResult>> {
-        let path = ctx.request.get_path();
-        let path = path.as_str();
-
-        if path != "/mcp" && !path.starts_with("/mcp/") {
-            return None;
-        }
-
         let session_id = ctx
             .request
             .get_headers()

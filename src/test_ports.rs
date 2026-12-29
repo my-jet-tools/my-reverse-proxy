@@ -9,9 +9,64 @@
 //! takes its port from it - `start_endpoint_with_settings` among them. An upstream fixture may bind
 //! port 0: no configuration is looked up by its port.
 
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    sync::{LazyLock, Mutex},
+};
 
 static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// What is served at [`control_port`], whatever the request is.
+pub const CONTROL_PORT_ANSWER: &str = "the control port";
+
+/// The control port of the `APP_CTX` of the tests: listened at, on the loopback, for the whole run.
+/// Threads of its own serve it - the tasks of a test end with the runtime of the test. The control
+/// port server itself is started by the tests of it, each on a port of its own.
+pub fn control_port() -> u16 {
+    static PORT: LazyLock<u16> = LazyLock::new(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                std::thread::spawn(move || answer_requests(connection));
+            }
+        });
+
+        port
+    });
+
+    *PORT
+}
+
+/// Requests with no body, one after another, till the client leaves. `Peer` of an answer is the
+/// address the connection comes from.
+fn answer_requests(mut connection: std::net::TcpStream) {
+    let Ok(peer) = connection.peer_addr() else {
+        return;
+    };
+
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nPeer: {peer}\r\nContent-Length: {}\r\n\r\n{CONTROL_PORT_ANSWER}",
+        CONTROL_PORT_ANSWER.len()
+    );
+
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 1024];
+
+    while let Ok(size @ 1..) = connection.read(&mut buffer) {
+        head.extend_from_slice(&buffer[..size]);
+
+        if head.ends_with(b"\r\n\r\n") {
+            head.clear();
+
+            if connection.write_all(answer.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+}
 
 /// A port nothing listens on now, which no test of this run was handed before.
 pub async fn free_port() -> u16 {

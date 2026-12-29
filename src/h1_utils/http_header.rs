@@ -68,8 +68,14 @@ impl<'s> HttpHeader<'s> {
         }
     }
 
+    /// A plain number: digits and nothing else, no sign either.
     pub fn get_usize_value(&self) -> Option<usize> {
         let value = self.get_value_as_str()?;
+
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+
         value.parse().ok()
     }
 }

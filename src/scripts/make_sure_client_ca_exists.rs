@@ -54,12 +54,13 @@ pub async fn make_sure_client_ca_exists<'s>(
 
     let client_ca_id = SslCertificateIdRef::new(client_ca_id);
 
-    let client_ca_is_loaded = crate::app::APP_CTX
+    let loaded = crate::app::APP_CTX
         .ssl_certificates_cache
-        .read(|config| config.client_ca.has_certificate(client_ca_id))
+        .read(|config| config.client_ca.get(client_ca_id))
         .await;
 
-    if client_ca_is_loaded {
+    if let Some(loaded) = loaded {
+        super::apply_changed_ca_sources(settings_model, configured, &loaded).await?;
         return Ok(Some(requirement));
     }
 

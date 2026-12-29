@@ -12,7 +12,7 @@ impl ChunkHeader {
 }
 
 /// 16 hex digits are a `u64`: a longer size line is not a size.
-const MAX_CHUNK_SIZE_DIGITS: usize = 16;
+pub const MAX_CHUNK_SIZE_DIGITS: usize = 16;
 
 fn get_chunk_size(chunk: &[u8], len: usize) -> Result<usize, ProxyServerError> {
     let digits = &chunk[..len];

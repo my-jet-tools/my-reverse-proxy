@@ -1,26 +1,32 @@
-use std::{
-    collections::HashMap,
-    sync::{atomic::AtomicBool, Arc},
-};
+use std::{collections::HashMap, sync::Arc};
 
+use ed25519_dalek::VerifyingKey;
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    client::GatewaySigningKey, server::GatewayServerKeys, session::CompressionLevel,
-    TcpGatewayConnection,
+    client::TcpGatewayClientParams,
+    server::{GatewayServerKeys, TcpGatewayServerParams},
+    session::CompressionLevel,
+    GatewaySigningKey, TcpGatewayConnection,
 };
 
 pub struct TcpGatewayInner {
     pub gateway_id: Arc<String>,
     pub gateway_host: Arc<String>,
-    running: AtomicBool,
+    /// Cancelled when the server or the client is stopped, for good.
+    stopped: CancellationToken,
     connection: Mutex<HashMap<String, Arc<TcpGatewayConnection>>>,
     pub allow_incoming_forward_connections: bool,
+    /// A client: the certificates it asks its server for, and all it takes.
     pub sync_ssl_certificates: Vec<String>,
     /// A server: who it lets in.
     pub authorized_keys: Option<Arc<GatewayServerKeys>>,
-    /// A client: where it takes the key its handshake is signed with, at every connect.
+    /// Where this end takes the key it proves who it is with, at every handshake. A client always
+    /// has one, a server may go without.
     pub signing_key: Option<GatewaySigningKey>,
+    /// A client: the key its server has to hold, when it is checked.
+    pub server_public_key: Option<VerifyingKey>,
     /// A client: what the batches of its gateway connection are packed with, in both directions -
     /// it says so in its handshake. A server has no say of its own: it packs with the level each
     /// of its clients asks for.
@@ -28,42 +34,33 @@ pub struct TcpGatewayInner {
 }
 
 impl TcpGatewayInner {
-    pub fn new_server(
-        gateway_id: String,
-        addr: String,
-        authorized_keys: GatewayServerKeys,
-    ) -> Self {
+    pub fn new_server(gateway_id: String, params: TcpGatewayServerParams) -> Self {
         Self {
             gateway_id: Arc::new(gateway_id),
-            gateway_host: Arc::new(addr),
-            running: AtomicBool::new(true),
+            gateway_host: Arc::new(params.listen),
+            stopped: CancellationToken::new(),
             connection: Mutex::default(),
             allow_incoming_forward_connections: true,
             sync_ssl_certificates: Vec::new(),
-            authorized_keys: Some(Arc::new(authorized_keys)),
-            signing_key: None,
+            authorized_keys: Some(Arc::new(params.authorized_keys)),
+            signing_key: params.signing_key,
+            server_public_key: None,
             compression: CompressionLevel::OFF,
         }
     }
 
-    pub fn new_client(
-        gateway_id: String,
-        addr: String,
-        signing_key: GatewaySigningKey,
-        allow_incoming_forward_connections: bool,
-        sync_ssl_certificates: Vec<String>,
-        compression: CompressionLevel,
-    ) -> Self {
+    pub fn new_client(params: TcpGatewayClientParams) -> Self {
         Self {
-            gateway_id: Arc::new(gateway_id),
-            gateway_host: Arc::new(addr),
-            running: AtomicBool::new(true),
+            gateway_id: Arc::new(params.id),
+            gateway_host: Arc::new(params.remote_endpoint),
+            stopped: CancellationToken::new(),
             connection: Mutex::default(),
-            allow_incoming_forward_connections,
-            sync_ssl_certificates,
+            allow_incoming_forward_connections: params.allow_incoming_forward_connections,
+            sync_ssl_certificates: params.sync_ssl_certificates,
             authorized_keys: None,
-            signing_key: Some(signing_key),
-            compression,
+            signing_key: Some(params.signing_key),
+            server_public_key: params.server_public_key,
+            compression: params.compression,
         }
     }
 
@@ -112,11 +109,15 @@ impl TcpGatewayInner {
     }
 
     pub fn stop(&self) {
-        self.running
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stopped.cancel();
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(std::sync::atomic::Ordering::Relaxed)
+        !self.stopped.is_cancelled()
+    }
+
+    /// Returns once the server or the client is stopped.
+    pub async fn stopped(&self) {
+        self.stopped.cancelled().await
     }
 }

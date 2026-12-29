@@ -1,6 +1,9 @@
 use super::*;
 use rust_extensions::{slice_of_u8_utils::SliceOfU8Ext, str_utils::StrUtils};
 
+/// The empty line behind the last header, with the end of that header.
+const END_OF_HEAD: &[u8] = b"\r\n\r\n";
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum HttpContentLength {
     None,
@@ -15,6 +18,11 @@ pub struct Http1Headers {
     pub host_value: Option<HeaderPosition>,
     pub cookie_value: Option<HeaderPosition>,
     pub upgrade_value: Option<HeaderPosition>,
+    pub connection: ConnectionHeader,
+    /// The head gives the length of the body twice, and not the same one - or gives it in a way
+    /// the proxy does not know, a `Transfer-Encoding` other than `chunked`: whoever reads it next
+    /// may find another end of the body than `content_length` says.
+    pub framing_is_ambiguous: bool,
 }
 
 impl Http1Headers {
@@ -62,6 +70,17 @@ impl Http1Headers {
         Ok(Self::parse_after_first_line(src, first_line_end))
     }
 
+    /// The head of an answer of an upstream: [`Self::try_parse`] - and an error for a head which is
+    /// there whole and does not parse. Nothing which comes after it can change that.
+    pub fn try_parse_response(src: &[u8]) -> Result<Option<Self>, &'static str> {
+        match Self::try_parse(src)? {
+            None if src.find_sequence_pos(END_OF_HEAD, 0).is_some() => {
+                Err("A response head which does not parse")
+            }
+            parsed => Ok(parsed),
+        }
+    }
+
     /// The head of a client's request: [`Self::try_parse`] - and an error for a head which could
     /// be read another way than this one.
     ///
@@ -82,7 +101,7 @@ impl Http1Headers {
         let parsed = Self::try_parse(src)?;
 
         // The head is whole once the empty line is there. Until then, more is read.
-        if src.find_sequence_pos(b"\r\n\r\n", 0).is_none() {
+        if src.find_sequence_pos(END_OF_HEAD, 0).is_none() {
             return Ok(None);
         }
 
@@ -101,11 +120,14 @@ impl Http1Headers {
         const CONTENT_LEN_HEADER: &[u8] = b"content-length";
         const TRANSFER_ENCODING_HEADER: &[u8] = b"transfer-encoding";
         const UPGRADE_HEADER: &[u8] = b"upgrade";
+        const CONNECTION_HEADER: &[u8] = b"connection";
 
         let mut host_value = None;
         let mut cookie_value = None;
         let mut upgrade_value = None;
+        let mut connection = ConnectionHeader::default();
         let mut content_length = HttpContentLength::None;
+        let mut framing_is_ambiguous = false;
 
         let mut header_start_pos = first_line_end + crate::consts::HTTP_CR_LF.len();
         loop {
@@ -117,7 +139,9 @@ impl Http1Headers {
                     host_value,
                     cookie_value,
                     upgrade_value,
+                    connection,
                     content_length,
+                    framing_is_ambiguous,
                     end: end + crate::consts::HTTP_CR_LF.len(),
                 });
             }
@@ -129,14 +153,23 @@ impl Http1Headers {
             } else if http_header.is_my_header_name(COOKIE_HEADER) {
                 cookie_value = Some(http_header.get_value());
             } else if http_header.is_my_header_name(CONTENT_LEN_HEADER) {
-                content_length = HttpContentLength::Known(http_header.get_usize_value()?);
+                let size = HttpContentLength::Known(http_header.get_usize_value()?);
+                framing_is_ambiguous |=
+                    content_length != HttpContentLength::None && content_length != size;
+                content_length = size;
             } else if http_header.is_my_header_name(TRANSFER_ENCODING_HEADER) {
                 let value = http_header.get_value_as_str()?;
                 if value.eq_case_insensitive("chunked") {
+                    framing_is_ambiguous |= content_length != HttpContentLength::None;
                     content_length = HttpContentLength::Chunked;
+                } else {
+                    framing_is_ambiguous = true;
                 }
             } else if http_header.is_my_header_name(UPGRADE_HEADER) {
                 upgrade_value = Some(http_header.get_value());
+            } else if http_header.is_my_header_name(CONNECTION_HEADER) {
+                let value = http_header.get_value();
+                connection.add(&src[value.start..value.end]);
             }
 
             header_start_pos = end + crate::consts::HTTP_CR_LF.len();
@@ -264,20 +297,7 @@ fn verify_request_lines(src: &[u8], headers: &Http1Headers) -> Result<(), &'stat
         let line = &src[pos..line_end];
         pos = line_end + crate::consts::HTTP_CR_LF.len();
 
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
-            return Err("A header line with no colon");
-        };
-
-        let name = &line[..colon];
-        let value = &line[colon + 1..];
-
-        if name.is_empty() || !name.iter().all(|byte| is_token_byte(*byte)) {
-            return Err("A header name which is not a token");
-        }
-
-        if !value.iter().all(|byte| is_field_value_byte(*byte)) {
-            return Err("A control character in a header value");
-        }
+        let (name, value) = verify_header_line(line)?;
 
         if name.eq_ignore_ascii_case(b"content-length") {
             content_lengths += 1;
@@ -314,6 +334,27 @@ fn verify_request_lines(src: &[u8], headers: &Http1Headers) -> Result<(), &'stat
     }
 
     Ok(())
+}
+
+/// The name and the value of a header line - without its line end - which is `name: value` and can
+/// be read as nothing else: the name is a token, and the value has no control character in it.
+pub fn verify_header_line(line: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
+    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        return Err("A header line with no colon");
+    };
+
+    let name = &line[..colon];
+    let value = &line[colon + 1..];
+
+    if name.is_empty() || !name.iter().all(|byte| is_token_byte(*byte)) {
+        return Err("A header name which is not a token");
+    }
+
+    if !value.iter().all(|byte| is_field_value_byte(*byte)) {
+        return Err("A control character in a header value");
+    }
+
+    Ok((name, value))
 }
 
 /// `tchar` of RFC 9110: what a header name is made of.

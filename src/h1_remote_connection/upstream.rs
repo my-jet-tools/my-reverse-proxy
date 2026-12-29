@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use rust_extensions::remote_endpoint::Scheme;
+
 use crate::configurations::*;
 
 use crate::h1_proxy_server::H1Writer;
@@ -41,6 +43,21 @@ pub struct OwnedUpstream {
     pub disconnect_trigger: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Kept alive for the lifetime of the read (ssh transports only).
     pub ssh_handler: Option<crate::app::SshSessionHandler>,
+}
+
+impl OwnedUpstream {
+    /// Whether the connection, which nobody was reading while it was idle, is no more where the
+    /// next answer starts: the upstream closed it - or sent something nobody asked for, which
+    /// would be taken for the answer to the next request.
+    pub fn is_out_of_step(&mut self) -> bool {
+        use futures::FutureExt;
+
+        // Looked at once, with no waiting: there is nothing to read of a connection in step.
+        self.response_read
+            .read_from_socket(&mut [0u8; 1])
+            .now_or_never()
+            .is_some()
+    }
 }
 
 impl Upstream {
@@ -113,8 +130,8 @@ impl Upstream {
                     );
                 }
                 MyReverseProxyRemoteEndpoint::Direct { remote_host } => {
-                    if let Some(scheme) = remote_host.get_scheme() {
-                        if scheme.is_https() {
+                    match upstream_scheme(remote_host) {
+                        Scheme::Https | Scheme::Wss => {
                             let (result, read_part, ssh_handler) = Http1ConnectionInner::connect::<
                                 tokio::io::ReadHalf<
                                     my_tls::tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
@@ -135,43 +152,63 @@ impl Upstream {
                                 ssh_handler
                             );
                         }
+                        // A unix socket upstream of an `mcp` or an `http` location - a
+                        // `unix+http://` url, or the bare path of the socket file.
+                        #[cfg(unix)]
+                        Scheme::UnixSocket => {
+                            let (result, read_part, ssh_handler) =
+                                Http1ConnectionInner::connect::<
+                                    tokio::io::ReadHalf<tokio::net::UnixStream>,
+                                    tokio::net::UnixStream,
+                                >(
+                                    None, None, None, remote_host, proxy_pass_to.connect_timeout
+                                )
+                                .await?;
+                            owned!(
+                                UpstreamInner::Http1UnixSocket(result),
+                                result,
+                                read_part,
+                                ssh_handler
+                            );
+                        }
+                        // Not reached: compiling the settings refuses a unix socket upstream on
+                        // this platform.
+                        #[cfg(not(unix))]
+                        Scheme::UnixSocket => Err(NetworkError::OtherStr(
+                            crate::consts::UNIX_SOCKETS_NOT_SUPPORTED,
+                        )),
+                        Scheme::Http | Scheme::Ws => {
+                            let timeout = proxy_pass_to.connect_timeout;
+
+                            // The control port is plain http: a TLS upstream is never it.
+                            let (result, read_part, ssh_handler) =
+                                if proxy_pass_to.may_be_control_port {
+                                    Http1ConnectionInner::connect::<_, tokio::net::TcpStream>(
+                                        None,
+                                        None,
+                                        None,
+                                        remote_host,
+                                        timeout,
+                                    )
+                                    .await?
+                                } else {
+                                    Http1ConnectionInner::connect::<_, UpstreamOfRequest>(
+                                        None,
+                                        None,
+                                        None,
+                                        remote_host,
+                                        timeout,
+                                    )
+                                    .await?
+                                };
+                            owned!(
+                                UpstreamInner::Http1Direct(result),
+                                result,
+                                read_part,
+                                ssh_handler
+                            );
+                        }
                     }
-                    // A unix socket upstream of an `mcp` or an `http` location - a
-                    // `unix+http://` url, or the bare path of the socket file.
-                    #[cfg(unix)]
-                    if matches!(
-                        upstream_scheme(remote_host),
-                        Some(rust_extensions::remote_endpoint::Scheme::UnixSocket)
-                    ) {
-                        let (result, read_part, ssh_handler) =
-                            Http1ConnectionInner::connect::<
-                                tokio::io::ReadHalf<tokio::net::UnixStream>,
-                                tokio::net::UnixStream,
-                            >(
-                                None, None, None, remote_host, proxy_pass_to.connect_timeout
-                            )
-                            .await?;
-                        owned!(
-                            UpstreamInner::Http1UnixSocket(result),
-                            result,
-                            read_part,
-                            ssh_handler
-                        );
-                    }
-                    let (result, read_part, ssh_handler) =
-                        Http1ConnectionInner::connect::<
-                            tokio::io::ReadHalf<tokio::net::TcpStream>,
-                            tokio::net::TcpStream,
-                        >(
-                            None, None, None, remote_host, proxy_pass_to.connect_timeout
-                        )
-                        .await?;
-                    owned!(
-                        UpstreamInner::Http1Direct(result),
-                        result,
-                        read_part,
-                        ssh_handler
-                    );
                 }
             },
             #[cfg(unix)]

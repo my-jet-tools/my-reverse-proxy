@@ -391,7 +391,12 @@ async fn serve_from_server_to_client<
         let is_close = matches!(msg, Message::Close(_));
 
         if trace_payload && !have_traced_message {
-            log_scope.write(format!("WS Message to remote: {:?}", msg));
+            // What is in it is the application's, a token often.
+            log_scope.write(format!(
+                "WS Message to remote: {} bytes, {}",
+                ws_message_payload_len(&msg),
+                if msg.is_text() { "text" } else { "not text" }
+            ));
             have_traced_message = true;
         }
 

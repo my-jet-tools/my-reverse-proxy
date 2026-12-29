@@ -9,17 +9,20 @@ use x25519_dalek::PublicKey;
 
 use crate::tcp_gateway::session::{CompressionLevel, SessionKeys, FRAME_KEY_LEN};
 
-/// Version 2: the frames are sealed with AES-256-GCM under a key per direction, a frame carries
-/// a batch, and the client says in its handshake what the batches are packed with. The two ends
-/// of a gateway connection are the same version: a peer of another one is refused here.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Version 3: the server proves who it is, when it has a key of its own - [`ServerIdentity`]. The
+/// frames are the ones of version 2: sealed with AES-256-GCM under a key per direction, each with a
+/// batch in it, packed the way the client says in its handshake. The two ends of a gateway
+/// connection are the same version: a peer of another one is refused here.
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const HANDSHAKE_TIMESTAMP_TOLERANCE_SECS: i64 = 60;
-const HKDF_INFO: &[u8] = b"gateway-session-v2";
+const HKDF_INFO: &[u8] = b"gateway-session-v3";
 const SESSION_KEY_LEN: usize = 2 * FRAME_KEY_LEN;
 const HANDSHAKE_FRAME_HEADER_LEN: usize = 4;
 const MAX_HANDSHAKE_FRAME_LEN: usize = 4096;
 const MAX_GATEWAY_NAME_LEN: usize = 256;
-const SIGNED_TRANSCRIPT_PREFIX: &[u8] = b"gateway-handshake-v2:";
+const SIGNED_TRANSCRIPT_PREFIX: &[u8] = b"gateway-handshake-v3:";
+/// Another one than of the client: what one end signs is never taken for a signature of the other.
+const SERVER_TRANSCRIPT_PREFIX: &[u8] = b"gateway-server-handshake-v3:";
 
 const X25519_PUB_LEN: usize = 32;
 const ED25519_PUB_LEN: usize = 32;
@@ -39,6 +42,16 @@ pub struct ClientHandshakeFrame {
 pub struct ServerHandshakeFrame {
     pub protocol_version: u8,
     pub server_eph_pub: [u8; X25519_PUB_LEN],
+    /// `None` - the server has no key of its own.
+    pub identity: Option<ServerIdentity>,
+}
+
+/// Who the server is: its long-term public key, and the proof that this answer is of the one who
+/// holds it.
+pub struct ServerIdentity {
+    pub server_id_pub: [u8; ED25519_PUB_LEN],
+    /// Over the ephemeral keys of both ends, so it is good for this connection alone.
+    pub signature: [u8; SIGNATURE_LENGTH],
 }
 
 pub fn signed_transcript(
@@ -56,6 +69,13 @@ pub fn signed_transcript(
     buf.push(compression.as_u8());
     buf.extend_from_slice(gateway_name.as_bytes());
     buf
+}
+
+fn server_transcript(
+    client_eph_pub: &[u8; X25519_PUB_LEN],
+    server_eph_pub: &[u8; X25519_PUB_LEN],
+) -> Vec<u8> {
+    [SERVER_TRANSCRIPT_PREFIX, client_eph_pub, server_eph_pub].concat()
 }
 
 pub fn build_client_handshake(
@@ -157,17 +177,62 @@ impl ClientHandshakeFrame {
 }
 
 impl ServerHandshakeFrame {
-    pub fn new(server_eph_pub: [u8; X25519_PUB_LEN]) -> Self {
+    const LEN: usize = 1 + X25519_PUB_LEN;
+    const LEN_WITH_IDENTITY: usize = Self::LEN + ED25519_PUB_LEN + SIGNATURE_LENGTH;
+
+    /// The answer to the client whose ephemeral key is `client_eph_pub`. `signing_key`: the key of
+    /// the server, when it has one.
+    pub fn new(
+        client_eph_pub: &[u8; X25519_PUB_LEN],
+        server_eph_pub: [u8; X25519_PUB_LEN],
+        signing_key: Option<&SigningKey>,
+    ) -> Self {
+        let identity = signing_key.map(|signing_key| ServerIdentity {
+            server_id_pub: signing_key.verifying_key().to_bytes(),
+            signature: signing_key
+                .sign(&server_transcript(client_eph_pub, &server_eph_pub))
+                .to_bytes(),
+        });
+
         Self {
             protocol_version: PROTOCOL_VERSION,
             server_eph_pub,
+            identity,
         }
     }
 
+    /// The key the server has proved to hold, `None` - it has none. `client_eph_pub`: the
+    /// ephemeral key of this client, the one it has sent for this connection.
+    pub fn verify_identity(
+        &self,
+        client_eph_pub: &[u8; X25519_PUB_LEN],
+    ) -> Result<Option<VerifyingKey>, String> {
+        let Some(identity) = self.identity.as_ref() else {
+            return Ok(None);
+        };
+
+        let key = VerifyingKey::from_bytes(&identity.server_id_pub)
+            .map_err(|err| format!("ServerHandshake: invalid Ed25519 public key bytes: {err}"))?;
+
+        key.verify_strict(
+            &server_transcript(client_eph_pub, &self.server_eph_pub),
+            &Signature::from_bytes(&identity.signature),
+        )
+        .map_err(|err| format!("ServerHandshake: signature verification failed: {err}"))?;
+
+        Ok(Some(key))
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(1 + X25519_PUB_LEN);
+        let mut body = Vec::with_capacity(Self::LEN_WITH_IDENTITY);
         body.push(self.protocol_version);
         body.extend_from_slice(&self.server_eph_pub);
+
+        if let Some(identity) = self.identity.as_ref() {
+            body.extend_from_slice(&identity.server_id_pub);
+            body.extend_from_slice(&identity.signature);
+        }
+
         prepend_length(body)
     }
 
@@ -181,30 +246,48 @@ impl ServerHandshakeFrame {
             }
         }
 
-        if body.len() != 1 + X25519_PUB_LEN {
+        if body.len() != Self::LEN && body.len() != Self::LEN_WITH_IDENTITY {
             return Err(format!(
-                "ServerHandshake: unexpected length {} (want {})",
+                "ServerHandshake: unexpected length {} (want {} or {})",
                 body.len(),
-                1 + X25519_PUB_LEN
+                Self::LEN,
+                Self::LEN_WITH_IDENTITY
             ));
         }
-        let protocol_version = body[0];
-        let mut server_eph_pub = [0u8; X25519_PUB_LEN];
-        server_eph_pub.copy_from_slice(&body[1..]);
+
+        let mut cursor = 0usize;
+        let protocol_version = read_u8(body, &mut cursor)?;
+        let server_eph_pub = read_array(body, &mut cursor)?;
+
+        let identity = if cursor < body.len() {
+            Some(ServerIdentity {
+                server_id_pub: read_array(body, &mut cursor)?,
+                signature: read_array(body, &mut cursor)?,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             protocol_version,
             server_eph_pub,
+            identity,
         })
     }
 }
 
 /// The keys of the gateway connection: one for what the client sends, one for what the server
-/// sends.
+/// sends. Refused: an ephemeral key of the peer with which the secret is the same whatever the key
+/// of this side is.
 pub fn derive_session_keys(
     client_eph_pub: &PublicKey,
     server_eph_pub: &PublicKey,
     shared: &x25519_dalek::SharedSecret,
-) -> SessionKeys {
+) -> Result<SessionKeys, String> {
+    if !shared.was_contributory() {
+        return Err("Handshake: the ephemeral key of the peer makes no secret".to_string());
+    }
+
     let mut salt = [0u8; X25519_PUB_LEN * 2];
     salt[..X25519_PUB_LEN].copy_from_slice(client_eph_pub.as_bytes());
     salt[X25519_PUB_LEN..].copy_from_slice(server_eph_pub.as_bytes());
@@ -212,7 +295,7 @@ pub fn derive_session_keys(
     let mut okm = zeroize::Zeroizing::new([0u8; SESSION_KEY_LEN]);
     hk.expand(HKDF_INFO, okm.as_mut())
         .expect("HKDF: 64 bytes is within Sha256 output limit");
-    SessionKeys::new(&okm)
+    Ok(SessionKeys::new(&okm))
 }
 
 pub fn validate_timestamp(timestamp_us: i64) -> Result<(), String> {
@@ -267,7 +350,7 @@ fn prepend_length(body: Vec<u8>) -> Vec<u8> {
 
 fn read_u8(buf: &[u8], cursor: &mut usize) -> Result<u8, String> {
     if *cursor + 1 > buf.len() {
-        return Err("ClientHandshake: truncated u8".to_string());
+        return Err("Handshake: truncated u8".to_string());
     }
     let value = buf[*cursor];
     *cursor += 1;
@@ -276,7 +359,7 @@ fn read_u8(buf: &[u8], cursor: &mut usize) -> Result<u8, String> {
 
 fn read_array<const N: usize>(buf: &[u8], cursor: &mut usize) -> Result<[u8; N], String> {
     if *cursor + N > buf.len() {
-        return Err(format!("ClientHandshake: truncated [u8; {N}]"));
+        return Err(format!("Handshake: truncated [u8; {N}]"));
     }
     let mut out = [0u8; N];
     out.copy_from_slice(&buf[*cursor..*cursor + N]);
@@ -296,13 +379,11 @@ fn read_u32(buf: &[u8], cursor: &mut usize) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::{OsRng, RngCore};
-
     use super::*;
 
     fn signing_key() -> SigningKey {
         let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
+        getrandom::fill(&mut seed).unwrap();
         SigningKey::from_bytes(&seed)
     }
 
@@ -375,13 +456,82 @@ mod tests {
         let err = ClientHandshakeFrame::decode(&body).err().unwrap();
         assert!(err.contains("unsupported protocol_version 1"), "{err}");
 
-        let mut server = ServerHandshakeFrame::new([5u8; X25519_PUB_LEN]).encode()
-            [HANDSHAKE_FRAME_HEADER_LEN..]
-            .to_vec();
-        assert!(ServerHandshakeFrame::decode(&server).is_ok());
-        server[0] = 1;
-        let err = ServerHandshakeFrame::decode(&server).err().unwrap();
-        assert!(err.contains("unsupported protocol_version 1"), "{err}");
+        for signing_key in [None, Some(&key)] {
+            let mut server = server_body(signing_key);
+            assert!(ServerHandshakeFrame::decode(&server).is_ok());
+            server[0] = 2;
+            let err = ServerHandshakeFrame::decode(&server).err().unwrap();
+            assert!(err.contains("unsupported protocol_version 2"), "{err}");
+        }
+    }
+
+    const CLIENT_EPH_PUB: [u8; X25519_PUB_LEN] = [3u8; X25519_PUB_LEN];
+
+    /// The answer to the client of [`CLIENT_EPH_PUB`], without the length it travels behind.
+    fn server_body(signing_key: Option<&SigningKey>) -> Vec<u8> {
+        let frame = ServerHandshakeFrame::new(&CLIENT_EPH_PUB, [5u8; X25519_PUB_LEN], signing_key);
+        frame.encode()[HANDSHAKE_FRAME_HEADER_LEN..].to_vec()
+    }
+
+    #[test]
+    fn a_server_proves_which_key_it_holds() {
+        let key = signing_key();
+
+        let frame = ServerHandshakeFrame::decode(&server_body(Some(&key))).unwrap();
+        assert_eq!(frame.server_eph_pub, [5u8; X25519_PUB_LEN]);
+        assert_eq!(
+            frame.verify_identity(&CLIENT_EPH_PUB),
+            Ok(Some(key.verifying_key()))
+        );
+
+        // One without a key says so.
+        let frame = ServerHandshakeFrame::decode(&server_body(None)).unwrap();
+        assert_eq!(frame.server_eph_pub, [5u8; X25519_PUB_LEN]);
+        assert_eq!(frame.verify_identity(&CLIENT_EPH_PUB), Ok(None));
+    }
+
+    /// The signature is of one connection: neither the ephemeral key of the server nor the one of
+    /// the client is another - and the key it is of is the one which has signed.
+    #[test]
+    fn the_proof_of_a_server_is_good_for_its_connection_alone() {
+        const SERVER_EPH_PUB_AT: usize = 1;
+        const SERVER_ID_PUB_AT: usize = 1 + X25519_PUB_LEN;
+        const SIGNATURE_AT: usize = SERVER_ID_PUB_AT + ED25519_PUB_LEN;
+
+        let body = server_body(Some(&signing_key()));
+
+        let frame = ServerHandshakeFrame::decode(&body).unwrap();
+        assert!(frame.verify_identity(&[4u8; X25519_PUB_LEN]).is_err());
+
+        for changed_at in [SERVER_EPH_PUB_AT, SIGNATURE_AT] {
+            let mut body = body.clone();
+            body[changed_at] ^= 1;
+            let frame = ServerHandshakeFrame::decode(&body).unwrap();
+            assert!(frame.verify_identity(&CLIENT_EPH_PUB).is_err());
+        }
+
+        let mut of_another = body.clone();
+        of_another[SERVER_ID_PUB_AT..SIGNATURE_AT]
+            .copy_from_slice(signing_key().verifying_key().as_bytes());
+        let frame = ServerHandshakeFrame::decode(&of_another).unwrap();
+        assert!(frame.verify_identity(&CLIENT_EPH_PUB).is_err());
+
+        for len in [0, 1, 32, 34, body.len() - 1] {
+            assert!(ServerHandshakeFrame::decode(&body[..len]).is_err(), "{len}");
+        }
+    }
+
+    /// With such an ephemeral key of a peer the secret is known to anybody.
+    #[test]
+    fn an_ephemeral_key_which_makes_no_secret_is_refused() {
+        for (peer, is_taken) in [([0u8; 32], false), ([9u8; 32], true)] {
+            let secret = x25519_dalek::EphemeralSecret::random();
+            let own = PublicKey::from(&secret);
+            let peer = PublicKey::from(peer);
+            let shared = secret.diffie_hellman(&peer);
+
+            assert_eq!(derive_session_keys(&own, &peer, &shared).is_ok(), is_taken);
+        }
     }
 
     /// A client of a build whose table is longer: the level it asks for is refused, and by

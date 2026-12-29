@@ -48,6 +48,7 @@ mod metrics;
 mod my_http2_client;
 mod network_stream;
 mod oauth;
+mod private_file;
 mod ssl;
 mod tcp_gateway;
 #[cfg(test)]

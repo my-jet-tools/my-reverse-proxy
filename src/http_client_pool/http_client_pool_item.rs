@@ -50,19 +50,21 @@ impl<
         req: &MyHttpRequest,
         request_timeout: std::time::Duration,
     ) -> Result<MyHttpResponse<TStream>, MyHttpClientError> {
-        let result = self
+        // Not one for the pool until the answer is here: whoever waits for it can leave in the
+        // middle, and the next request of the connection would wait behind this one.
+        self.discard();
+
+        let response = self
             .my_http_client
             .as_ref()
             .unwrap()
             .do_request(req, request_timeout)
-            .await;
+            .await?;
 
-        if result.is_err() {
-            self.disposed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.disposed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
-        result
+        Ok(response)
     }
 }
 

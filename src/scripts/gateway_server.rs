@@ -10,16 +10,12 @@ pub async fn set_gateway_server(
     input: GatewayServerInput,
 ) -> Result<StoredGatewayServer, SecureStoreError> {
     let server = input.check().map_err(SecureStoreError::Invalid)?;
+    APP_CTX.secure.check_gateway_server(&server)?;
 
-    if !APP_CTX.secure.is_initialized() {
-        return Err(SecureStoreError::NotInitialized);
-    }
-
-    let authorized_keys = &APP_CTX.secure.gateway_authorized_keys;
     let mut change = APP_CTX.gateway_server.change().await;
 
     change
-        .apply(Some(&server), authorized_keys)
+        .apply(Some(&server), &APP_CTX.secure)
         .await
         .map_err(SecureStoreError::Conflict)?;
 
@@ -27,7 +23,7 @@ pub async fn set_gateway_server(
         // Not kept: what the store keeps runs, as it will after a restart.
         let kept = APP_CTX.secure.gateway_server();
 
-        if let Err(again) = change.apply(kept.as_ref(), authorized_keys).await {
+        if let Err(again) = change.apply(kept.as_ref(), &APP_CTX.secure).await {
             println!("Gateway server of the secure store does not start again: {again}");
         }
 
@@ -47,7 +43,7 @@ pub async fn delete_gateway_server() -> Result<bool, SecureStoreError> {
     let deleted = APP_CTX.secure.delete_gateway_server().await?;
 
     change
-        .apply(None, &APP_CTX.secure.gateway_authorized_keys)
+        .apply(None, &APP_CTX.secure)
         .await
         .map_err(SecureStoreError::Conflict)?;
 
@@ -60,10 +56,7 @@ pub async fn start_gateway_server_of_store() {
 
     let mut change = APP_CTX.gateway_server.change().await;
 
-    match change
-        .apply(server.as_ref(), &APP_CTX.secure.gateway_authorized_keys)
-        .await
-    {
+    match change.apply(server.as_ref(), &APP_CTX.secure).await {
         Ok(()) => {
             if let Some(server) = server.as_ref() {
                 println!(
@@ -81,6 +74,8 @@ pub struct RunningGatewayServer {
     /// `true` - the one of the secure store; `false` - the one of the settings.
     pub from_secure_store: bool,
     pub listen: String,
+    /// What `server_public_key` of its clients is; `None` - it has no key of its own.
+    pub public_key: Option<String>,
     /// The gateway names of the clients connected now, in order.
     pub clients: Vec<String>,
 }
@@ -98,6 +93,7 @@ pub async fn running_gateway_server() -> Option<RunningGatewayServer> {
     Some(RunningGatewayServer {
         from_secure_store: APP_CTX.gateway_server.settings_server().is_none(),
         listen: server.listen_addr().to_string(),
+        public_key: server.public_key(),
         clients,
     })
 }

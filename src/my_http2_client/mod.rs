@@ -25,6 +25,8 @@ pub use my_http2_client_inner::*;
 mod wrap_http2_endpoint;
 
 #[cfg(test)]
+mod stream_errors_tests;
+#[cfg(test)]
 mod streaming_body_tests;
 
 /// Body of an outgoing request as it is given to hyper. One connection serves

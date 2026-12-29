@@ -4,10 +4,12 @@ use my_http_server::WebContentType;
 
 use crate::http_proxy_pass::ProxyPassError;
 
+use super::ContentBody;
+
 pub struct RequestExecutorResult {
     pub status_code: u16,
     pub content_type: Option<WebContentType>,
-    pub body: Vec<u8>,
+    pub body: ContentBody,
 }
 
 impl RequestExecutorResult {
@@ -16,7 +18,7 @@ impl RequestExecutorResult {
         Self {
             status_code: 404,
             content_type: None,
-            body: "Not found".as_bytes().to_vec(),
+            body: b"Not found".to_vec().into(),
         }
     }
 
@@ -26,7 +28,7 @@ impl RequestExecutorResult {
         Self {
             status_code: 400,
             content_type: Some(WebContentType::Text),
-            body: "Bad Request".as_bytes().to_vec(),
+            body: b"Bad Request".to_vec().into(),
         }
     }
 }
@@ -39,10 +41,14 @@ impl From<RequestExecutorResult> for hyper::Response<BoxBody<Bytes, String>> {
             builder = builder.header("Content-Type", content_type.as_str());
         }
 
-        let full_body = http_body_util::Full::new(hyper::body::Bytes::from(val.body));
-        builder
-            .body(full_body.map_err(crate::to_hyper_error).boxed())
-            .unwrap()
+        let body = match val.body {
+            ContentBody::Whole(content) => http_body_util::Full::new(Bytes::from(content))
+                .map_err(crate::to_hyper_error)
+                .boxed(),
+            ContentBody::File(file) => file.boxed(),
+        };
+
+        builder.body(body).unwrap()
     }
 }
 #[async_trait::async_trait]

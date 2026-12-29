@@ -1,15 +1,18 @@
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 
-use ahash::AHashMap;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 
-use crate::types::WhiteListedIpList;
+use crate::types::{ClientKey, ClientTable, WhiteListedIpList};
 
 const WINDOW_SECS: i64 = 15;
-/// Unambiguous abuse (e.g. non-TLS bytes on a TLS port) — block quickly.
+/// Unambiguous abuse (e.g. non-TLS bytes on a TLS port, a wrong api key) — block quickly.
 const HARD_FAIL_THRESHOLD: u16 = 5;
 /// Noisier, possibly-benign failures on a real endpoint — must pile up.
 /// 30 over the 15s window ≈ 2 requests/sec sustained.
@@ -32,8 +35,26 @@ struct IpEntry {
     blocked_until: Option<DateTimeAsMicroseconds>,
 }
 
+impl IpEntry {
+    fn is_blocked_at(&self, now: DateTimeAsMicroseconds) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+    }
+
+    /// The failures of a window which is over count no more.
+    fn tells_something_at(&self, now: DateTimeAsMicroseconds) -> bool {
+        self.is_blocked_at(now)
+            || now.duration_since(self.window_start).get_full_seconds() <= WINDOW_SECS
+    }
+}
+
+/// The clients which are not served for a while: see [`FailureSeverity`]. A connection of such a
+/// client is dropped as it is accepted, and a request of it - on a connection it already has, or
+/// through Cloudflare - is answered `429`.
 pub struct IpBlocklist {
-    map: Mutex<AHashMap<IpAddr, IpEntry>>,
+    map: Mutex<ClientTable<IpEntry>>,
+    /// Somebody is blocked - or was, until the next [`Self::cleanup`]. Every request asks about
+    /// its client: while nobody is blocked, none of them takes the lock for that.
+    somebody_is_blocked: AtomicBool,
     /// Global allow-list: IPs that are never auto-blocked and whose failures are
     /// never counted. `None` when not configured. Behind ArcSwap so it stays
     /// cheap to read on the hot accept path.
@@ -43,7 +64,8 @@ pub struct IpBlocklist {
 impl IpBlocklist {
     pub fn new() -> Self {
         Self {
-            map: Mutex::new(AHashMap::new()),
+            map: Mutex::new(ClientTable::new()),
+            somebody_is_blocked: AtomicBool::new(false),
             white_list: ArcSwapOption::empty(),
         }
     }
@@ -68,33 +90,42 @@ impl IpBlocklist {
         }
     }
 
-    /// Never counted and never blocked: an address of the global allow-list, and a server of
-    /// Cloudflare - it brings the requests of many clients at once, and blocking it would turn
-    /// away every one of them. The client of a request served by the rules of Cloudflare is
-    /// counted by its own address.
     /// An address no limit is kept for on its own: of `ip_blocklist_white_list`, or of
     /// Cloudflare - which brings the connections of all its visitors.
     pub fn exempts(&self, ip: &IpAddr) -> bool {
         self.is_exempt(ip)
     }
 
+    /// Never counted and never blocked: an address of the global allow-list, and a server of
+    /// Cloudflare - it brings the requests of many clients at once, and blocking it would turn
+    /// away every one of them. The client of a request served by the rules of Cloudflare is
+    /// counted by its own address.
     fn is_exempt(&self, ip: &IpAddr) -> bool {
         self.is_white_listed(ip)
             || crate::app::APP_CTX.cloudflare_ip_ranges.contains(*ip) == Some(true)
     }
 
     pub fn is_blocked(&self, ip: &IpAddr) -> bool {
-        if self.is_exempt(ip) {
-            return false;
+        self.blocked_for(ip).is_some()
+    }
+
+    /// The seconds until `ip` is served again - at least one. `None`: it is not blocked.
+    pub fn blocked_for(&self, ip: &IpAddr) -> Option<u64> {
+        if !self.somebody_is_blocked.load(Ordering::Relaxed) {
+            return None;
         }
-        let map = self.map.lock();
-        let Some(entry) = map.get(ip) else {
-            return false;
-        };
-        let Some(blocked_until) = entry.blocked_until else {
-            return false;
-        };
-        blocked_until > DateTimeAsMicroseconds::now()
+
+        let blocked_until = self.map.lock().get(&ClientKey::of(*ip))?.blocked_until?;
+        let left =
+            blocked_until.unix_microseconds - DateTimeAsMicroseconds::now().unix_microseconds;
+
+        if left <= 0 || self.is_exempt(ip) {
+            return None;
+        }
+
+        Some(crate::types::retry_after_seconds(Duration::from_micros(
+            left as u64,
+        )))
     }
 
     /// A connection of `ip` got through to an endpoint: the noisy failures it had are forgiven -
@@ -103,22 +134,22 @@ impl IpBlocklist {
     /// of its own, would have its count taken back before every try, and never be blocked. A hard
     /// failure goes when its window is out.
     pub fn register_success(&self, ip: &IpAddr) {
+        let client = ClientKey::of(*ip);
         let mut map = self.map.lock();
 
-        let Some(entry) = map.get_mut(ip) else {
+        let Some(entry) = map.get_mut(&client) else {
             return;
         };
 
         if entry.hard_count == 0 && entry.blocked_until.is_none() {
-            map.remove(ip);
+            map.remove(&client);
         } else {
             entry.soft_count = 0;
         }
     }
 
     pub fn unblock(&self, ip: &IpAddr) -> bool {
-        let mut map = self.map.lock();
-        map.remove(ip).is_some()
+        self.map.lock().remove(&ClientKey::of(*ip)).is_some()
     }
 
     pub fn register_failure(&self, ip: IpAddr, severity: FailureSeverity) {
@@ -126,16 +157,22 @@ impl IpBlocklist {
             return;
         }
 
+        let client = ClientKey::of(ip);
         let now = DateTimeAsMicroseconds::now();
 
         let (newly_blocked, hard_count, soft_count) = {
             let mut map = self.map.lock();
-            let entry = map.entry(ip).or_insert(IpEntry {
-                hard_count: 0,
-                soft_count: 0,
-                window_start: now,
-                blocked_until: None,
-            });
+            let entry = map.get_or_insert(
+                client,
+                IpEntry {
+                    hard_count: 0,
+                    soft_count: 0,
+                    window_start: now,
+                    blocked_until: None,
+                },
+                |entry| entry.tells_something_at(now),
+                |entry| entry.window_start.unix_microseconds,
+            );
 
             if now.duration_since(entry.window_start).get_full_seconds() > WINDOW_SECS {
                 entry.hard_count = 0;
@@ -143,10 +180,7 @@ impl IpBlocklist {
                 entry.window_start = now;
             }
 
-            let was_blocked = match entry.blocked_until {
-                Some(until) => until > now,
-                None => false,
-            };
+            let was_blocked = entry.is_blocked_at(now);
 
             match severity {
                 FailureSeverity::Hard => entry.hard_count = entry.hard_count.saturating_add(1),
@@ -157,15 +191,11 @@ impl IpBlocklist {
                 let mut blocked_until = now;
                 blocked_until.add_seconds(BLOCK_SECS);
                 entry.blocked_until = Some(blocked_until);
+                self.somebody_is_blocked.store(true, Ordering::Relaxed);
             }
 
-            let blocked_now = match entry.blocked_until {
-                Some(until) => until > now,
-                None => false,
-            };
-
             (
-                blocked_now && !was_blocked,
+                entry.is_blocked_at(now) && !was_blocked,
                 entry.hard_count,
                 entry.soft_count,
             )
@@ -177,7 +207,7 @@ impl IpBlocklist {
                 "ip-blocklist",
                 Some(ip.to_string()),
                 format!(
-                    "Blocked IP {ip} for {BLOCK_SECS}s ({hard_count} hard / {soft_count} soft failures within {WINDOW_SECS}s)"
+                    "Blocked IP {client} for {BLOCK_SECS}s ({hard_count} hard / {soft_count} soft failures within {WINDOW_SECS}s)"
                 ),
             );
         }
@@ -186,20 +216,16 @@ impl IpBlocklist {
     pub fn cleanup(&self) -> usize {
         let now = DateTimeAsMicroseconds::now();
         let mut map = self.map.lock();
-        map.retain(|_, entry| {
-            if let Some(blocked_until) = entry.blocked_until {
-                if blocked_until > now {
-                    return true;
-                }
-            }
-            now.duration_since(entry.window_start).get_full_seconds() <= WINDOW_SECS
-        });
-        map.values()
-            .filter(|entry| match entry.blocked_until {
-                Some(until) => until > now,
-                None => false,
-            })
-            .count()
+        map.retain(|entry| entry.tells_something_at(now));
+        let blocked = map
+            .records()
+            .filter(|entry| entry.is_blocked_at(now))
+            .count();
+
+        self.somebody_is_blocked
+            .store(blocked > 0, Ordering::Relaxed);
+
+        blocked
     }
 }
 
@@ -273,5 +299,71 @@ mod tests {
         }
 
         assert!(!blocklist.is_blocked(&ip(6)));
+    }
+
+    #[test]
+    fn a_blocked_client_is_told_when_it_may_come_again() {
+        let blocklist = IpBlocklist::new();
+        assert_eq!(blocklist.blocked_for(&ip(7)), None);
+
+        for _ in 0..HARD_FAIL_THRESHOLD {
+            blocklist.register_failure(ip(7), FailureSeverity::Hard);
+        }
+
+        let seconds = blocklist.blocked_for(&ip(7)).unwrap();
+        assert!((BLOCK_SECS as u64 - 1..=BLOCK_SECS as u64).contains(&seconds));
+        assert_eq!(blocklist.blocked_for(&ip(8)), None);
+
+        assert!(blocklist.unblock(&ip(7)));
+        assert_eq!(blocklist.blocked_for(&ip(7)), None);
+    }
+
+    /// An IPv6 client has a whole /64 network of addresses to try its keys from.
+    #[test]
+    fn an_ipv6_client_is_blocked_with_its_network() {
+        let blocklist = IpBlocklist::new();
+        let address = |text: &str| -> IpAddr { text.parse().unwrap() };
+
+        for n in 0..HARD_FAIL_THRESHOLD {
+            blocklist.register_failure(
+                address(&format!("2001:db8:7:1::{n}")),
+                FailureSeverity::Hard,
+            );
+        }
+
+        assert!(blocklist.is_blocked(&address("2001:db8:7:1:ffff::1")));
+        assert!(!blocklist.is_blocked(&address("2001:db8:7:2::1")));
+    }
+
+    #[test]
+    fn the_blocks_which_are_over_are_forgotten() {
+        let blocklist = IpBlocklist::new();
+
+        for client in [9, 10] {
+            for _ in 0..HARD_FAIL_THRESHOLD {
+                blocklist.register_failure(ip(client), FailureSeverity::Hard);
+            }
+        }
+
+        let end_the_block = |client: u8| {
+            let mut map = blocklist.map.lock();
+            let entry = map.get_mut(&ClientKey::of(ip(client))).unwrap();
+            entry.window_start.add_seconds(-2 * BLOCK_SECS);
+            entry
+                .blocked_until
+                .as_mut()
+                .unwrap()
+                .add_seconds(-2 * BLOCK_SECS);
+        };
+
+        end_the_block(9);
+        assert!(!blocklist.is_blocked(&ip(9)));
+        assert_eq!(blocklist.cleanup(), 1);
+        assert!(blocklist.is_blocked(&ip(10)));
+
+        end_the_block(10);
+        assert_eq!(blocklist.cleanup(), 0);
+        assert_eq!(blocklist.map.lock().records().count(), 0);
+        assert!(!blocklist.somebody_is_blocked.load(Ordering::Relaxed));
     }
 }

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use crate::configurations::MyReverseProxyRemoteEndpoint;
+use crate::{configurations::MyReverseProxyRemoteEndpoint, types::AllowedHosts};
 
 #[derive(Debug, Clone)]
 pub struct StaticContentConfig {
@@ -45,6 +45,10 @@ pub struct ProxyPassToModel {
     pub request_timeout: Duration,
     pub connect_timeout: Duration,
     pub pool_tuning: super::PoolTuning,
+    /// Whether it may be the control port of this proxy. An upstream of the settings may: the
+    /// operator has written it there. One which a request to a `dynamic` location names may not,
+    /// unless `allowed_hosts` of the location has it with its port.
+    pub may_be_control_port: bool,
 }
 
 impl ProxyPassToModel {
@@ -75,7 +79,7 @@ impl std::fmt::Display for ProxyPassToModel {
 pub struct DynamicProxyConfig {
     pub request_timeout: Duration,
     pub connect_timeout: Duration,
-    pub allowed_hosts: Option<Vec<String>>,
+    pub allowed_hosts: AllowedHosts,
 }
 
 #[derive(Debug, Clone)]

@@ -41,12 +41,25 @@ impl VariablesCompiled {
     }
 
     /// [`Self::apply_variables`] of a secret: it stays one.
+    ///
+    /// Refused with a placeholder left in it. A `${UPPER_CASE}` name is one of the system
+    /// variables, put into the headers per request, and stays in a value as it is written: the
+    /// secret would be the text of the placeholder, which anybody who reads the settings - or the
+    /// documentation they were copied from - knows.
     pub fn apply_variables_protected(
         &self,
         value: ProtectedString,
     ) -> Result<ProtectedString, String> {
-        self.apply_variables(value.into_string())
-            .map(ProtectedString::from)
+        let value = self.apply_variables(value.into_string())?;
+
+        if value.contains("${") {
+            return Err(
+                "a secret has a placeholder which is not put in - a variable of the settings, or of the environment, is written lower_cased: ${name}"
+                    .to_string(),
+            );
+        }
+
+        Ok(value.into())
     }
 
     /// [`Self::apply_variables_protected`] of a secret which may not be set.
@@ -171,6 +184,26 @@ mod tests {
         assert!(!debug.contains("s3cr3t") && !debug.contains("dev"), "{debug}");
         assert!(debug.contains("\"zone_secret\": \"***\""), "{debug}");
         assert!(debug.contains("\"env\": \"***\""), "{debug}");
+    }
+
+    /// Left in, the text of the placeholder would be the secret.
+    #[test]
+    fn a_secret_with_a_placeholder_left_in_it_is_refused() {
+        let mut variables = VariablesCompiled::default();
+        variables.data.insert("secret".to_string(), "s3cr3t".into());
+        variables
+            .data
+            .insert("of_a_variable".to_string(), "${SECRET}".into());
+
+        let apply = |value: &str| variables.apply_variables_protected(value.into());
+
+        assert_eq!(apply("${secret}!").unwrap(), "s3cr3t!");
+        assert_eq!(apply("pa$$word{}").unwrap(), "pa$$word{}");
+
+        for value in ["${SECRET}", "a ${SECRET} b", "${of_a_variable}"] {
+            let err = apply(value).unwrap_err();
+            assert!(err.contains("placeholder"), "{value}: {err}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #![allow(warnings)]
 
-use crate::{google_auth::GoogleAuthError, network_stream::NetworkError};
+use crate::network_stream::NetworkError;
 
 #[derive(Debug)]
 pub enum ProxyServerError {

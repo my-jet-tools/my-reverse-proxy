@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{combinators::BoxBody, Full};
 
 use crate::configurations::{MyReverseProxyRemoteEndpoint, ProxyPassFilesPathModel};
 use crate::http_proxy_pass::{
@@ -13,6 +13,12 @@ use super::{
     local_path::LocalPathContentSrc, FileRequestPath, PathOverSshContentSource,
     RequestExecutorResult,
 };
+
+/// On every file which is served: a browser takes it for what its `Content-Type` says, and for no
+/// page at all when there is none - not for what the content looks like. A file somebody uploaded,
+/// with a page inside, is no page of the site. `modify_http_headers` may take the header off, or give
+/// it another value.
+pub const NO_SNIFF: (&str, &str) = ("x-content-type-options", "nosniff");
 
 /// The folder of a files location, wherever it is: local, behind ssh or behind a gateway. The
 /// hyper path (`http2` and `https2` endpoints) and the h1 pipeline (`http` and `https`
@@ -80,7 +86,16 @@ impl FilesContentSource {
             Err(_) => RequestExecutorResult::bad_request(),
         };
 
-        Ok(HttpResponse::Response(result.into()))
+        let mut response: hyper::Response<BoxBody<Bytes, String>> = result.into();
+
+        if response.status() == hyper::StatusCode::OK {
+            let (name, value) = NO_SNIFF;
+            response
+                .headers_mut()
+                .insert(name, hyper::header::HeaderValue::from_static(value));
+        }
+
+        Ok(HttpResponse::Response(response))
     }
 }
 
@@ -162,7 +177,7 @@ mod tests {
             file.content_type.unwrap().as_str(),
             "text/html; charset=utf-8"
         );
-        assert_eq!(file.body, INDEX_HTML);
+        assert_eq!(file.body.read_whole().await, INDEX_HTML);
 
         let file = get_file(&source, "/css/site.css").await;
         assert_eq!(file.status_code, 200);
@@ -170,7 +185,7 @@ mod tests {
             file.content_type.unwrap().as_str(),
             "text/css; charset=utf-8"
         );
-        assert_eq!(file.body, SITE_CSS);
+        assert_eq!(file.body.read_whole().await, SITE_CSS);
     }
 
     #[tokio::test]
@@ -184,7 +199,7 @@ mod tests {
             file.content_type.unwrap().as_str(),
             "text/html; charset=utf-8"
         );
-        assert_eq!(file.body, INDEX_HTML);
+        assert_eq!(file.body.read_whole().await, INDEX_HTML);
 
         // For the root only: a folder inside has no default file - also when a file of that
         // name is in it.
@@ -195,7 +210,7 @@ mod tests {
         let source = source_of(&site.root(), None).await;
         let file = get_file(&source, "/").await;
         assert_eq!(file.status_code, 404);
-        assert_eq!(file.body, b"Not found");
+        assert_eq!(file.body.read_whole().await, b"Not found");
     }
 
     #[tokio::test]
@@ -252,7 +267,7 @@ mod tests {
 
         let file = get_file(&source, "/file%20name.txt").await;
         assert_eq!(file.status_code, 200);
-        assert_eq!(file.body, b"named");
+        assert_eq!(file.body.read_whole().await, b"named");
 
         assert_eq!(get_file(&source, "/index%2ehtml").await.status_code, 404);
 
@@ -410,10 +425,9 @@ mod tests {
             ssh_remote_port: port,
             ssh_user_name: "user".to_string(),
         };
-        assert!(my_ssh::SSH_SESSIONS_POOL
-            .get(&ssh_credentials)
-            .await
-            .is_none());
+        assert!(!crate::app::APP_CTX
+            .ssh_sessions_pool
+            .is_kept(&ssh_credentials));
 
         let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(connected.is_err(), "the ssh host was connected to");
@@ -446,10 +460,9 @@ mod tests {
 
         // The root without a default file is answered without the host.
         assert_eq!(get_file(&source_with(None), "/").await.status_code, 404);
-        assert!(my_ssh::SSH_SESSIONS_POOL
-            .get(&ssh_credentials)
-            .await
-            .is_none());
+        assert!(!crate::app::APP_CTX
+            .ssh_sessions_pool
+            .is_kept(&ssh_credentials));
 
         let source = source_with(Some("index.html"));
 
@@ -462,9 +475,8 @@ mod tests {
             assert!(matches!(result, Err(ProxyPassError::SshSessionError(_))));
         }
 
-        assert!(my_ssh::SSH_SESSIONS_POOL
-            .get(&ssh_credentials)
-            .await
-            .is_some());
+        assert!(crate::app::APP_CTX
+            .ssh_sessions_pool
+            .is_kept(&ssh_credentials));
     }
 }

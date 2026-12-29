@@ -1,6 +1,7 @@
 use serde::*;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SslCertificatesSettingsModel {
     pub id: String,
     /// Source of the certificate (local file or over-ssh). When omitted together

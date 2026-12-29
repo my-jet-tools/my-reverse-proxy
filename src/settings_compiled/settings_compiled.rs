@@ -761,6 +761,21 @@ impl SettingsCompiled {
         result
     }
 
+    /// Everything a host names by an id - lists, keys, logins, certificates, templates - as `fresh`
+    /// has it. None of it is of one host, and the files are what it is read from: a host reloaded
+    /// alone is let into by the lists the files have now.
+    pub fn take_what_hosts_name_from(&mut self, fresh: &SettingsCompiled) {
+        self.api_keys = fresh.api_keys.clone();
+        self.ip_white_lists = fresh.ip_white_lists.clone();
+        self.country_white_lists = fresh.country_white_lists.clone();
+        self.allowed_users = fresh.allowed_users.clone();
+        self.g_auth = fresh.g_auth.clone();
+        self.oauth = fresh.oauth.clone();
+        self.ssl_certificates = fresh.ssl_certificates.clone();
+        self.client_certificate_ca = fresh.client_certificate_ca.clone();
+        self.endpoint_templates = fresh.endpoint_templates.clone();
+    }
+
     /// The address the control port listens on: `global_settings.http_control_port` and
     /// `http_control_ip`, `127.0.0.1:8000` when they say nothing - checked when the settings are
     /// loaded.
@@ -794,14 +809,13 @@ impl SettingsCompiled {
         result
     }
 
-    pub fn get_session_key(&self) -> Option<String> {
-        if let Some(global_settings) = self.global_settings.as_ref() {
-            if let Some(connection_settings) = global_settings.connection_settings.as_ref() {
-                return connection_settings.session_key.clone();
-            }
-        }
-
-        None
+    pub fn get_session_key(&self) -> Option<&crate::types::ProtectedString> {
+        self.global_settings
+            .as_ref()?
+            .connection_settings
+            .as_ref()?
+            .session_key
+            .as_ref()
     }
 
     pub fn get_gateway_server(&self) -> Option<&GatewayServerSettings> {
@@ -886,6 +900,22 @@ impl SettingsCompiled {
         match value {
             Some(value) => std::time::Duration::from_millis(value),
             None => crate::consts::DEFAULT_POOL_SUPERVISOR_INTERVAL,
+        }
+    }
+
+    /// How the keys of ssh servers are checked: `global_settings.ssh_known_hosts`.
+    pub fn get_ssh_host_key_check(&self) -> Result<my_ssh::SshHostKeyCheck, String> {
+        match self.global_settings.as_ref() {
+            Some(global_settings) => global_settings.get_ssh_host_key_check(),
+            None => Ok(my_ssh::SshHostKeyCheck::AcceptAny),
+        }
+    }
+
+    /// `global_settings.http_control_hosts`: the names the control port is reached under.
+    pub fn get_http_control_names(&self) -> Result<crate::http_server::ControlPortNames, String> {
+        match self.global_settings.as_ref() {
+            Some(global_settings) => global_settings.get_http_control_names(),
+            None => Ok(crate::http_server::ControlPortNames::default()),
         }
     }
 

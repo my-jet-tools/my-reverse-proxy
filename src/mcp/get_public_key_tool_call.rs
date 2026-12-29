@@ -21,7 +21,7 @@ pub struct GetPublicKeyHandler;
 
 impl ToolDefinition for GetPublicKeyHandler {
     const FUNC_NAME: &'static str = "get_public_key";
-    const DESCRIPTION: &'static str = "The public key of a private key of the secure store, in OpenSSH form (`ssh-ed25519 AAAA...`) - what the proxy which runs the gateway server lets in, with set_gateway_authorized_key or a line of its authorized_keys file. Without `id`, the public keys of every private key: which ids exist. A private key itself is never given over MCP. Reading is never gated.";
+    const DESCRIPTION: &'static str = "The public key of a private key of the secure store, in OpenSSH form (`ssh-ed25519 AAAA...`) - what the proxy which runs the gateway server lets in, with set_gateway_authorized_key or a line of its authorized_keys file; and, of the key the gateway server of this proxy names with `private_key`, what `server_public_key` of its clients has to be. Without `id`, the public keys of every private key: which ids exist. A private key itself is never given over MCP. Reading is never gated.";
 }
 
 #[async_trait::async_trait]

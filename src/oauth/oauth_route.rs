@@ -61,21 +61,9 @@ pub fn route_oauth_path(path: &str) -> Option<OAuthRoute> {
 /// path segment. A prefix that merely shares a leading substring (e.g.
 /// `/.well-known/oauth-authorization-server-evil`) does not match.
 fn matches_with_suffix<'s>(path: &'s str, prefix: &str) -> Option<&'s str> {
-    if path.len() < prefix.len() {
-        return None;
-    }
+    let suffix = crate::types::after_prefix_ignoring_case(path, prefix)?;
 
-    if !path[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        return None;
-    }
-
-    let suffix = &path[prefix.len()..];
-
-    if suffix.is_empty() || suffix.starts_with('/') {
-        Some(suffix)
-    } else {
-        None
-    }
+    (suffix.is_empty() || suffix.starts_with('/')).then_some(suffix)
 }
 
 /// Brings a resource path to the shape location paths are written in: a leading
@@ -163,6 +151,9 @@ mod tests {
     fn a_lookalike_prefix_is_not_the_well_known_path() {
         assert!(route_oauth_path("/.well-known/oauth-protected-resource-evil").is_none());
         assert!(route_oauth_path("/.well-known/oauth-authorization-server-evil").is_none());
+        // The well-known path would end inside the last letter of these.
+        assert!(route_oauth_path("/.well-known/oauth-protected-resourc\u{e9}").is_none());
+        assert!(route_oauth_path("/.well-known/openid-configuratio\u{e9}/x").is_none());
     }
 
     #[test]

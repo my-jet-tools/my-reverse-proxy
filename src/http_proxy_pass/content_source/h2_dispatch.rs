@@ -313,7 +313,9 @@ pub async fn execute_h2(
 ///   A `RequestTimeout` is NOT a connection failure — the upstream is slow,
 ///   the connection is fine: the entry stays in rotation and the request is
 ///   not replayed (replaying a slow request doubles the load exactly when
-///   the upstream is degraded).
+///   the upstream is degraded). Nor is a reset stream: the upstream ended this
+///   request, or the client left in the middle of its body, and the connection
+///   still serves the others.
 ///
 ///   The body is fully buffered (`Full<Bytes>`), so replay is safe
 ///   payload-wise. POST/PATCH are **not** retried at this layer — a lost
@@ -369,9 +371,10 @@ where
                 return Ok(response);
             }
             Err(err) => {
-                if !is_connection_level_error(&err) {
-                    // Slow upstream (timeout) or a non-transport error: the
-                    // connection is healthy — no dead-marking, no failover.
+                if !is_connection_level_error(&err) || client.is_alive() {
+                    // Slow upstream (timeout), or an error of this request
+                    // alone: the connection is healthy — no dead-marking, no
+                    // failover.
                     return Err(err);
                 }
                 // A background revive may have already swapped in a fresh
@@ -426,7 +429,10 @@ where
             let err: ProxyPassError = err.into();
             // A background revive may have already swapped in a fresh client; only
             // the entry's CURRENT client may kill it.
-            if is_connection_level_error(&err) && Arc::ptr_eq(&client, &entry.client.load_full()) {
+            if is_connection_level_error(&err)
+                && !client.is_alive()
+                && Arc::ptr_eq(&client, &entry.client.load_full())
+            {
                 entry.dead.store(true, Ordering::Relaxed);
                 pool.spawn_revive(entry.clone());
             }
@@ -435,9 +441,11 @@ where
     }
 }
 
-/// True for errors that mean the upstream **connection** is unusable (dial
+/// True for errors that can mean the upstream **connection** is unusable (dial
 /// failure, disconnect, transport error) — the trigger for dead-marking and
-/// failover. `RequestTimeout` is excluded on purpose: the server is slow but
+/// failover, once the client has no connection any more: it drops the one it
+/// had on such an error, and keeps it when only the stream of the request was
+/// reset. `RequestTimeout` is excluded on purpose: the server is slow but
 /// the connection works; killing it would also churn every other stream
 /// multiplexed on it.
 fn is_connection_level_error(err: &ProxyPassError) -> bool {

@@ -121,8 +121,13 @@ impl RealTimeConfigurationModel {
             return Ok(None);
         }
 
-        let mut model: Self = my_settings_reader::serde_yaml::from_slice(content)
-            .map_err(|err| format!("the answer is not a real-time configuration: {err}"))?;
+        let mut model: Self =
+            my_settings_reader::serde_yaml::from_slice(content).map_err(|err| {
+                format!(
+                    "the answer is not a real-time configuration: {}",
+                    super::reading_error(&err)
+                )
+            })?;
 
         let mut api_keys = HashMap::with_capacity(model.api_keys.len());
 

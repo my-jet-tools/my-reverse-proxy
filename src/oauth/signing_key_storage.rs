@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +49,7 @@ impl SigningKeyFile {
             oauth_signing_key: Some(generated.clone()),
         };
 
-        to_save.save(path).await?;
+        to_save.save(path)?;
 
         base64_url_decode(&generated)
     }
@@ -79,67 +79,22 @@ impl SigningKeyFile {
                  removing it regenerates the key, which forces every connector using this oauth \
                  block to be authorized again",
                 path.display(),
-                err
+                crate::settings::reading_error(&err)
             )
         })
     }
 
-    /// Writes the file, replacing it atomically so an interrupted write can not
-    /// leave a half-written file that fails to parse on the next start.
-    async fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(folder) = path.parent() {
-            tokio::fs::create_dir_all(folder).await.map_err(|err| {
-                format!(
-                    "Can not create the oauth signing key folder '{}'. Err: {}",
-                    folder.display(),
-                    err
-                )
-            })?;
-        }
-
+    fn save(&self, path: &Path) -> Result<(), String> {
         let content = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("Can not serialize the oauth signing key file. Err: {}", err))?;
 
-        let temporary = temporary_path(path);
-
-        tokio::fs::write(&temporary, &content)
-            .await
-            .map_err(|err| {
-                format!(
-                    "Can not write the oauth signing key file '{}'. Err: {}",
-                    temporary.display(),
-                    err
-                )
-            })?;
-
-        // It holds a signing key, so keep it to the owner.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let _ = tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-                .await;
-        }
-
-        tokio::fs::rename(&temporary, path).await.map_err(|err| {
+        crate::private_file::write_private_file(path, &content).map_err(|err| {
             format!(
-                "Can not replace the oauth signing key file '{}'. Err: {}",
+                "Can not write the oauth signing key file '{}'. Err: {}",
                 path.display(),
                 err
             )
-        })?;
-
-        Ok(())
-    }
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut file_name = path.file_name().unwrap_or_default().to_os_string();
-    file_name.push(".tmp");
-
-    match path.parent() {
-        Some(folder) => folder.join(file_name),
-        None => PathBuf::from(file_name),
+        })
     }
 }
 
@@ -161,6 +116,8 @@ pub fn default_signing_key_file(oauth_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// A folder of this run of the tests: two runs at once - two checkouts, a watch and a
@@ -213,18 +170,6 @@ mod tests {
             .unwrap();
 
         assert!(SigningKeyFile::load_or_create(&path).await.is_err());
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[tokio::test]
-    async fn saving_leaves_no_temporary_file_behind() {
-        let path = temp_file("atomic.json");
-
-        SigningKeyFile::load_or_create(&path).await.unwrap();
-
-        assert!(path.exists());
-        assert!(!temporary_path(&path).exists());
 
         let _ = std::fs::remove_file(&path);
     }

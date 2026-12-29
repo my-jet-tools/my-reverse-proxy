@@ -1,7 +1,7 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::Serialize;
 
-use super::{key_of_encrypted_request, store_refusal, EncryptedYamlHttpInput};
+use super::{store_refusal, EncryptedCall, EncryptedYamlHttpInput};
 
 #[http_route(
     method: "POST",
@@ -25,9 +25,16 @@ async fn handle_request(
     input_data: EncryptedYamlHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let call = EncryptedCall::open(ctx, &input_data.body)?;
 
-    let content = String::from_utf8(input_data.body).map_err(|_| {
+    // Settings which say nothing: what a list takes, and here every secure host would be gone.
+    if call.content.trim_ascii() == b"{}" {
+        call.check_names_its_route()?;
+    }
+
+    let EncryptedCall { key, content, .. } = call;
+
+    let content = String::from_utf8(content.to_vec()).map_err(|_| {
         HttpFailResult::as_validation_error("The secure settings are not UTF-8 text".to_string())
     })?;
 

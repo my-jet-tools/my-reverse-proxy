@@ -34,7 +34,13 @@ mod files_location_tests;
 mod location_whitelist_tests;
 
 #[cfg(test)]
+mod google_sign_in_tests;
+
+#[cfg(test)]
 mod ambiguous_path_tests;
+
+#[cfg(test)]
+mod answer_body_tests;
 
 #[cfg(test)]
 mod api_keys_tests;
@@ -44,6 +50,36 @@ mod h1_malformed_request_tests;
 
 #[cfg(test)]
 mod strip_path_tests;
+
+#[cfg(test)]
+mod dynamic_location_tests;
+
+#[cfg(test)]
+mod oauth_endpoint_tests;
+
+#[cfg(test)]
+mod unneeded_body_tests;
+
+#[cfg(test)]
+mod raw_upstream;
+
+#[cfg(test)]
+mod connection_header_tests;
+
+#[cfg(test)]
+mod request_body_end_tests;
+
+#[cfg(test)]
+mod shared_upstream_connection_tests;
+
+#[cfg(test)]
+mod lost_upstream_connection_tests;
+
+#[cfg(test)]
+mod websocket_upgrade_tests;
+
+#[cfg(test)]
+mod upstream_scheme_tests;
 
 #[cfg(test)]
 mod accept_loop_tests;

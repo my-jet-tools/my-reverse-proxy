@@ -8,9 +8,12 @@ use my_http_client::utils::into_full_body_response;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    cloudflare::RequestClient, configurations::*, http_proxy_pass::GoogleAuthResult,
+    cloudflare::RequestClient,
+    configurations::*,
+    google_auth::{handle_google_auth, SignInOutcome},
     tcp_gateway::forwarded_connection::ProxyConnectionAbort,
-    tcp_listener::https::ClientCertificateData, types::HttpTimeouts,
+    tcp_listener::https::ClientCertificateData,
+    types::HttpTimeouts,
 };
 
 use super::{
@@ -62,7 +65,7 @@ impl HttpProxyPass {
                 ip.clone(),
                 format!(
                     "Request. Uri: [{}] Headers: {:?}",
-                    req.uri(),
+                    crate::types::LoggedUri(req.uri()),
                     crate::types::HeaderList::new(
                         req.headers(),
                         &[&self.endpoint_info.request_with_header_only]
@@ -83,6 +86,13 @@ impl HttpProxyPass {
             return Err(ProxyPassError::IpRestricted);
         }
 
+        // The IP block-list, and `rate_limit` of the endpoint - nginx's `limit_req`. Before
+        // everything the endpoint answers itself, its oauth pages and its sign-in included:
+        // guessing a password is limited as well.
+        if let Some(retry_after) = self.endpoint_info.too_many_requests(&connection_ip) {
+            return Err(ProxyPassError::TooManyRequests(retry_after));
+        }
+
         // An endpoint which was given an access setting it can not apply serves
         // nobody. Everybody is refused without a word; a debug ip is told the reason.
         if let Some(reason) = self.endpoint_info.not_served_reason.as_ref() {
@@ -94,11 +104,14 @@ impl HttpProxyPass {
             )));
         }
 
-        // A path with a `..`, a `.` or an empty segment is not matched to a
-        // location - the same rule as the h1 pipeline has. Answered as an ordinary
-        // response, not as an error: an error is written to the log, for every
-        // scanner which comes by.
-        if crate::types::has_ambiguous_segment(req.uri().path()) {
+        // A path with a `..`, a `.` or an empty segment, or which an upstream may read as
+        // one of another location, is not matched to a location - the same rule as the h1
+        // pipeline has. Nor is one which is no path of a request at all: an h2 client may send
+        // `?a=b` alone. Answered as an ordinary response, not as an error: an error is written to
+        // the log, for every scanner which comes by.
+        if !crate::types::has_path_of_a_request(req.uri())
+            || self.endpoint_info.path_is_ambiguous(req.uri().path())
+        {
             return Ok(Ok(
                 crate::http_content_source::RequestExecutorResult::bad_request().into(),
             ));
@@ -148,18 +161,20 @@ impl HttpProxyPass {
             // connection: an h2 connection can carry the requests of several people at once (a
             // front proxy multiplexes them), and one person's email must not reach another's
             // request - in `allowed_users`, `X-Forwarded-User` or `${CLIENT_CERT_CN}`.
-            let identity = match self.handle_auth_with_g_auth(&req).await {
-                GoogleAuthResult::Passed(Some(email)) => {
-                    Some(HttpProxyPassIdentity::GoogleUser(email))
+            let identity = match self.endpoint_info.g_auth.as_deref() {
+                Some(g_auth_id) => {
+                    match handle_google_auth(&req.parts, g_auth_id, &self.endpoint_info).await {
+                        SignInOutcome::SignedIn(email) => {
+                            Some(HttpProxyPassIdentity::GoogleUser(email))
+                        }
+                        SignInOutcome::NotAllowed => return Err(ProxyPassError::Unauthorized),
+                        SignInOutcome::Page(page) => return Ok(Ok(page.hyper_response())),
+                    }
                 }
-                GoogleAuthResult::Passed(None) => inner
+                None => inner
                     .client_cert
                     .clone()
                     .map(HttpProxyPassIdentity::ClientCert),
-                GoogleAuthResult::Content(content) => return Ok(content),
-                GoogleAuthResult::DomainIsNotAuthorized => {
-                    return Err(ProxyPassError::Unauthorized);
-                }
             };
 
             if let Some(allowed_user_list_id) = self.endpoint_info.allowed_user_list_id.as_ref() {
@@ -213,23 +228,20 @@ impl HttpProxyPass {
                 return Err(ProxyPassError::IpRestricted);
             }
 
-            // `rate_limit` of the endpoint and of the location - nginx's `limit_req`. Before
-            // `api_keys_auth`: guessing a key is limited as well.
-            if let Some(retry_after) = self
-                .endpoint_info
-                .rate_limit_refusal(&proxy_pass_location.config, &connection_ip)
+            // `rate_limit` of the location - nginx's `limit_req`. Before `api_keys_auth`: guessing a
+            // key is limited as well.
+            if let Some(retry_after) = proxy_pass_location.config.too_many_requests(&connection_ip)
             {
                 return Err(ProxyPassError::TooManyRequests(retry_after));
             }
 
             // The `api_keys_auth` gate of the location - the same rule as the h1 pipeline's
             // `H1Reader::authorize`: refused before anything is sent upstream, and an absent key
-            // is indistinguishable from a wrong one.
+            // gets the same answer as a wrong one.
             if !proxy_pass_location
                 .config
-                .api_keys_auth_accepts(req.get_api_key_values())
+                .api_keys_auth_accepts(req.get_api_key_values(), &connection_ip)
             {
-                crate::api_keys::register_rejection(connection_ip.get_ip_addr());
                 return Err(ProxyPassError::Unauthorized);
             }
 
@@ -249,7 +261,7 @@ impl HttpProxyPass {
                     format!(
                         "Request parts: {} {} {:?} Headers: {:?}",
                         request.req_parts.method,
-                        request.req_parts.uri,
+                        crate::types::LoggedUri(&request.req_parts.uri),
                         request.req_parts.version,
                         crate::types::HeaderList::new(
                             &request.req_parts.headers,
@@ -320,6 +332,18 @@ impl HttpProxyPass {
                 disconnection,
                 leftover,
             } => {
+                let Some(web_socket_upgrade) = request.web_socket_upgrade else {
+                    // Nobody asked for a websocket: there is no client to connect it to, and the
+                    // connection says nothing more in HTTP.
+                    crate::app::APP_CTX.proxy_logs.write_location(
+                        location_index.id,
+                        ip.clone(),
+                        "The upstream answered 101 to a request which is no websocket handshake"
+                            .to_string(),
+                    );
+                    return Err(ProxyPassError::NoWebSocketUpgrade);
+                };
+
                 if location_debug {
                     crate::app::APP_CTX.proxy_logs.write(
                         self.endpoint_info.host_endpoint.as_str(),
@@ -363,41 +387,32 @@ impl HttpProxyPass {
                 };
                 match *stream {
                     super::content_source::WebSocketUpgradeStream::TcpStream(tcp_stream) => {
-                        spawn_websocket_pump(
-                            request.web_socket_upgrade,
-                            tcp_stream,
-                            leftover,
-                            response,
-                            pump_context,
-                        )
+                        spawn_websocket_pump(web_socket_upgrade, tcp_stream, leftover, pump_context)
                     }
 
                     #[cfg(unix)]
                     super::content_source::WebSocketUpgradeStream::UnixStream(unix_stream) => {
                         spawn_websocket_pump(
-                            request.web_socket_upgrade,
+                            web_socket_upgrade,
                             unix_stream,
                             leftover,
-                            response,
                             pump_context,
                         )
                     }
 
                     super::content_source::WebSocketUpgradeStream::TlsStream(tls_stream) => {
                         spawn_websocket_pump(
-                            request.web_socket_upgrade,
+                            web_socket_upgrade,
                             *tls_stream,
                             leftover,
-                            response,
                             pump_context,
                         )
                     }
                     super::content_source::WebSocketUpgradeStream::SshChannel(async_channel) => {
                         spawn_websocket_pump(
-                            request.web_socket_upgrade,
+                            web_socket_upgrade,
                             async_channel,
                             leftover,
-                            response,
                             pump_context,
                         )
                     }
@@ -409,19 +424,17 @@ impl HttpProxyPass {
                             ..pump_context
                         };
                         spawn_websocket_pump(
-                            request.web_socket_upgrade,
+                            web_socket_upgrade,
                             gateway_stream,
                             leftover,
-                            response,
                             pump_context,
                         )
                     }
                     super::content_source::WebSocketUpgradeStream::H2Upgraded(h2_upgraded) => {
                         spawn_h2_websocket_pump(
-                            request.web_socket_upgrade,
+                            web_socket_upgrade,
                             h2_upgraded,
                             leftover,
-                            response,
                             pump_context,
                         )
                     }
@@ -432,6 +445,12 @@ impl HttpProxyPass {
         let Some(inner) = self.inner.load_full() else {
             return Err(ProxyPassError::Disposed);
         };
+
+        super::http_response_builder::take_away_connection_headers(
+            request.req_parts.version,
+            response.status(),
+            response.headers_mut(),
+        );
 
         super::http_response_builder::modify_resp_headers(
             self,
@@ -486,19 +505,14 @@ impl HttpProxyPass {
 }
 
 fn spawn_websocket_pump<S>(
-    web_socket_upgrade: Option<WebSocketUpgrade>,
+    web_socket_upgrade: WebSocketUpgrade,
     upstream: S,
     upstream_leftover: Vec<u8>,
-    fallback_response: hyper::Response<BoxBody<Bytes, String>>,
     ctx: WebSocketPumpContext,
 ) -> hyper::Response<BoxBody<Bytes, String>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    let Some(web_socket_upgrade) = web_socket_upgrade else {
-        return fallback_response;
-    };
-
     match web_socket_upgrade {
         WebSocketUpgrade::H1 {
             upgrade_response,
@@ -524,19 +538,14 @@ where
 }
 
 fn spawn_h2_websocket_pump<S>(
-    web_socket_upgrade: Option<WebSocketUpgrade>,
+    web_socket_upgrade: WebSocketUpgrade,
     upstream: S,
     upstream_leftover: Vec<u8>,
-    fallback_response: hyper::Response<BoxBody<Bytes, String>>,
     ctx: WebSocketPumpContext,
 ) -> hyper::Response<BoxBody<Bytes, String>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(web_socket_upgrade) = web_socket_upgrade else {
-        return fallback_response;
-    };
-
     match web_socket_upgrade {
         WebSocketUpgrade::H2 {
             upgrade_response,

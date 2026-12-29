@@ -10,7 +10,7 @@ use rust_extensions::date_time::DateTimeAsMicroseconds;
 
 use my_http_client::{MyHttpClientConnector, MyHttpClientError};
 
-use super::{MyHttp2ClientInner, MyHttp2ConnectionState};
+use super::{stream_reset_reason, MyHttp2ClientInner, MyHttp2ConnectionState};
 use my_http_client::hyper::*;
 
 pub struct MyHttp2Client<
@@ -128,11 +128,25 @@ impl<
                     return Err(MyHttpClientError::RequestTimeout(duration));
                 }
                 SendHyperPayloadError::HyperError { connected, err } => {
-                    // send_payload has already disconnected this connection by id,
-                    // so no force_disconnect here: it would race with a newer
-                    // connection created by a concurrent request
                     if retry_no > 3 {
                         return Err(MyHttpClientError::CanNotExecuteRequest(err.to_string()));
+                    }
+
+                    match stream_reset_reason(&err) {
+                        // Reset before it was processed: RFC 9113 §8.7 lets any method be sent
+                        // again, and the connection is there
+                        Some(h2::Reason::REFUSED_STREAM) => {
+                            retry_no += 1;
+                            continue;
+                        }
+                        // The upstream has seen the request and ended it: that is its answer
+                        Some(_) => {
+                            return Err(MyHttpClientError::CanNotExecuteRequest(err.to_string()));
+                        }
+                        // The connection is lost. send_payload has already disconnected it by
+                        // id, so no force_disconnect here: it would race with a newer
+                        // connection created by a concurrent request
+                        None => {}
                     }
 
                     if err.is_canceled() {

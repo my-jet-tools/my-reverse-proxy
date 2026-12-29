@@ -27,11 +27,11 @@ impl OAuthCredentialsList {
         self.items.get(key).cloned()
     }
 
-    /// Whether the block is already loaded with exactly these settings, so the
-    /// reload can leave it alone.
-    pub fn is_up_to_date(&self, key: &str, settings: &OAuthSettings) -> bool {
+    /// Whether the block is already loaded with exactly these settings and this
+    /// signing key, so the reload can leave it alone.
+    pub fn is_up_to_date(&self, key: &str, settings: &OAuthSettings, signing_key: &[u8]) -> bool {
         match self.items.get(key) {
-            Some(context) => context.settings_are_the_same(settings),
+            Some(context) => context.is_made_of(settings, signing_key),
             None => false,
         }
     }

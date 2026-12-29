@@ -54,14 +54,17 @@ fn socket_path_start(src: &str) -> Option<usize> {
     src[colon + 1..].starts_with('/').then_some(colon + 1)
 }
 
-/// How an upstream is connected to: as its scheme says - and a bare path, `/var/run/app.sock` or
-/// `~/sockets/app.sock`, is the socket file of a unix socket, although `RemoteEndpoint` reads it
-/// as a host with no scheme.
-pub fn upstream_scheme(remote_host: &RemoteEndpointOwned) -> Option<Scheme> {
+/// How an upstream is connected to: as its scheme says. With none a bare path, `/var/run/app.sock`
+/// or `~/sockets/app.sock`, is the socket file of a unix socket, although `RemoteEndpoint` reads it
+/// as a host, and a host is one of plain http.
+///
+/// Asked wherever a connection or a pool of them is made: both paths of the proxy connect to an
+/// upstream the same way.
+pub fn upstream_scheme(remote_host: &RemoteEndpointOwned) -> Scheme {
     match remote_host.get_scheme() {
-        Some(scheme) => Some(scheme),
-        None if is_bare_socket_path(remote_host.as_str()) => Some(Scheme::UnixSocket),
-        None => None,
+        Some(scheme) => scheme,
+        None if is_bare_socket_path(remote_host.as_str()) => Scheme::UnixSocket,
+        None => Scheme::Http,
     }
 }
 
@@ -150,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_path_is_a_unix_socket() {
+    fn a_bare_path_is_a_unix_socket_and_a_bare_host_is_of_plain_http() {
         let scheme_of =
             |src: &str| upstream_scheme(&RemoteEndpointOwned::try_parse(src.to_string()).unwrap());
 
@@ -159,13 +162,13 @@ mod tests {
             "~/sockets/app.sock",
             "unix+http:///var/run/app.sock",
         ] {
-            assert!(matches!(scheme_of(src), Some(Scheme::UnixSocket)), "{src}");
+            assert!(matches!(scheme_of(src), Scheme::UnixSocket), "{src}");
         }
 
-        assert!(matches!(
-            scheme_of("http://host:8000/mcp"),
-            Some(Scheme::Http)
-        ));
-        assert!(scheme_of("host:8000").is_none());
+        for src in ["http://host:8000/mcp", "host:8000", "host"] {
+            assert!(matches!(scheme_of(src), Scheme::Http), "{src}");
+        }
+
+        assert!(matches!(scheme_of("wss://host/mcp"), Scheme::Wss));
     }
 }

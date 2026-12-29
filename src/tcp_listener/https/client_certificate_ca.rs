@@ -48,13 +48,15 @@ pub struct ClientCertificateCa {
     pub ca_file_source: Option<OverSshConnectionSettings>,
     pub crl_list: Vec<CrlRecord>,
     pub crl_file_source: Option<OverSshConnectionSettings>,
+    /// The revocation list was uploaded: no source of the settings is read over it.
+    pub crl_is_uploaded: bool,
 }
 
 impl ClientCertificateCa {
+    /// With no revocation list: see [`Self::read_revocation_list`] and [`Self::with_crl`].
     pub fn from_bytes(
         value: &[u8],
         file_source: Option<OverSshConnectionSettings>,
-        crl: Option<(Vec<CrlRecord>, Option<OverSshConnectionSettings>)>,
     ) -> Result<Self, String> {
         let mut reader = std::io::BufReader::new(value);
 
@@ -71,12 +73,29 @@ impl ClientCertificateCa {
             result.push(cert);
         }
 
-        if let Some(crl) = crl {
-            Self::new(result, file_source, crl.0, crl.1)
-        } else {
-            Self::new(result, file_source, vec![], None)
-        }
+        Self::new(result, file_source, vec![], None)
     }
+
+    /// The revoked serials of `content`, a revocation list of this ca: see
+    /// [`crate::scripts::parse_revocation_list`]. One which is overdue is taken - the certificates
+    /// it names are revoked all the same - and the log says so.
+    pub fn read_revocation_list(&self, content: &[u8]) -> Result<Vec<CrlRecord>, String> {
+        let (_, ca) = X509Certificate::from_der(self.ca_content.as_ref())
+            .map_err(|err| format!("Can not parse client CA certificate: {err}"))?;
+
+        let list = crate::scripts::parse_revocation_list(content, &ca)?;
+
+        if let Some(overdue_since) = list.overdue_since {
+            println!(
+                "The revocation list of client certificate ca '{}' is out of date: a new one was to come by {}. A certificate revoked since is not in it",
+                self.get_cn(),
+                overdue_since.to_rfc3339()
+            );
+        }
+
+        Ok(list.records)
+    }
+
     pub fn new(
         mut certs: Vec<CertificateDer<'static>>,
         ca_file_source: Option<OverSshConnectionSettings>,
@@ -106,6 +125,7 @@ impl ClientCertificateCa {
             ca_file_source,
             crl_list,
             crl_file_source,
+            crl_is_uploaded: false,
         };
 
         Ok(resut)
@@ -117,19 +137,21 @@ impl ClientCertificateCa {
     /// window is enforced against it, because expiry is how most deployments retire a client
     /// certificate (a CRL is optional, and often absent). It is `None` only when the ca is
     /// declared `unlimited_expiration: true` in the configuration, which is the operator saying
-    /// "accept these certificates however old they are". Returns `None` for every rejection.
+    /// "accept these certificates however old they are". `Err`: why it is refused, for the log.
     pub fn verify_cert(
         &self,
         certificate_to_check: &rustls_pki_types::CertificateDer,
         ca_id: &str,
         check_validity_at: Option<rustls_pki_types::UnixTime>,
-    ) -> Option<Arc<ClientCertificateData>> {
+    ) -> Result<Arc<ClientCertificateData>, &'static str> {
         // Both sides are parsed defensively: `certificate_to_check` is whatever the client put
         // into the TLS handshake, so an unparseable certificate must be rejected, not panic the
         // connection task.
-        let (_, issuer) = X509Certificate::from_der(self.ca_content.as_ref()).ok()?;
+        let (_, issuer) = X509Certificate::from_der(self.ca_content.as_ref())
+            .map_err(|_| "the ca can not be read")?;
 
-        let (_, cert_to_check) = X509Certificate::from_der(certificate_to_check.as_ref()).ok()?;
+        let (_, cert_to_check) = X509Certificate::from_der(certificate_to_check.as_ref())
+            .map_err(|_| "it can not be read")?;
 
         let cn = cert_to_check
             .subject()
@@ -141,11 +163,11 @@ impl ClientCertificateCa {
 
         let accepted_outside_validity = match check_validity_at {
             Some(now) => {
-                let now =
-                    x509_parser::prelude::ASN1Time::from_timestamp(now.as_secs() as i64).ok()?;
+                let now = x509_parser::prelude::ASN1Time::from_timestamp(now.as_secs() as i64)
+                    .map_err(|_| "the time of the handshake can not be read")?;
 
                 if !cert_to_check.validity().is_valid_at(now) {
-                    return None;
+                    return Err("it is expired, or not valid yet");
                 }
 
                 false
@@ -166,29 +188,31 @@ impl ClientCertificateCa {
             }
         };
 
-        if cert_to_check
-            .verify_signature(Some(issuer.public_key()))
-            .is_ok()
-        {
-            for crl_record in self.crl_list.iter() {
-                if crl_record.serial == cert_to_check.serial {
-                    return None;
-                }
-            }
-
-            let cert_data = ClientCertificateData {
-                cn,
-                serial: cert_to_check.serial.to_string(),
-                ca_id: ca_id.to_string(),
-                accepted_outside_validity,
-            };
-
-            let cert_data = Arc::new(cert_data);
-
-            return Some(cert_data);
+        if !is_for_a_client(&cert_to_check) {
+            return Err("it is issued for another purpose than clientAuth");
         }
 
-        None
+        if cert_to_check
+            .verify_signature(Some(issuer.public_key()))
+            .is_err()
+        {
+            return Err("it is not signed by the ca");
+        }
+
+        if self
+            .crl_list
+            .iter()
+            .any(|crl_record| crl_record.serial == cert_to_check.serial)
+        {
+            return Err("it is revoked");
+        }
+
+        Ok(Arc::new(ClientCertificateData {
+            cn,
+            serial: cert_to_check.serial.to_string(),
+            ca_id: ca_id.to_string(),
+            accepted_outside_validity,
+        }))
     }
 
     pub fn get_names(&self) -> &[rustls::DistinguishedName] {
@@ -260,6 +284,7 @@ impl ClientCertificateCa {
         &self,
         crl_list: Vec<CrlRecord>,
         crl_file_source: Option<OverSshConnectionSettings>,
+        crl_is_uploaded: bool,
     ) -> Self {
         Self {
             ca_content: self.ca_content.clone(),
@@ -267,6 +292,7 @@ impl ClientCertificateCa {
             ca_file_source: self.ca_file_source.clone(),
             crl_list,
             crl_file_source,
+            crl_is_uploaded,
         }
     }
 
@@ -287,28 +313,45 @@ impl ClientCertificateCa {
             ca_file_source: self.ca_file_source.clone(),
             crl_list: crl,
             crl_file_source: self.crl_file_source.clone(),
+            crl_is_uploaded: self.crl_is_uploaded,
         }
+    }
+}
+
+/// Whether a certificate may be the one of a client. One which says what it is issued for is good
+/// for that alone (RFC 5280 §4.2.1.12): the certificate of a server, which the same ca may give to
+/// anybody with a server, is not one of a client. One which says nothing is good for everything.
+fn is_for_a_client(cert: &X509Certificate<'_>) -> bool {
+    match cert.extended_key_usage() {
+        Ok(Some(usage)) => usage.value.client_auth || usage.value.any,
+        Ok(None) => true,
+        // It says so twice, or in a way which can not be read.
+        Err(_) => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
         KeyPair, KeyUsagePurpose, SerialNumber,
     };
 
-    use super::ClientCertificateCa;
+    use super::{ClientCertificateCa, ClientCertificateData};
 
-    /// The serial of the certificate `serial` names, as [`ClientCertificateCa::verify_cert`]
-    /// gives it.
-    fn verified_serial(serial: SerialNumber) -> String {
+    /// What [`ClientCertificateCa::verify_cert`] says of a certificate of the ca.
+    fn verify(
+        purposes: Vec<ExtendedKeyUsagePurpose>,
+        serial: SerialNumber,
+    ) -> Result<Arc<ClientCertificateData>, &'static str> {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params
             .distinguished_name
-            .push(DnType::CommonName, "serial test ca");
+            .push(DnType::CommonName, "client test ca");
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca_params, ca_key);
@@ -316,16 +359,37 @@ mod tests {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.distinguished_name.push(DnType::CommonName, "client");
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.extended_key_usages = purposes;
         params.serial_number = Some(serial);
         let cert = params.signed_by(&key, &issuer).unwrap();
 
         let ca = ClientCertificateCa::new(vec![ca_cert.der().clone()], None, vec![], None).unwrap();
 
-        ca.verify_cert(cert.der(), "serial-test", None)
+        ca.verify_cert(cert.der(), "client-test", None)
+    }
+
+    fn verified_serial(serial: SerialNumber) -> String {
+        verify(vec![ExtendedKeyUsagePurpose::ClientAuth], serial)
             .unwrap()
             .serial
             .clone()
+    }
+
+    #[test]
+    fn a_certificate_of_a_server_is_not_one_of_a_client() {
+        use ExtendedKeyUsagePurpose::*;
+
+        for (purposes, is_taken) in [
+            (vec![], true),
+            (vec![ClientAuth], true),
+            (vec![ServerAuth, ClientAuth], true),
+            (vec![Any], true),
+            (vec![ServerAuth], false),
+            (vec![CodeSigning, EmailProtection], false),
+        ] {
+            let verified = verify(purposes.clone(), SerialNumber::from(1u64));
+            assert_eq!(verified.is_ok(), is_taken, "{purposes:?} {verified:?}");
+        }
     }
 
     /// A serial is given in decimal, whole: the id ca-api numbers its certificates with

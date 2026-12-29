@@ -1,13 +1,13 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::{Deserialize, Serialize};
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 #[http_route(
     method: "POST",
     route: "/api/private-keys/v1/delete",
     summary: "Remove a private key from the secure store",
-    description: "Encrypted with a network key (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"london\"}`. A gateway client with `private_key: <id>` keeps the connection it has, and does not connect again until a key is installed under the id. The answer is `{\"id\", \"deleted\"}`: `false` when there was no such key.",
+    description: "Encrypted with a network key (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"london\"}`. A gateway client with `private_key: <id>` keeps the connection it has, and does not connect again until a key is installed under the id; a gateway server with it goes on without a key, and a client which checks its key does not connect to it. The answer is `{\"id\", \"deleted\"}`: `false` when there was no such key.",
     controller: "PrivateKeys",
     input_data: EncryptedJsonHttpInput,
     result:[
@@ -25,9 +25,9 @@ async fn handle_request(
     input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, content, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
-    let call: DeletePrivateKeyCall = parse_call(&input_data.body, "{\"id\": \"...\"}")?;
+    let call: DeletePrivateKeyCall = parse_call(content, "{\"id\": \"...\"}")?;
 
     let id = crate::secure::check_private_key_id(&call.id)
         .map_err(HttpFailResult::as_validation_error)?;

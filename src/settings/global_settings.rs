@@ -17,6 +17,7 @@ pub fn default_http_control_addr() -> SocketAddr {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalSettings {
     pub connection_settings: Option<ConnectionsSettings>,
     pub all_http_endpoints: Option<AllHttpEndpointsGlobalSettings>,
@@ -30,6 +31,11 @@ pub struct GlobalSettings {
     /// is a bare port. The other way of saying `http_control_port: 0.0.0.0:9000`; the two may not
     /// both name one.
     pub http_control_ip: Option<String>,
+    /// The names the control port is reached under besides the ones it knows itself: an address, a
+    /// name with no dot, a private zone, a host of the settings which leads to it. A request for
+    /// another name is refused. `*` - any name. Read at startup. See
+    /// [`crate::http_server::ControlPortNames`].
+    pub http_control_hosts: Option<Vec<String>>,
     /// The control port on a unix socket too: the path of the socket, `~` expanded. The same admin
     /// ui, `/api`, `/swagger` and `/mcp` as on `http_control_port`. `control-unix-socket` is read
     /// as well. Bound at startup.
@@ -91,6 +97,10 @@ pub struct GlobalSettings {
     /// ... of them from one address - Cloudflare and `ip_blocklist_white_list` aside. Absent:
     /// 1000.
     pub max_connections_per_ip: Option<usize>,
+    /// The known_hosts file the key of every ssh server is checked against, `~` expanded: a server
+    /// which is not there, or is there with another key, is not connected to. Absent: any key is
+    /// taken. Read at startup; what is in the file - at every connection.
+    pub ssh_known_hosts: Option<String>,
     /// Lowest level of the timeout cascade — overridden by the endpoint, then
     /// the location.
     #[serde(flatten)]
@@ -176,6 +186,32 @@ impl GlobalSettings {
             self.max_connections,
             self.max_connections_per_ip,
         )
+    }
+
+    /// How the keys of ssh servers are checked: `ssh_known_hosts`. Errors on an empty value and on
+    /// a file which can not be read - a typo does not leave the keys unchecked, nor every server
+    /// refused with nothing said of it at startup.
+    pub fn get_ssh_host_key_check(&self) -> Result<my_ssh::SshHostKeyCheck, String> {
+        let Some(path) = self.ssh_known_hosts.as_deref() else {
+            return Ok(my_ssh::SshHostKeyCheck::AcceptAny);
+        };
+
+        if path.trim().is_empty() {
+            return Err("global_settings.ssh_known_hosts names no file".to_string());
+        }
+
+        let path = super::expand_home(path.trim())?;
+
+        std::fs::read(&path).map_err(|err| {
+            format!("global_settings.ssh_known_hosts: can not read '{path}'. Err: {err}")
+        })?;
+
+        Ok(my_ssh::SshHostKeyCheck::KnownHostsAt(path.into()))
+    }
+
+    /// `http_control_hosts`. Errors on an entry which is not a name.
+    pub fn get_http_control_names(&self) -> Result<crate::http_server::ControlPortNames, String> {
+        crate::http_server::ControlPortNames::compile(self.http_control_hosts.as_deref())
     }
 
     /// `control_unix_socket` with `~` expanded - `None` when it is not given. An error on a
@@ -269,6 +305,7 @@ pub enum DebugIpSettings {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AllHttpEndpointsGlobalSettings {
     pub modify_http_headers: Option<ModifyHttpHeadersSettings>,
 }
@@ -279,6 +316,35 @@ mod tests {
 
     fn parse(yaml: &str) -> GlobalSettings {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn the_keys_of_ssh_servers_are_checked_against_the_file_which_is_named() {
+        use my_ssh::SshHostKeyCheck;
+
+        assert!(matches!(
+            parse("http_control_port: 9000").get_ssh_host_key_check(),
+            Ok(SshHostKeyCheck::AcceptAny)
+        ));
+
+        let file = std::env::temp_dir().join(format!("known-hosts-{}", std::process::id()));
+        let settings = parse(&format!("ssh_known_hosts: '{}'", file.display()));
+
+        // Nothing is served with the keys unchecked, when a check was asked for.
+        let err = settings.get_ssh_host_key_check().unwrap_err();
+        assert!(err.contains(&*file.to_string_lossy()), "{err}");
+        assert!(parse("ssh_known_hosts: ''")
+            .get_ssh_host_key_check()
+            .is_err());
+
+        std::fs::write(&file, "10.0.0.5 ssh-ed25519 AAAA\n").unwrap();
+        let check = settings.get_ssh_host_key_check();
+        std::fs::remove_file(&file).unwrap();
+
+        assert!(
+            matches!(&check, Ok(SshHostKeyCheck::KnownHostsAt(path)) if *path == file),
+            "{check:?}"
+        );
     }
 
     #[cfg(unix)]

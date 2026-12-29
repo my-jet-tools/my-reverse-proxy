@@ -100,26 +100,30 @@ is resolved by the `:authority` of each request, as on `https2`:
    value and calls the same `get_http_endpoint_info`.
 3. The result is kept on `HttpConnectionInfo.endpoint_info`. A later
    request on the same connection resolves the endpoint again when its
-   `Host` is not that endpoint's (`is_my_endpoint`), or after a settings
-   reload (`pick_up_reload`)
-   (`src/h1_proxy_server/pipeline/reader.rs:194-228`). This holds for
-   h1 connections accepted over TLS as well: they start with the SNI
+   `Host` is not that endpoint's, or after a settings reload
+   (`pick_up_reload`) (`needs_endpoint_resolve` in
+   `src/h1_proxy_server/pipeline/reader.rs`). This holds for h1
+   connections accepted over TLS as well: they start with the SNI
    endpoint.
+4. A request without a `Host` is resolved by the name of the endpoint the
+   TLS handshake was for (`HttpConnectionInfo::accepted_server_name`), on
+   a plain connection by no name at all - whatever the request before it
+   named. A connection may carry the requests of several hosts, and of
+   several clients when another proxy keeps it.
 
-### Special case: single-endpoint port without server name
+### Special case: an endpoint without a server name
 
-If the port hosts exactly one endpoint and that endpoint's
-`host_endpoint` was configured **without** a server name (e.g. just
-`":443"`), resolution succeeds with `server_name = None` and returns that
-single endpoint. Such an endpoint also matches any server name
-(`is_my_server_name`), which supports configs like "all HTTPS traffic on
-port 443 goes to the same backend regardless of SNI". A TLS ClientHello
-with no SNI at all is refused before any endpoint is looked up
+An endpoint whose `host_endpoint` was configured **without** a server name
+(e.g. just `443`) serves every name no other endpoint of the port is named
+for, which supports configs like "all HTTPS traffic on port 443 goes to
+the same backend regardless of SNI". It also serves the requests which
+name none (`server_name = None`). A TLS ClientHello with no SNI at all is
+refused before any endpoint is looked up
 (`TlsAcceptError::UnknownServerName`,
 `src/tcp_listener/https/utils.rs:141-147`), so the `None` case comes from
-a request without a usable `Host`.
+a plain-http request without a usable `Host`.
 
-If multiple endpoints are configured on a port and the `Host` is missing,
+If the port has no endpoint without a name and the `Host` is missing,
 resolution returns `None` → request fails with
 `ProxyServerError::HttpConfigurationIsNotFound`.
 
@@ -176,9 +180,15 @@ Important properties:
 - A path with a `..`, a `.` or an empty segment (an empty last segment,
   `/api/`, is fine) — written as it is or percent-encoded — is answered
   `400 Bad Request` before a location is looked for, on both HTTP paths
-  (`has_ambiguous_segment`, `src/types/request_path.rs:22`;
-  `src/h1_proxy_server/pipeline/reader.rs:338-358`,
-  `src/http_proxy_pass/http_proxy_pass.rs:102-110`).
+  (`has_ambiguous_segment`, `src/types/request_path.rs`).
+- A path an upstream may read as one of another location - `\` taken for
+  a separator, path parameters (`;...`) taken off - is answered `400 Bad
+  Request` as well: `HttpEndpointInfo::path_is_ambiguous`
+  (`src/configurations/http_endpoint_info.rs`) looks the location up for
+  each reading (`other_readings`, `src/types/request_path.rs`), and they
+  have to agree. Both HTTP paths ask it in the same place, before the
+  oauth gate. The h1 pipeline also refuses a target with a `#`; hyper
+  takes the fragment off itself.
 - A request on `/` matches a location with `path: "/"` only. On the h1
   pipeline an empty request target is refused when the request line is
   parsed (`verify_http11_first_line`); a target that does not start with
@@ -297,9 +307,9 @@ builds a content source per location instead
 
 Plain HTTP/1 reverse proxy. Sub-cases by `remote_host`:
 
-- `Direct { remote_host: http://...   }` →
-  `UpstreamInner::Http1Direct` (raw `tokio::net::TcpStream`).
-- `Direct { remote_host: https://... }` →
+- `Direct { remote_host: http://...   }`, `ws://...`, or a `host:port` with
+  no scheme → `UpstreamInner::Http1Direct` (raw `tokio::net::TcpStream`).
+- `Direct { remote_host: https://... }` or `wss://...` →
   `UpstreamInner::Https1Direct` (TLS-wrapped TCP). Uses
   `domain_name` for SNI if configured, else the URL host.
 - `Direct { remote_host: unix+http://... }`, or the bare path of a socket
@@ -311,6 +321,10 @@ Plain HTTP/1 reverse proxy. Sub-cases by `remote_host`:
 - `Gateway { id, remote_host }` →
   `UpstreamInner::Http1OverGateway` (HTTP/1 forwarded through a
   pre-existing MyJetTools gateway connection).
+
+Behind ssh and a gateway the proxy speaks no TLS: `https://` and `wss://`
+there are refused when the settings load, and so is a unix socket behind ssh
+(`why_upstream_is_refused`, `src/scripts/compile_location_proxy_pass_to.rs`).
 
 The first line is forwarded as received — for a location with
 `strip_path`, with the target without the location path in it (see
@@ -473,15 +487,18 @@ client connection, `H1PoolHolder::new_local()`
 `connection_key` (`src/h1_remote_connection/upstream_state.rs:24`) and
 keeping at most one idle connection per key. A worker takes a connection
 out (`acquire`) for one request and gives it back (`release`) only when
-the response was self-delimiting (`Content-Length` or chunked), nothing
-was left over and the socket is alive
-(`src/h1_proxy_server/pipeline/worker.rs:475-493`); any other connection
-is closed.
+the response ended before its connection did (`AnswerFraming`: a
+`Content-Length`, chunks, or no body at all - the answer to a `HEAD`, a
+`204`, a `304`), nothing was left over and the socket is alive
+(`run_upstream_request`, `src/h1_proxy_server/pipeline/worker.rs`); any
+other connection is closed. So is an idle one which the upstream closed
+meanwhile, or sent something through that nobody asked for: `acquire`
+looks before it hands one out.
 
 | Variant | Pool key (`connection_key`) | Reuse behavior |
 |---|---|---|
 | `Http1` (any sub-variant) | `h1` + scheme, `host:port` and `domain_name` (Direct) / ssh credentials and `host:port` (OverSsh) / gateway id and `host:port` (Gateway) | Reused across requests on the same client connection by every location with the same key — the path of `proxy_pass_to` is not a part of it. |
-| `McpHttp1` | `mcp-h1` + the same, + the path-and-query of `proxy_pass_to` | Two MCP servers on one `host:port` under different paths get different connections. An SSE response is not self-delimiting, so its connection is never given back. |
+| `McpHttp1` | `mcp-h1` + the same, + the path-and-query of `proxy_pass_to` | Two MCP servers on one `host:port` under different paths get different connections. An SSE response with no framing of its own - it ends with its connection - goes to the client in chunks, and its connection is not given back. |
 | `UnixHttp1` | `uds-h1` + the same | Same as `Http1`. |
 | `DynamicProxy` | the `h1` key of the per-request upstream built from `proxy-to` | Same as `Http1`. |
 | `Http2` / `McpHttp2` / `UnixHttp2` | — | Not on this pipeline: `connect_owned` returns an error. The hyper path keeps its own per-location pools. |
@@ -563,17 +580,18 @@ server name).
 
 ### Example 4: Plain HTTP with `Host` header missing
 
-Config: port 80 with multiple HTTP/1 endpoints.
+Config: port 80 with HTTP/1 endpoints, each of them named.
 
 1. `get_http_endpoint_info(None)` is called because the request had no
-   `Host` header.
-2. Multiple endpoints exist → returns `None`.
+   `Host` header - also when a request before it on the connection had
+   one.
+2. No endpoint is without a name → returns `None`.
 3. Request fails with `HttpConfigurationIsNotFound` → the connection is
    closed without a response, and the source IP is not penalised
-   (`src/h1_proxy_server/rev_proxy_error.rs:72`).
+   (`src/h1_proxy_server/rev_proxy_error.rs`).
 
-If the port has exactly one endpoint without a server name, the
-fallback applies and the request resolves to that single endpoint.
+If the port has an endpoint without a server name, alone or among the
+others, the request resolves to that one.
 
 ---
 

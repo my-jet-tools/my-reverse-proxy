@@ -1,5 +1,3 @@
-use my_ssh::ssh_settings::OverSshConnectionSettings;
-
 use crate::{
     configurations::SslCertificateIdRef,
     settings_compiled::SettingsCompiled,
@@ -37,9 +35,8 @@ pub async fn refresh_ssl_certs_from_sources<'s>(
         None => return Ok(()),
     };
 
-    let private_key_src = OverSshConnectionSettings::try_parse(private_key_source).ok_or(
-        format!("Invalid TLS Private Key file source {}", private_key_source),
-    )?;
+    let private_key_src = super::ssh::parse_over_ssh(private_key_source)
+        .map_err(|err| format!("Invalid TLS Private Key file source: {err}"))?;
 
     let private_key = super::load_file(
         &private_key_src,
@@ -47,10 +44,8 @@ pub async fn refresh_ssl_certs_from_sources<'s>(
     )
     .await?;
 
-    let cert_src = OverSshConnectionSettings::try_parse(cert_source).ok_or(format!(
-        "Invalid TLS Certificate Key file source {}",
-        cert_source
-    ))?;
+    let cert_src = super::ssh::parse_over_ssh(cert_source)
+        .map_err(|err| format!("Invalid TLS Certificate file source: {err}"))?;
 
     let certificate =
         super::load_file(&cert_src, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT).await?;

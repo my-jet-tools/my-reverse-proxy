@@ -424,6 +424,46 @@ async fn http_what_the_proxy_answers_itself_goes_encrypted_for_the_client() {
     assert_eq!(orders().decrypt(&response.body).unwrap(), b"<b>hello</b>");
 }
 
+/// A file too big to be held whole is taken whole all the same where the answer is encrypted - no
+/// bigger than any other answer may be there.
+#[tokio::test]
+async fn a_big_file_goes_encrypted_within_max_buffered_request_body() {
+    use crate::http_content_source::test_utils::{big_content, TestSite};
+
+    const LIMIT: usize = 1024 * 1024;
+
+    use_test_network_key();
+
+    let site = TestSite::new();
+    let within = big_content(LIMIT);
+    std::fs::write(format!("{}/within.bin", site.root()), &within).unwrap();
+    std::fs::write(format!("{}/above.bin", site.root()), big_content(LIMIT + 1)).unwrap();
+
+    let endpoint = "  network_key: orders\n  max_buffered_request_body: 1Mb\n";
+    let locations = format!("- proxy_pass_to: '{}'\n", site.root());
+
+    let http = start_endpoint_with_settings(ListenHttpEndpointType::Http1, endpoint, &locations);
+    let mut client = Client::connect(http.await).await;
+
+    let response = client.get("/within.bin").await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-encoding"), Some("aes128gcm"));
+    assert!(orders().decrypt(&response.body).unwrap() == within);
+
+    assert_eq!(client.get("/above.bin").await.status, 502);
+
+    let http2 = start_endpoint_with_settings(ListenHttpEndpointType::Http2, endpoint, &locations);
+    let mut client = H2Client::connect(http2.await).await;
+
+    let response = client.call("GET", "/within.bin", &[], Vec::new()).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.headers["content-encoding"], "aes128gcm");
+    assert!(orders().decrypt(&response.body).unwrap() == within);
+
+    let response = client.call("GET", "/above.bin", &[], Vec::new()).await;
+    assert_eq!(response.status, 502);
+}
+
 #[tokio::test]
 async fn http_a_body_compressed_before_it_was_encrypted_goes_upstream_compressed() {
     use std::io::Write;

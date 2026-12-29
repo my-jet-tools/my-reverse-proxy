@@ -1,14 +1,14 @@
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
 use serde::*;
-use ssh_key::{private::Ed25519Keypair, PrivateKey};
 
-use crate::tcp_gateway::{client::GatewaySigningKey, session::CompressionLevel};
+use crate::tcp_gateway::{session::CompressionLevel, GatewaySigningKey};
 
 use super::SshConfigSettings;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayClientSettings {
     pub remote_host: String,
     /// An entry of `ssh:` whose `private_key_file` the handshake is signed with. Either this or
@@ -18,6 +18,9 @@ pub struct GatewayClientSettings {
     /// (`POST /api/private-keys/v1/set`) and taken at every connect - the client waits for it.
     /// Either this or `ssh_credentials`.
     pub private_key: Option<String>,
+    /// The public key of the gateway server, `ssh-ed25519 AAAA...`: the client connects to the one
+    /// which proves to hold it, and to no other. Left out - to whoever answers at `remote_host`.
+    pub server_public_key: Option<String>,
     /// The compression level of the gateway connection: 0 or nothing - off, from 1 on - a row
     /// of the table in docs/gateway-compression.md.
     pub compress: Option<u8>,
@@ -59,94 +62,32 @@ impl GatewayClientSettings {
     pub fn get_signing_key(
         &self,
         client_id: &str,
-        ssh_registry: &std::collections::HashMap<String, SshConfigSettings>,
-        private_keys: &std::sync::Arc<crate::secure::PrivateKeys>,
+        ssh_registry: &HashMap<String, SshConfigSettings>,
+        private_keys: &Arc<crate::secure::PrivateKeys>,
     ) -> Result<GatewaySigningKey, String> {
-        let not_empty = |value: &Option<String>| {
-            value
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
+        let end = format!("Gateway client '{client_id}'");
 
-        match (
-            not_empty(&self.ssh_credentials),
-            not_empty(&self.private_key),
-        ) {
-            (Some(ssh_credentials), None) => self
-                .load_signing_key(client_id, &ssh_credentials, ssh_registry)
-                .map(GatewaySigningKey::from),
-            (None, Some(id)) => Ok(GatewaySigningKey::Stored {
-                id,
-                keys: private_keys.clone(),
-            }),
-            (Some(_), Some(_)) => Err(format!(
-                "Gateway client '{client_id}': both ssh_credentials and private_key are given - keep one of them"
-            )),
-            (None, None) => Err(format!(
-                "Gateway client '{client_id}': neither ssh_credentials nor private_key is given - one of them names the key of its handshake"
-            )),
-        }
+        super::get_gateway_signing_key(
+            &end,
+            self.ssh_credentials.as_deref(),
+            self.private_key.as_deref(),
+            ssh_registry,
+            private_keys,
+        )?
+        .ok_or_else(|| {
+            format!(
+                "{end}: neither ssh_credentials nor private_key is given - one of them names the key of its handshake"
+            )
+        })
     }
 
-    fn load_signing_key(
-        &self,
-        client_id: &str,
-        ssh_credentials: &str,
-        ssh_registry: &std::collections::HashMap<String, SshConfigSettings>,
-    ) -> Result<SigningKey, String> {
-        let ssh_entry = ssh_registry.get(ssh_credentials).ok_or_else(|| {
-            format!(
-                "Gateway client '{client_id}': ssh_credentials '{ssh_credentials}' not found in 'ssh:' registry"
-            )
-        })?;
-
-        let key_path = ssh_entry.private_key_file.as_deref().ok_or_else(|| {
-            format!(
-                "Gateway client '{client_id}': ssh entry '{ssh_credentials}' has no private_key_file — gateway requires a private key, password-only entries are not supported"
-            )
-        })?;
-
-        let resolved = super::expand_home(key_path)
-            .map_err(|err| format!("Gateway client '{client_id}': {err}"))?;
-
-        let raw = std::fs::read(resolved.as_str()).map_err(|err| {
-            format!(
-                "Gateway client '{client_id}': cannot read private_key_file '{resolved}': {err}"
-            )
-        })?;
-
-        // The OpenSSH PEM parser is strict about boundaries: a stray trailing
-        // newline (e.g. an extra blank line left by an editor) makes it fail
-        // with `PreEncapsulationBoundary`. Trim trailing whitespace so a benign
-        // edit to the key file doesn't break the gateway link.
-        let private = PrivateKey::from_openssh(raw.trim_ascii_end()).map_err(|err| {
-            format!(
-                "Gateway client '{client_id}': cannot parse OpenSSH private key '{resolved}': {err}"
-            )
-        })?;
-
-        let unlocked = if private.is_encrypted() {
-            let phrase = ssh_entry.passphrase.as_ref().map(|phrase| phrase.as_str()).ok_or_else(|| {
-                format!(
-                    "Gateway client '{client_id}': private key '{resolved}' is encrypted but ssh entry has no passphrase"
-                )
-            })?;
-            private.decrypt(phrase.as_bytes()).map_err(|err| {
-                format!(
-                    "Gateway client '{client_id}': failed to decrypt private key '{resolved}' with passphrase: {err}"
-                )
-            })?
-        } else {
-            private
-        };
-
-        let keypair: &Ed25519Keypair = unlocked.key_data().ed25519().ok_or_else(|| {
-            format!("Gateway client '{client_id}': private key '{resolved}' is not Ed25519")
-        })?;
-
-        Ok(SigningKey::from_bytes(&keypair.private.to_bytes()))
+    /// The key the gateway server has to hold; `None` - it is not checked.
+    pub fn get_server_public_key(&self, client_id: &str) -> Result<Option<VerifyingKey>, String> {
+        self.server_public_key
+            .as_deref()
+            .map(|line| crate::secure::parse_openssh_ed25519_public("server_public_key", line))
+            .transpose()
+            .map_err(|err| format!("Gateway client '{client_id}': {err}"))
     }
 }
 
@@ -216,6 +157,34 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("not found in 'ssh:' registry"), "{err}");
+    }
+
+    /// A wrong key is an error of the settings: the client would go to any server otherwise.
+    #[test]
+    fn the_key_of_the_server_is_a_line_of_its_public_key() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key();
+        let line = crate::secure::openssh_verifying_key(&key);
+
+        let key_of = |line: &str| {
+            client(line)
+                .unwrap()
+                .get_server_public_key("london")
+                .map(|key| key.map(|key| key.to_bytes()))
+        };
+
+        assert_eq!(key_of(""), Ok(None));
+        assert_eq!(
+            key_of(&format!("server_public_key: {line} gateway-london")),
+            Ok(Some(key.to_bytes()))
+        );
+
+        for line in ["''", "gateway.pub", "ssh-ed25519 AAAA"] {
+            let err = key_of(&format!("server_public_key: {line}")).unwrap_err();
+            assert!(
+                err.starts_with("Gateway client 'london': server_public_key"),
+                "{err}"
+            );
+        }
     }
 
     /// It was a yes or a no before the levels: neither is a level, and the settings which

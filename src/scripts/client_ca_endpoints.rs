@@ -26,8 +26,8 @@ pub struct ClientCaEndpointStatus {
 /// the CA it verifies against is currently loaded.
 pub async fn get_client_ca_endpoints_status() -> Vec<ClientCaEndpointStatus> {
     // (endpoint_host, ca_id, unlimited_expiration). The flag is read from the compiled endpoint,
-    // not from `applied_settings`: that snapshot is only refreshed by a FULL reload, so after a
-    // ReloadEndpoint it would report something the handshake no longer does.
+    // not from `applied_settings`: after a ReloadEndpoint of another host the snapshot has the
+    // entry of the files as they were then, and this endpoint goes by the one it was compiled with.
     let endpoints: Vec<(String, String, bool)> = crate::app::APP_CTX
         .current_configuration
         .get(|cfg| {

@@ -16,8 +16,6 @@ pub use proxy_pass_location::*;
 pub mod content_source;
 mod web_socket_loop;
 pub use web_socket_loop::*;
-mod handle_ga;
-pub use handle_ga::*;
 mod handle_oauth;
 pub use handle_oauth::*;
 

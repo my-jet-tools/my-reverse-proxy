@@ -71,8 +71,10 @@ impl HttpProxyPassInner {
                     }
 
                     "CLIENT_CERT_CN" => {
-                        if let Some(identity) = identity {
-                            result.push_str(identity.as_str());
+                        // As in `X-Forwarded-User`: a name which can not travel in a header as it
+                        // is would arrive as another one.
+                        if let Some(user) = identity.and_then(crate::forwarded_user::value_of) {
+                            result.push_str(user);
                         }
                     }
 

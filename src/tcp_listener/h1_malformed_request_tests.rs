@@ -15,11 +15,15 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
-use super::ambiguous_path_tests::{start_endpoint, H1Client, Upstream};
+use super::{
+    ambiguous_path_tests::{start_endpoint, H1Client, Upstream},
+    location_whitelist_tests::{apply_settings, connect_tls, serve},
+    slow_client_tests::connect_to,
+};
 use crate::configurations::ListenHttpEndpointType;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,6 +49,95 @@ async fn assert_serves(port: u16) {
     let response = client.get("/open/x", None).await;
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"/open/x");
+}
+
+/// The bodies of the answers to a request with each of `hosts`, one after another on `stream`. An
+/// empty host: the request has no `Host`. The last request closes the connection.
+async fn bodies_for_hosts(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    hosts: &[&str],
+) -> Vec<String> {
+    for (index, host) in hosts.iter().enumerate() {
+        let mut request = "GET / HTTP/1.1\r\n".to_string();
+
+        if !host.is_empty() {
+            request.push_str(&format!("Host: {host}\r\n"));
+        }
+        if index + 1 == hosts.len() {
+            request.push_str("Connection: close\r\n");
+        }
+        request.push_str("\r\n");
+
+        stream.write_all(request.as_bytes()).await.unwrap();
+    }
+
+    let mut received = Vec::new();
+    tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut received))
+        .await
+        .expect("the connection is still open")
+        .ok();
+
+    String::from_utf8(received)
+        .unwrap()
+        .split("<p>")
+        .skip(1)
+        .map(|rest| rest.split("</p>").next().unwrap().to_string())
+        .collect()
+}
+
+/// `names`: of the endpoints of the port `port`; an empty one is of the endpoint without a name.
+/// Each answers with its own name.
+async fn serve_endpoints(port: u16, endpoint_type: &str, names: &[&str]) {
+    let mut settings = "hosts:\n".to_string();
+
+    for name in names {
+        let host = match *name {
+            "" => format!("'{port}'"),
+            name => format!("{name}:{port}"),
+        };
+
+        settings.push_str(&format!(
+            "  {host}:\n    endpoint:\n      type: {endpoint_type}\n    locations:\n    - type: static\n      body: <p>{name}</p>\n"
+        ));
+    }
+
+    apply_settings(&settings).await;
+    serve(port);
+}
+
+/// A connection may carry the requests of several hosts, and of several clients when another proxy
+/// keeps it. One without a `Host` is not of the host of the request before it: it is of the
+/// endpoint without a name, and without such an endpoint there is nobody to serve it.
+#[tokio::test]
+async fn a_request_without_a_host_is_not_of_the_host_before_it() {
+    let port = crate::test_ports::free_port().await;
+    serve_endpoints(port, "http", &["one.test", "two.test"]).await;
+
+    let stream = connect_to(port).await;
+    let bodies = bodies_for_hosts(stream, &["one.test", "two.test", ""]).await;
+    assert_eq!(bodies, ["one.test", "two.test"]);
+
+    let port = crate::test_ports::free_port().await;
+    serve_endpoints(port, "http", &["one.test", ""]).await;
+
+    let stream = connect_to(port).await;
+    let bodies = bodies_for_hosts(stream, &["", "one.test", "", "one.test"]).await;
+    assert_eq!(bodies, ["", "one.test", "", "one.test"]);
+}
+
+/// On a TLS connection it is of the endpoint the handshake was for.
+#[tokio::test]
+async fn a_request_without_a_host_is_of_the_endpoint_of_the_handshake() {
+    my_tls::install_default_crypto_providers();
+
+    let port = crate::test_ports::free_port().await;
+    serve_endpoints(port, "https", &["one.test", "two.test"]).await;
+
+    let stream = connect_tls(port, "one.test", b"http/1.1", None)
+        .await
+        .unwrap();
+    let bodies = bodies_for_hosts(stream, &["", "two.test", "", "one.test"]).await;
+    assert_eq!(bodies, ["one.test", "two.test", "one.test", "one.test"]);
 }
 
 /// A request line is `METHOD SP target SP HTTP/1.1`. One written with a TAB, or with two spaces

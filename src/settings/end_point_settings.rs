@@ -13,6 +13,7 @@ const TCP_ENDPOINT_TYPE: &str = "tcp";
 const MCP_ENDPOINT_TYPE: &str = "mcp";
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointSettings {
     #[serde(rename = "type")]
     pub endpoint_type: String,

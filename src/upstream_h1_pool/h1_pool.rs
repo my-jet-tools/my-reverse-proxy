@@ -14,8 +14,7 @@ use rust_extensions::sorted_vec::EntityWithKey;
 use crate::upstream_status::{AtomicUpstreamStatus, UpstreamStatus};
 
 use super::{
-    ConnectorFactory, H1ClientHandle, H1Entry, PoolDesc, PoolParams, DISPOSABLE_COUNTER,
-    MAX_DISPOSABLE,
+    ConnectorFactory, DisposableSlot, H1ClientHandle, H1Entry, PoolDesc, PoolParams, Rent,
 };
 
 const OVERFLOW_RETRY_SLEEP: Duration = Duration::from_millis(10);
@@ -38,12 +37,12 @@ where
     /// Surfaced to the admin UI; not used for routing decisions (the pool
     /// already tracks per-entry `dead` for that).
     pub last_status: AtomicUpstreamStatus,
-    /// Live on-demand (disposable) connections currently handed out for THIS
-    /// pool — Phase 0 race-losers + Phase 2 overflow. Inc'd at hand-out, dec'd
-    /// by `H1ClientHandle::Disposable::drop`. The global `DISPOSABLE_COUNTER`
-    /// caps the total across all pools; this attributes the count per upstream
-    /// for diagnostics. Held in an `Arc` so the handle can dec it on Drop
-    /// without keeping the whole pool alive.
+    /// Live on-demand (disposable) connections of THIS pool — Phase 0
+    /// race-losers + Phase 2 overflow, the ones being dialled included. Counted
+    /// by [`DisposableSlot`]. The global `DISPOSABLE_COUNTER` caps the total
+    /// across all pools; this attributes the count per upstream for
+    /// diagnostics. Held in an `Arc` so a slot can give its place back without
+    /// keeping the whole pool alive.
     pub live_disposables: Arc<AtomicUsize>,
 }
 
@@ -75,6 +74,10 @@ where
     ///   rent the first free entry. Alive → Path A. Dead → Path B (revive).
     /// - **Phase 2** — pool full and all rented: overflow disposable up to
     ///   `MAX_DISPOSABLE`. Above limit → sleep 10ms and retry whole loop.
+    ///
+    /// The one who asks can leave at any `await` of it - a client which is gone
+    /// takes its request with it. What is held for it by then is held by a
+    /// guard ([`Rent`], [`DisposableSlot`]) and is given back.
     pub async fn get_connection(
         &self,
     ) -> Result<H1ClientHandle<TStream, TConnector>, MyHttpClientError> {
@@ -97,25 +100,23 @@ where
             if len < target {
                 let new_client = Arc::new(self.connect_one().await?);
                 let new_entry = Arc::new(H1Entry::new(new_client.clone()));
-                new_entry.rented.store(true, Ordering::Relaxed);
 
-                let _g = self.grow_lock.lock();
-                let cur = self.clients.load_full();
-                if cur.len() < target {
-                    let mut new_vec: Vec<_> = (*cur).clone();
-                    new_vec.push(new_entry.clone());
-                    self.clients.store(Arc::new(new_vec));
-                    drop(_g);
-                    return Ok(H1ClientHandle::reusable(new_client, new_entry));
+                // Rented before anybody else can see it.
+                if let Some(rent) = Rent::take(&new_entry) {
+                    let _g = self.grow_lock.lock();
+                    let cur = self.clients.load_full();
+                    if cur.len() < target {
+                        let mut new_vec: Vec<_> = (*cur).clone();
+                        new_vec.push(new_entry);
+                        self.clients.store(Arc::new(new_vec));
+                        return Ok(H1ClientHandle::reusable(rent));
+                    }
                 }
                 // Race lost — pool already at target. Don't waste the connect:
-                // hand it out as Disposable (counter inc'd so Drop dec'es).
-                drop(_g);
-                DISPOSABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-                self.live_disposables.fetch_add(1, Ordering::Relaxed);
+                // hand it out as Disposable.
                 return Ok(H1ClientHandle::disposable(
                     new_client,
-                    self.live_disposables.clone(),
+                    DisposableSlot::take(&self.live_disposables),
                 ));
             }
 
@@ -124,59 +125,32 @@ where
             for offset in 0..len {
                 let i = (start + offset) % len;
                 let entry = &snap[i];
-                if !entry.try_rent() {
+                let Some(rent) = Rent::take(entry) else {
                     continue;
+                };
+                // Path A: it is alive. Path B — revive under per-entry lock.
+                if entry.dead.load(Ordering::Relaxed) {
+                    self.revive_entry(entry).await?;
                 }
-                if !entry.dead.load(Ordering::Relaxed) {
-                    // Path A
-                    let client = entry.client.load_full();
-                    return Ok(H1ClientHandle::reusable(client, entry.clone()));
-                }
-                // Path B — revive under per-entry lock.
-                match self.revive_entry(entry).await {
-                    Ok(()) => {
-                        let client = entry.client.load_full();
-                        return Ok(H1ClientHandle::reusable(client, entry.clone()));
-                    }
-                    Err(e) => {
-                        entry.release_rent();
-                        return Err(e);
-                    }
-                }
+                return Ok(H1ClientHandle::reusable(rent));
             }
 
-            // Phase 2 — all rented; need overflow disposable. Reserve a slot in
-            // both the global and the per-pool budget (reserve-then-check, so
-            // we undo on overshoot). The per-pool cap stops one saturated
-            // upstream from consuming the whole global budget.
+            // Phase 2 — all rented; need overflow disposable, within both the
+            // global and the per-pool budget. The place is taken before the
+            // dial, and a dial which fails gives it back.
+            if let Some(slot) =
+                DisposableSlot::try_take(&self.live_disposables, self.params.max_disposables)
             {
-                let cur_global = DISPOSABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let cur_pool = self.live_disposables.fetch_add(1, Ordering::Relaxed);
-                if cur_global < MAX_DISPOSABLE && cur_pool < self.params.max_disposables {
-                    match self.connect_one().await {
-                        Ok(client) => {
-                            return Ok(H1ClientHandle::disposable(
-                                Arc::new(client),
-                                self.live_disposables.clone(),
-                            ));
-                        }
-                        Err(e) => {
-                            // Connect failed — undo both reservations and bubble up.
-                            DISPOSABLE_COUNTER.fetch_sub(1, Ordering::Relaxed);
-                            self.live_disposables.fetch_sub(1, Ordering::Relaxed);
-                            return Err(e);
-                        }
-                    }
-                }
-                // Over a limit — undo both reservations. Give up if we've waited
-                // past the deadline instead of spinning forever.
-                DISPOSABLE_COUNTER.fetch_sub(1, Ordering::Relaxed);
-                self.live_disposables.fetch_sub(1, Ordering::Relaxed);
-                if tokio::time::Instant::now() >= overflow_deadline {
-                    return Err(MyHttpClientError::Disconnected);
-                }
-                tokio::time::sleep(OVERFLOW_RETRY_SLEEP).await;
+                let client = self.connect_one().await?;
+                return Ok(H1ClientHandle::disposable(Arc::new(client), slot));
             }
+
+            // Over a limit. Give up if we've waited past the deadline instead
+            // of spinning forever.
+            if tokio::time::Instant::now() >= overflow_deadline {
+                return Err(MyHttpClientError::Disconnected);
+            }
+            tokio::time::sleep(OVERFLOW_RETRY_SLEEP).await;
         }
     }
 

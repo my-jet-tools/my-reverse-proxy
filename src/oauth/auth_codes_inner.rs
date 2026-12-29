@@ -17,9 +17,9 @@ pub struct AuthCode {
     pub redirect_uri: String,
     pub code_challenge: String,
     pub scope: String,
-    /// The RFC 8707 `resource` the client asked for, echoed into the minted
-    /// token's audience.
-    pub resource: Option<String>,
+    /// The RFC 8707 `resource` the client asked for, or the endpoint when it did
+    /// not: it becomes the audience of the minted tokens.
+    pub resource: String,
     pub expires_at_sec: i64,
 }
 
@@ -85,7 +85,7 @@ mod tests {
             redirect_uri: "https://claude.ai/api/mcp/auth_callback".to_string(),
             code_challenge: "challenge".to_string(),
             scope: "mcp".to_string(),
-            resource: None,
+            resource: "https://mcp-home.jetdev.eu".to_string(),
             expires_at_sec: now_unix_seconds() + ttl,
         }
     }

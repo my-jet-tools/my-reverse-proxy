@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
@@ -8,7 +7,6 @@ use std::{
 };
 
 use super::*;
-use encryption::aes::AesKey;
 use my_ssh::SshAsyncChannel;
 use my_tls::tokio_rustls::client::TlsStream;
 use my_tls::tokio_rustls::rustls::sign::CertifiedKey;
@@ -26,9 +24,10 @@ use crate::{
     tcp_gateway::{
         client::{TcpGatewayClient, TcpGatewayClientParams},
         forwarded_connection::TcpGatewayProxyForwardStream,
-        server::{GatewayServerKeys, TcpGatewayServer},
+        server::{GatewayServerKeys, TcpGatewayServer, TcpGatewayServerParams},
         TcpGatewayConnection,
     },
+    types::ControlPortAddress,
     upstream_h1_pool::H1PoolRegistry,
     upstream_h2_pool::H2PoolRegistry,
 };
@@ -40,9 +39,17 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Tests start from empty settings rather than the `~/.my-reverse-proxy` of
 // whoever runs them, and build the endpoints they need themselves.
+// The control port is one of the tests: the default one may be the one of a proxy which runs here.
 #[cfg(test)]
-pub static APP_CTX: std::sync::LazyLock<AppContext> =
-    std::sync::LazyLock::new(|| AppContext::new(SettingsCompiled::default()).unwrap());
+pub static APP_CTX: std::sync::LazyLock<AppContext> = std::sync::LazyLock::new(|| {
+    let global_settings = format!("http_control_port: {}", crate::test_ports::control_port());
+
+    AppContext::new(SettingsCompiled {
+        global_settings: Some(serde_yaml::from_str(&global_settings).unwrap()),
+        ..Default::default()
+    })
+    .unwrap()
+});
 
 // The proxy has built it from the settings file in `build_app_ctx`.
 #[cfg(not(test))]
@@ -117,7 +124,8 @@ pub struct AppContext {
     /// The keys requests to a location guarded by `api_keys_auth` are checked against.
     pub api_keys: crate::api_keys::ApiKeysStore,
 
-    pub token_secret_key: AesKey,
+    /// What the sign-ins of `google_auth` are sealed with.
+    pub sign_in_key: crate::google_auth::SignInKey,
     pub current_configuration: AppConfiguration,
     pub states: Arc<AppStates>,
 
@@ -143,16 +151,19 @@ pub struct AppContext {
     pub gateway_server: GatewayServerSlot,
     /// The gateway clients of the settings, and those of the connections of the secure store.
     pub gateway_clients: GatewayClients,
-    /// The address the control port listens on (`global_settings.http_control_port` /
-    /// `http_control_ip`, `127.0.0.1:8000` by default). Bound once, at startup.
-    pub http_control_addr: SocketAddr,
-    /// `global_settings.control_unix_socket`: the control port is served on this unix socket too.
-    /// Bound once, at startup.
-    pub http_control_unix_socket: Option<String>,
+    /// The connections to the control port which the gateways have opened for their other ends.
+    pub gateway_callers: GatewayCallers,
+    /// Where the control port listens. Bound once, at startup.
+    pub control_port: ControlPortAddress,
+    /// `global_settings.http_control_hosts`: the names the control port is reached under. Read
+    /// once, at startup.
+    pub http_control_names: crate::http_server::ControlPortNames,
     /// `header_read_timeout` of `global_settings`, for the control port: my-http-server times the
     /// head of an http/1.1 request with it (it is no endpoint, so only the global level applies).
     pub http_control_header_read_timeout: std::time::Duration,
 
+    /// Every ssh session of the proxy is made here, the key of its server checked as
+    /// `global_settings.ssh_known_hosts` says.
     pub ssh_sessions_pool: SshSessionsPool,
 
     pub self_signed_cert: Arc<CertifiedKey>,
@@ -162,6 +173,8 @@ pub struct AppContext {
     pub tls_session_resumption: crate::tcp_listener::https::TlsSessionResumption,
 
     pub rps: Arc<RpsAccumulator>,
+    /// `track_metrics_by_all_domains`: the names which have metrics of their own.
+    pub metric_domains: MetricDomains,
 
     pub ip_blocklist: IpBlocklist,
 
@@ -198,8 +211,11 @@ pub struct AppContext {
 
 impl AppContext {
     pub fn new(settings_model: SettingsCompiled) -> Result<Self, String> {
-        let http_control_addr = settings_model.get_http_control_addr()?;
-        let http_control_unix_socket = settings_model.get_control_unix_socket()?;
+        let control_port = ControlPortAddress {
+            addr: settings_model.get_http_control_addr()?,
+            unix_socket: settings_model.get_control_unix_socket()?,
+        };
+        let http_control_names = settings_model.get_http_control_names()?;
         let http_control_header_read_timeout = settings_model
             .get_global_timeouts()
             .resolve()
@@ -209,11 +225,9 @@ impl AppContext {
         let default_h2_livness_url = settings_model.get_default_h2_livness_url();
         let pool_supervisor_interval = settings_model.get_pool_supervisor_interval();
 
-        let token_secret_key = if let Some(session_key) = settings_model.get_session_key() {
-            AesKey::new(get_token_secret_key_from_settings(session_key.as_bytes()).as_slice())
-        } else {
-            AesKey::new(generate_random_token_secret_key().as_slice())
-        };
+        let sign_in_key = crate::google_auth::SignInKey::new(
+            settings_model.get_session_key().map(|key| key.as_str()),
+        );
 
         // Before the gateway server and clients: the server lets in the keys the store
         // authorizes, and a client which names a private key of the store takes it from here at
@@ -227,12 +241,17 @@ impl AppContext {
             let allowed_ip = gateway_server_settings.get_allowed_ip_list()?;
             // A port which can not be bound ends the startup, as the keys above do: a
             // proxy with no gateway listener must not come up.
-            Some(TcpGatewayServer::new(
-                format!("0.0.0.0:{}", gateway_server_settings.port,),
-                GatewayServerKeys::new(authorized_keys, secure.gateway_authorized_keys.clone()),
+            Some(TcpGatewayServer::new(TcpGatewayServerParams {
+                listen: format!("0.0.0.0:{}", gateway_server_settings.port),
+                authorized_keys: GatewayServerKeys::new(
+                    authorized_keys,
+                    secure.gateway_authorized_keys.clone(),
+                ),
+                signing_key: gateway_server_settings
+                    .get_signing_key(&settings_model.ssh, &secure.private_keys)?,
                 allowed_ip,
-                gateway_server_settings.is_debug(),
-            )?)
+                debug: gateway_server_settings.is_debug(),
+            })?)
         } else {
             None
         };
@@ -247,6 +266,7 @@ impl AppContext {
                 id: id.to_string(),
                 remote_endpoint: client_settings.remote_host.to_string(),
                 signing_key,
+                server_public_key: client_settings.get_server_public_key(id.as_str())?,
                 compression: client_settings.get_compression(id.as_str())?,
                 allow_incoming_forward_connections: client_settings
                     .get_allow_incoming_forward_connections(),
@@ -271,7 +291,7 @@ impl AppContext {
             real_time_configurations: RealTimeConfigurations::new(),
             api_keys: crate::api_keys::ApiKeysStore::new(),
             // saved_client_certs: SavedClientCert::new(),
-            token_secret_key,
+            sign_in_key,
             current_configuration: AppConfiguration::new(),
             states: Arc::new(AppStates::create_initialized()),
             prometheus: Arc::new(Prometheus::new()),
@@ -304,15 +324,17 @@ impl AppContext {
             h1_uds_pools: H1PoolRegistry::new(),
             gateway_server: GatewayServerSlot::new(gateway_server),
             gateway_clients: GatewayClients::new(gateway_clients),
-            http_control_addr,
-            http_control_unix_socket,
+            gateway_callers: GatewayCallers::new(),
+            control_port,
+            http_control_names,
             http_control_header_read_timeout,
-            ssh_sessions_pool: SshSessionsPool::new(),
+            ssh_sessions_pool: SshSessionsPool::new(settings_model.get_ssh_host_key_check()?),
             self_signed_cert: Arc::new(crate::self_signed_cert::generate(
                 crate::self_signed_cert::SELF_SIGNED_CERT_NAME.to_string(),
             )?),
             tls_session_resumption: crate::tcp_listener::https::TlsSessionResumption::new(),
             rps: Arc::new(RpsAccumulator::new()),
+            metric_domains: MetricDomains::new(),
             ip_blocklist,
             connection_limits: ConnectionLimits::new(settings_model.get_connection_limits()?),
             access_log: crate::access_log::AccessLog::new(),
@@ -358,38 +380,6 @@ impl AppContext {
 
         gateway_client.get_gateway_connection(gateway_id)
     }
-}
-
-fn generate_random_token_secret_key() -> Vec<u8> {
-    let mut result = Vec::with_capacity(48);
-
-    let mut key = vec![];
-
-    while result.len() < 48 {
-        if key.is_empty() {
-            key = uuid::Uuid::new_v4().as_bytes().to_vec();
-        }
-
-        result.push(key.pop().unwrap());
-    }
-
-    result
-}
-
-fn get_token_secret_key_from_settings(session_key: &[u8]) -> Vec<u8> {
-    let mut result = Vec::with_capacity(48);
-
-    let mut key = vec![];
-
-    while result.len() < 48 {
-        if key.is_empty() {
-            key = session_key.to_vec();
-        }
-
-        result.push(key.pop().unwrap());
-    }
-
-    result
 }
 
 #[cfg(test)]

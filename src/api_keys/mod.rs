@@ -9,12 +9,17 @@
 //! A set with no keys in it - one nothing declares, or a url has not given yet - lets nobody
 //! through: the endpoint is served, and a guarded location answers everybody with 401.
 
+mod api_key_check;
+pub use api_key_check::*;
 mod api_keys_store;
 pub use api_keys_store::*;
 
-use std::{collections::HashMap, net::IpAddr};
+use std::collections::HashMap;
 
-use crate::types::ProtectedString;
+use crate::{
+    app::FailureSeverity,
+    types::{ConnectionIp, ProtectedString},
+};
 
 /// The request header a key is read from - its name is matched case-insensitively.
 pub const API_KEY_HEADER: &str = "x-api-key";
@@ -113,39 +118,43 @@ pub fn merge_api_keys(
 /// Whether a request whose `X-Api-Key` headers are `values` gets through the set `id`: it has to
 /// carry exactly one, and that one has to be a key of the set. Two are refused whatever they are:
 /// the header goes on to the upstream, which might read the other one.
-pub fn request_has_api_key<'a>(
+pub fn check_api_key<'a>(
     store: &ApiKeysStore,
     id: &str,
     mut values: impl Iterator<Item = &'a [u8]>,
-) -> bool {
+) -> ApiKeyCheck {
     let Some(value) = values.next() else {
-        return false;
+        return ApiKeyCheck::Missing;
     };
 
     if values.next().is_some() {
-        return false;
+        return ApiKeyCheck::Wrong;
     }
 
     let value = trim_ows(value);
 
     if value.is_empty() {
-        return false;
+        return ApiKeyCheck::Missing;
     }
 
-    store.accepts(id, value)
+    if store.accepts(id, value) {
+        ApiKeyCheck::Right
+    } else {
+        ApiKeyCheck::Wrong
+    }
 }
 
-/// A request a guarded location refused: a hard failure of its source for the IP block-list -
-/// five within 15 seconds block the source for 5 minutes. An address of
+/// Counts a request a guarded location refused against its client, by the IP block-list: five
+/// wrong keys within 15 seconds block it for 5 minutes. An address of
 /// `global_settings.ip_blocklist_white_list` is not counted.
-pub fn register_rejection(ip: Option<IpAddr>) {
-    let Some(ip) = ip else {
+pub fn register_rejection(client: &ConnectionIp, severity: FailureSeverity) {
+    let Some(ip) = client.get_ip_addr() else {
         return;
     };
 
     // Every test connects from the loopback, and the tests share one block-list: a test of a
-    // wrong key would block the tests which run next to it. What is counted is tested on a
-    // block-list of its own.
+    // wrong key would block the tests which run next to it. What is counted is tested with
+    // clients of made-up addresses.
     #[cfg(test)]
     if ip.is_loopback() {
         return;
@@ -153,7 +162,7 @@ pub fn register_rejection(ip: Option<IpAddr>) {
 
     crate::app::APP_CTX
         .ip_blocklist
-        .register_failure(ip, crate::app::FailureSeverity::Hard);
+        .register_failure(ip, severity);
 }
 
 /// Makes the sets of keys of `settings` - of the files, and what the urls gave - the ones
@@ -294,20 +303,21 @@ mod tests {
             vec!["key-1".into(), "key-2".into()],
         )]));
 
-        let check =
-            |id: &str, values: &[&[u8]]| request_has_api_key(&store, id, values.iter().copied());
+        let check = |id: &str, values: &[&[u8]]| check_api_key(&store, id, values.iter().copied());
 
-        assert!(check("clients", &[b"key-1"]));
-        assert!(check("clients", &[b"key-2"]));
-        assert!(check("clients", &[b"  key-2\t"]));
+        for right in [&b"key-1"[..], b"key-2", b"  key-2\t"] {
+            assert_eq!(check("clients", &[right]), ApiKeyCheck::Right);
+        }
 
-        assert!(!check("clients", &[]));
-        assert!(!check("clients", &[b""]));
-        assert!(!check("clients", &[b"key-3"]));
-        assert!(!check("clients", &[b"key-1x"]));
-        assert!(!check("clients", &[b"KEY-1"]));
-        assert!(!check("clients", &[b"key-1", b"key-1"]));
-        assert!(!check("clients", &[b"key-1", b"key-3"]));
-        assert!(!check("admins", &[b"key-1"]));
+        for wrong in [&b"key-3"[..], b"key-1x", b"KEY-1"] {
+            assert_eq!(check("clients", &[wrong]), ApiKeyCheck::Wrong);
+        }
+        assert_eq!(check("clients", &[b"key-1", b"key-1"]), ApiKeyCheck::Wrong);
+        assert_eq!(check("clients", &[b"key-1", b"key-3"]), ApiKeyCheck::Wrong);
+        assert_eq!(check("admins", &[b"key-1"]), ApiKeyCheck::Wrong);
+
+        assert_eq!(check("clients", &[]), ApiKeyCheck::Missing);
+        assert_eq!(check("clients", &[b""]), ApiKeyCheck::Missing);
+        assert_eq!(check("clients", &[b" "]), ApiKeyCheck::Missing);
     }
 }

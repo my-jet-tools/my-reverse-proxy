@@ -9,6 +9,9 @@ pub enum NetworkError {
     OtherStr(&'static str),
     Other(String),
     MyHttpClientError(my_http_client::MyHttpClientError),
+    /// The upstream a request names is the control port of this proxy, and the settings do not
+    /// name it for that.
+    ControlPortIsNotAllowed,
 }
 
 impl NetworkError {

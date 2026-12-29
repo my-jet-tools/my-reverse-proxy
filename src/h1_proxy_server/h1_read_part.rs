@@ -85,13 +85,14 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
         }
     }
 
+    /// The head of the next answer of an upstream.
     pub async fn read_headers(&mut self) -> Result<Http1Headers, ProxyServerError> {
         loop {
             {
                 let buf = self.loop_buffer.get_data();
 
                 if !buf.is_empty() {
-                    match Http1Headers::try_parse(buf) {
+                    match Http1Headers::try_parse_response(buf) {
                         Ok(Some(headers)) => return Ok(headers),
                         Ok(None) => {}
                         // Reading on would not make the line a valid one.
@@ -195,12 +196,10 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
     /// Resolves the vhost this request targets out of the port's configuration.
     ///
     /// `fallback_server_name` is used only when the request carries no usable
-    /// `Host` header (HTTP/1.0, or an unparseable value). Passing the name this
-    /// connection was accepted with — the TLS SNI — keeps such a request on its
-    /// own vhost when the endpoint is looked up again after a settings reload;
-    /// without it a port serving more than one vhost has no way to choose and
-    /// the request would be refused. `None` reproduces the plain-HTTP behaviour:
-    /// the port's single nameless endpoint, or nothing.
+    /// `Host` header: the name this connection was accepted with — the TLS SNI.
+    /// Such a request is of that vhost, whatever the requests before it named.
+    /// `None` on plain HTTP, where nothing but the request names a vhost: it is
+    /// of the port's nameless endpoint, or of none and refused.
     pub fn try_find_endpoint_info(
         &self,
         http_headers: &Http1Headers,
@@ -323,6 +322,49 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
         }
     }
 
+    /// Reads the body of a request which is answered without it, and throws it away: the next
+    /// request comes behind it. The head is off the buffer, and the answer on its way: a client
+    /// may read it before it has sent the body.
+    ///
+    /// `false` - there is no going on: the body broke, or it is longer than anybody reads for
+    /// nothing, or it takes too long.
+    pub async fn discard_body(&mut self, content_length: HttpContentLength) -> bool {
+        let mut sink = DiscardSink::new(crate::consts::MAX_DISCARDED_BODY);
+        let discarded = self.transfer_body(0, &mut sink, content_length);
+
+        matches!(
+            tokio::time::timeout(crate::consts::DISCARDED_BODY_TIMEOUT, discarded).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// The body of an answer of an upstream, to the end `framing` tells of. One which ends with
+    /// the connection is written as it comes, with nothing to tell its end by.
+    pub async fn transfer_answer_body<WritePart: H1Writer + Send + Sync + 'static>(
+        &mut self,
+        connection_id: u64,
+        write_stream: &mut WritePart,
+        framing: AnswerFraming,
+    ) -> Result<usize, ProxyServerError> {
+        match framing {
+            AnswerFraming::NoBody => Ok(0),
+            AnswerFraming::Framed(content_length) => {
+                self.transfer_body(connection_id, write_stream, content_length)
+                    .await
+            }
+            AnswerFraming::UntilClose => {
+                super::transfer_body::transfer_until_close(
+                    connection_id,
+                    &mut self.read_part,
+                    write_stream,
+                    &mut self.loop_buffer,
+                    self.timeouts,
+                )
+                .await
+            }
+        }
+    }
+
     pub fn into_read_part(self) -> (TNetworkReadPart, LoopBuffer) {
         (self.read_part, self.loop_buffer)
     }
@@ -332,7 +374,14 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
 /// the `modify_http_headers` of `kind` applied, `X-Forwarded-For`, `CF-IPCountry`,
 /// `X-Forwarded-User` and `X-Forwarded-ClientCertId` (of `identity`) on a request,
 /// `Connection: close` and HSTS on a response.
-/// Returns whether the head asks for a websocket upgrade.
+/// Returns whether the head opens a websocket: a request which is a handshake of one, or a `101`
+/// which agrees to it. An answer of any other status opens nothing, also with `Upgrade: websocket`
+/// in it - a `426` names the protocol it wants that way (RFC 9110 §15.5.22).
+///
+/// What the message says of the connection it came through - `Connection`, the headers it names,
+/// `Keep-Alive`, `TE` - is of that connection (RFC 9110 §7.6.1), and the proxy has another one on
+/// its other side. It is taken away, before the proxy writes headers of its own: no `Connection`
+/// can name those. A handshake of a websocket goes on as the one it is, and a `101` as it came.
 ///
 /// The headers of a request which tell who its client is are the proxy's word: what the client
 /// sent under such a name is taken away, and `X-Forwarded-For` is written anew for the client of
@@ -361,6 +410,24 @@ pub fn compile_head(
         H1HeadersKind::Response(..) => None,
     };
 
+    let is_request = request_endpoint.is_some();
+    let opens_websocket = if is_request {
+        request_opens_websocket(http_headers, data)
+    } else {
+        response_opens_websocket(http_headers, data)
+    };
+    let status_code = if is_request {
+        None
+    } else {
+        http_headers.get_status_code(data)
+    };
+    let switches_protocol = status_code == Some(101);
+    let named_by_connection = if http_headers.connection.names_headers && !switches_protocol {
+        crate::h1_utils::named_by_connection(http_headers.headers_of(data))
+    } else {
+        Vec::new()
+    };
+
     if let Some(request_target) = request_target {
         http_headers.push_first_line_with_other_path(data, request_target, out);
         out.push_cl_cr();
@@ -372,7 +439,6 @@ pub fn compile_head(
 
     let mut pos = http_headers.first_line_end + crate::consts::HTTP_CR_LF.len();
 
-    let is_request = request_endpoint.is_some();
     // Who the request is of - and with it which of the headers telling so are the client's own
     // words, taken away, and the `X-Forwarded-For` written in their place.
     let client = is_request.then(|| http_connection_info.request_client());
@@ -381,6 +447,8 @@ pub fn compile_head(
     let required_headers = request_endpoint
         .map(|endpoint| &endpoint.request_with_header_only)
         .filter(|required| !required.is_empty());
+    // The sign-in of `google_auth` is between the client and the proxy: never sent on.
+    let google_auth = request_endpoint.is_some_and(|endpoint| endpoint.g_auth.is_some());
     // The answer of the upstream to a request of a site of `allowed_origins` gets the CORS
     // headers of it.
     let cors_origin = match &kind {
@@ -437,15 +505,38 @@ pub fn compile_head(
         let is_cors_answer_header = cors_origin.is_some()
             && crate::cross_origin::is_cors_answer_header(header_name.as_bytes());
 
+        // `Upgrade` of a request is the one of a websocket, written below, or it is not taken up:
+        // no location switches to another protocol. In an answer it is for the client when the
+        // status is about it: a `101`, or a `426`, which names the protocol it wants that way.
+        let is_of_the_connection = !switches_protocol
+            && (crate::h1_utils::is_of_the_connection(
+                header_name.as_bytes(),
+                &header[header_name_end_pos + 1..],
+            ) || (status_code != Some(426) && header_name.eq_ignore_ascii_case("upgrade"))
+                || named_by_connection
+                    .iter()
+                    .any(|named| named.eq_ignore_ascii_case(header_name.as_bytes())));
+
         if !skip_for_dynamic_proxy
+            && !is_of_the_connection
             && !has_to_be_removed
             && !is_forwarded_user
             && !tells_who_the_client_is
             && !is_required_header
             && !is_cors_answer_header
         {
+            let other_cookies = (google_auth && header_name.eq_ignore_ascii_case("cookie"))
+                .then(|| crate::google_auth::without_sign_in(&header[header_name_end_pos + 1..]))
+                .flatten();
+
             if inject_country_enabled && header_name.eq_ignore_ascii_case("cf-ipcountry") {
                 // drop client-supplied value; we'll write our own below
+            } else if let Some(other_cookies) = other_cookies {
+                if !other_cookies.is_empty() {
+                    out.push_raw_payload(b"Cookie: ");
+                    out.push_raw_payload(&other_cookies);
+                    out.push_raw_payload(crate::consts::HTTP_CR_LF);
+                }
             } else {
                 out.push_raw_payload(header);
                 out.push_raw_payload(crate::consts::HTTP_CR_LF);
@@ -453,6 +544,11 @@ pub fn compile_head(
         }
 
         pos = next_pos + crate::consts::HTTP_CR_LF.len();
+    }
+
+    if is_request && opens_websocket {
+        out.push_header("Upgrade", "websocket");
+        out.push_header("Connection", "Upgrade");
     }
 
     if let Some(x_forwarded_for) = client.and_then(|client| client.x_forwarded_for()) {
@@ -499,7 +595,7 @@ pub fn compile_head(
     }
 
     if let H1HeadersKind::Response(info, _) = &kind {
-        if !info.keep_alive {
+        if http_connection_info.closes_after_answer && !switches_protocol {
             out.push_header("Connection", "close");
         }
 
@@ -516,13 +612,29 @@ pub fn compile_head(
 
     out.push_cl_cr();
 
-    let mut web_socket_upgrade = false;
+    Ok(opens_websocket)
+}
 
-    if let Some(upgrade_position) = http_headers.upgrade_value.as_ref() {
-        let upgrade_value = &data[upgrade_position.start..upgrade_position.end];
-
-        web_socket_upgrade = crate::h1_utils::compare_case_insensitive(upgrade_value, b"websocket");
+/// Whether a request is a handshake of a websocket. It has no body: what comes after its head is
+/// the websocket's.
+fn request_opens_websocket(http_headers: &Http1Headers, data: &[u8]) -> bool {
+    if http_headers.upgrade_value.is_none() {
+        return false;
     }
 
-    Ok(web_socket_upgrade)
+    let (method, _) = http_headers.get_first_line(data).get_verb_and_path();
+
+    matches!(
+        http_headers.content_length,
+        HttpContentLength::None | HttpContentLength::Known(0)
+    ) && crate::h1_utils::opens_websocket(method.as_bytes(), http_headers.headers_of(data))
+}
+
+fn response_opens_websocket(http_headers: &Http1Headers, data: &[u8]) -> bool {
+    let Some(upgrade) = http_headers.upgrade_value.as_ref() else {
+        return false;
+    };
+
+    http_headers.get_status_code(data) == Some(101)
+        && crate::h1_utils::lists(&data[upgrade.start..upgrade.end], b"websocket")
 }

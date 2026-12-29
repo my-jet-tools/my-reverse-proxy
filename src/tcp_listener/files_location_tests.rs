@@ -38,6 +38,10 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The size of a file which is not read at once (see `READ_AT_ONCE`), and is no whole number of
+/// pieces.
+const BIG_FILE: usize = 3 * 1024 * 1024 + 5;
+
 /// Paths which leave the folder, each in a spelling of its own. A NUL does not leave it, and is
 /// refused with them.
 const OUT_OF_THE_FOLDER: [&str; 10] = [
@@ -211,6 +215,7 @@ async fn http_a_request_whose_body_can_not_be_read_is_answered_and_the_connectio
 #[tokio::test]
 async fn http_a_head_request_is_answered_without_a_body() {
     let site = TestSite::new();
+    std::fs::write(format!("{}/big.bin", site.root()), big_content(BIG_FILE)).unwrap();
     let locations = format!(
         "- path: /static\n  type: static\n  status_code: 200\n  content_type: text/html\n  body: <b>static-body</b>\n- proxy_pass_to: '{root}'\n  default_file: index.html\n",
         root = site.root()
@@ -222,6 +227,7 @@ async fn http_a_head_request_is_answered_without_a_body() {
         ("/index.html", 200),
         ("/", 200),
         ("/css/site.css", 200),
+        ("/big.bin", 200),
         ("/static", 200),
         ("/missing.html", 404),
         ("/../secret.txt", 400),
@@ -419,6 +425,252 @@ async fn https2_takes_an_http1_client_the_same_way() {
 
     let response = client.get("/../secret.txt").await;
     assert_eq!(response.body, b"Bad Request");
+}
+
+/// A file too big to be held whole goes piece by piece, and to the client it is a file like any
+/// other: it has its length, comes to its last byte, and the connection goes on behind it.
+#[tokio::test]
+async fn a_big_file_is_served_to_its_last_byte() {
+    let site = TestSite::new();
+    let content = big_content(BIG_FILE);
+    std::fs::write(format!("{}/big.bin", site.root()), &content).unwrap();
+
+    let http = start_endpoint(ListenHttpEndpointType::Http1, "", &site.root()).await;
+    let http2 = start_endpoint(ListenHttpEndpointType::Http2, "", &site.root()).await;
+    let https2 = start_endpoint(ListenHttpEndpointType::Https2, "", &site.root()).await;
+
+    for mut client in [
+        H1Client::connect(http.port).await.boxed(),
+        H1Client::connect_tls(https2.port).await.boxed(),
+    ] {
+        let response = client.get("/big.bin").await;
+        assert_eq!(response.status, 200);
+        assert!(response.body == content);
+
+        assert_eq!(client.get("/index.html").await.body, INDEX_HTML);
+    }
+
+    for mut client in [
+        H2Client::connect(http2.port).await,
+        H2Client::connect_tls(https2.port).await,
+    ] {
+        let response = client.get("/big.bin").await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_length(), Some(content.len()));
+        assert!(response.body == content);
+
+        assert_eq!(client.get("/index.html").await.body, INDEX_HTML);
+    }
+}
+
+/// A file which is taken slowly is on its way for longer than any one write may take, and is not
+/// given up on: the client takes a piece of it every time.
+#[tokio::test]
+async fn http_a_big_file_goes_to_a_client_which_takes_it_slowly() {
+    let site = TestSite::new();
+    let content = big_content(BIG_FILE);
+    std::fs::write(format!("{}/big.bin", site.root()), &content).unwrap();
+
+    let endpoint = start_endpoint(
+        ListenHttpEndpointType::Http1,
+        "  write_timeout: 1000\n",
+        &site.root(),
+    )
+    .await;
+
+    let mut client = H1Client::connect(endpoint.port).await;
+    let request = format!(
+        "GET /big.bin HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        endpoint.port
+    );
+    client.stream.write_all(request.as_bytes()).await.unwrap();
+
+    let started = std::time::Instant::now();
+
+    while client.received.len() < content.len() {
+        let wanted = content.len().min(client.received.len() + content.len() / 8);
+        while client.received.len() < wanted {
+            assert!(client.read_more().await > 0, "the file was given up on");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    assert!(started.elapsed() > Duration::from_secs(1));
+    assert!(client.read_response().await.body == content);
+}
+
+/// The answer to a `HEAD` has no body on the hyper path either, whoever makes the answer: to an h2
+/// client a body behind it is a violation of the protocol.
+#[tokio::test]
+async fn a_head_request_over_h2_is_answered_without_a_body() {
+    let site = TestSite::new();
+    std::fs::write(format!("{}/big.bin", site.root()), big_content(BIG_FILE)).unwrap();
+
+    let locations = format!(
+        "- path: /static\n  type: static\n  status_code: 200\n  content_type: text/html\n  body: <b>static-body</b>\n- proxy_pass_to: '{root}'\n  default_file: index.html\n",
+        root = site.root()
+    );
+    let http2 = start_host(ListenHttpEndpointType::Http2, "", &locations).await;
+    let https2 = start_host(ListenHttpEndpointType::Https2, "", &locations).await;
+
+    for mut client in [
+        H2Client::connect(http2.port).await,
+        H2Client::connect_tls(https2.port).await,
+    ] {
+        for (target, status) in [
+            ("/index.html", 200),
+            ("/big.bin", 200),
+            ("/static", 200),
+            ("/missing.html", 404),
+            ("/../secret.txt", 400),
+        ] {
+            let get = client.get(target).await;
+            assert_eq!(get.status, status, "GET {target}");
+
+            let head = client.request("HEAD", target).await;
+            assert_eq!(head.status, status, "HEAD {target}");
+            assert_eq!(head.content_type, get.content_type, "HEAD {target}");
+            assert_eq!(head.content_length(), Some(get.body.len()), "HEAD {target}");
+            assert!(head.body.is_empty(), "HEAD {target}");
+        }
+    }
+}
+
+const ORIGIN: &str = "https://admin.example.com";
+
+/// A client of an endpoint, whatever it speaks.
+enum AnyClient {
+    Http1(H1Client<BoxedStream>),
+    H2(H2Client),
+}
+
+impl AnyClient {
+    /// Of each type of an endpoint with these settings.
+    async fn of_every_type(endpoint: &str, locations: &str) -> Vec<(&'static str, Self)> {
+        let port = |endpoint_type| async move {
+            start_host(endpoint_type, endpoint, locations).await.port
+        };
+
+        let http = port(ListenHttpEndpointType::Http1).await;
+        let https = port(ListenHttpEndpointType::Https1).await;
+        let https2 = port(ListenHttpEndpointType::Https2).await;
+
+        vec![
+            ("http", Self::Http1(H1Client::connect(http).await.boxed())),
+            ("http, h2", Self::H2(H2Client::connect(http).await)),
+            (
+                "https",
+                Self::Http1(H1Client::connect_tls(https).await.boxed()),
+            ),
+            (
+                "https2, http/1.1",
+                Self::Http1(H1Client::connect_tls(https2).await.boxed()),
+            ),
+            ("https2", Self::H2(H2Client::connect_tls(https2).await)),
+        ]
+    }
+
+    /// The headers of the answer to a `GET` of `target` which a page of [`ORIGIN`] sends, each as
+    /// `name: value` with its name in lower case.
+    async fn headers_of(&mut self, target: &str) -> Vec<String> {
+        match self {
+            Self::Http1(client) => {
+                let origin = format!("Origin: {ORIGIN}\r\n");
+                let response = client.request("GET", target, &origin, b"").await;
+                assert_eq!(response.status, 200, "{target}");
+
+                response
+                    .head
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .map(|(name, value)| format!("{}: {value}", name.to_ascii_lowercase()))
+                    .collect()
+            }
+            Self::H2(client) => {
+                let response = client.request_from("GET", target, Some(ORIGIN)).await;
+                assert_eq!(response.status, 200, "{target}");
+
+                response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// What the proxy adds to the answer of an upstream goes on a file and on a static page as well.
+#[tokio::test]
+async fn a_file_and_a_static_page_have_the_headers_of_the_endpoint() {
+    let site = TestSite::new();
+    let locations = format!(
+        "- path: /static\n  type: static\n  body: <b>static-body</b>\n- proxy_pass_to: '{}'\n",
+        site.root()
+    );
+    let endpoint = format!("  hsts: true\n  allowed_origins: ['{ORIGIN}']\n");
+
+    for (client_name, mut client) in AnyClient::of_every_type(&endpoint, &locations).await {
+        for target in ["/static", "/index.html"] {
+            let headers = client.headers_of(target).await;
+
+            let of_the_site = [
+                format!("access-control-allow-origin: {ORIGIN}"),
+                "access-control-allow-credentials: true".to_string(),
+                "vary: Origin".to_string(),
+            ];
+            for header in of_the_site {
+                let count = headers.iter().filter(|line| **line == header).count();
+                assert_eq!(count, 1, "{client_name}, {target}: {header} in {headers:?}");
+            }
+
+            // A browser takes it from an https site only.
+            let hsts = format!("strict-transport-security: {}", crate::consts::HSTS_VALUE);
+            assert_eq!(
+                headers.contains(&hsts),
+                client_name.starts_with("https"),
+                "{client_name}, {target}: {headers:?}"
+            );
+        }
+    }
+}
+
+/// A file somebody uploaded, with a page inside and a name which does not say so, is no page of the
+/// site: a browser is told not to look into it. The settings may tell otherwise.
+#[tokio::test]
+async fn a_browser_takes_a_file_for_what_its_type_says() {
+    let site = TestSite::new();
+    let root = site.root();
+    std::fs::write(format!("{root}/upload"), "<script>1</script>").unwrap();
+
+    let header = "x-content-type-options";
+    let locations = format!(
+        "- path: /plain/\n  proxy_pass_to: '{root}'\n  strip_path: true\n  modify_http_headers:\n    remove:\n      response: [X-Content-Type-Options]\n\
+         - path: /own/\n  proxy_pass_to: '{root}'\n  strip_path: true\n  modify_http_headers:\n    add:\n      response:\n      - {{name: X-Content-Type-Options, value: own}}\n\
+         - proxy_pass_to: '{root}'\n"
+    );
+
+    for (client_name, mut client) in AnyClient::of_every_type("", &locations).await {
+        for (target, expected) in [
+            ("/upload", vec!["x-content-type-options: nosniff"]),
+            ("/index.html", vec!["x-content-type-options: nosniff"]),
+            ("/plain/upload", vec![]),
+            ("/own/upload", vec!["x-content-type-options: own"]),
+        ] {
+            let headers = client.headers_of(target).await;
+            let found: Vec<_> = headers
+                .iter()
+                .filter(|line| line.starts_with(header))
+                .collect();
+            assert_eq!(found, expected, "{client_name}, {target}");
+        }
+
+        let headers = client.headers_of("/upload").await;
+        assert!(
+            !headers.iter().any(|line| line.starts_with("content-type:")),
+            "{client_name}: {headers:?}"
+        );
+    }
 }
 
 /// A folder which is empty in the settings - a variable which is not set - is not the root of
@@ -671,8 +923,8 @@ async fn assert_serves_the_folder_and_nothing_else_over_h2(client: &mut H2Client
 }
 
 /// The proxy under test: one endpoint on a free port, with a single files location.
-struct Endpoint {
-    port: u16,
+pub(super) struct Endpoint {
+    pub(super) port: u16,
     /// What the log of the location is kept under.
     location_id: i64,
 }
@@ -693,7 +945,7 @@ async fn start_endpoint(
 }
 
 /// The proxy under test with the locations given, as they are written in a settings file.
-async fn start_host(
+pub(super) async fn start_host(
     endpoint_type: ListenHttpEndpointType,
     endpoint_settings: &str,
     locations: &str,
@@ -780,13 +1032,18 @@ async fn closed_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-struct H1Response {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
+pub(super) trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ClientStream for S {}
+
+pub(super) type BoxedStream = Box<dyn ClientStream>;
+
+pub(super) struct H1Response {
+    pub(super) status: u16,
+    pub(super) head: String,
+    pub(super) body: Vec<u8>,
 }
 
-struct H1Client<S> {
+pub(super) struct H1Client<S> {
     stream: S,
     port: u16,
     /// What was read past the end of the last response.
@@ -794,7 +1051,7 @@ struct H1Client<S> {
 }
 
 impl H1Client<TcpStream> {
-    async fn connect(port: u16) -> Self {
+    pub(super) async fn connect(port: u16) -> Self {
         Self {
             stream: TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
             port,
@@ -804,11 +1061,22 @@ impl H1Client<TcpStream> {
 }
 
 impl H1Client<TlsStream<TcpStream>> {
-    async fn connect_tls(port: u16) -> Self {
+    pub(super) async fn connect_tls(port: u16) -> Self {
         Self {
             stream: connect_tls(port, b"http/1.1").await,
             port,
             received: Vec::new(),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> H1Client<S> {
+    /// The same client, whatever it is connected through.
+    pub(super) fn boxed(self) -> H1Client<BoxedStream> {
+        H1Client {
+            stream: Box::new(self.stream),
+            port: self.port,
+            received: self.received,
         }
     }
 }
@@ -819,7 +1087,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> H1Client<S> {
     }
 
     /// `headers`: more header lines, each one with its `\r\n`.
-    async fn request(
+    pub(super) async fn request(
         &mut self,
         method: &str,
         target: &str,
@@ -924,7 +1192,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> H1Client<S> {
     }
 
     /// The server closed the connection, and sent nothing before that.
-    async fn assert_closed(&mut self) {
+    pub(super) async fn assert_closed(&mut self) {
         let mut buffer = [0u8; 4096];
 
         let read = match tokio::time::timeout(TIMEOUT, self.stream.read(&mut buffer))
@@ -960,6 +1228,13 @@ struct H2Response {
     content_type: Option<String>,
     headers: hyper::HeaderMap,
     body: Vec<u8>,
+}
+
+impl H2Response {
+    fn content_length(&self) -> Option<usize> {
+        let value = self.headers.get(hyper::header::CONTENT_LENGTH)?;
+        Some(value.to_str().unwrap().parse().unwrap())
+    }
 }
 
 struct H2Client {
@@ -1001,10 +1276,24 @@ impl H2Client {
     }
 
     async fn get(&mut self, target: &str) -> H2Response {
-        let request = hyper::Request::builder()
-            .uri(format!("{}{}", self.origin, target))
-            .body(Empty::<Bytes>::new())
-            .unwrap();
+        self.request("GET", target).await
+    }
+
+    async fn request(&mut self, method: &str, target: &str) -> H2Response {
+        self.request_from(method, target, None).await
+    }
+
+    /// `site`: the one whose page sends the request - its `Origin`.
+    async fn request_from(&mut self, method: &str, target: &str, site: Option<&str>) -> H2Response {
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(format!("{}{}", self.origin, target));
+
+        if let Some(site) = site {
+            request = request.header(hyper::header::ORIGIN, site);
+        }
+
+        let request = request.body(Empty::<Bytes>::new()).unwrap();
 
         let response = tokio::time::timeout(TIMEOUT, self.sender.send_request(request))
             .await
@@ -1036,7 +1325,8 @@ impl H2Client {
 /// The one protocol the client offers is what gets negotiated: on an `https2` endpoint that
 /// picks between hyper's HTTP/1.1 server and its h2 one.
 async fn connect_tls(port: u16, alpn: &[u8]) -> TlsStream<TcpStream> {
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = crate::ssl::client_config_builder(rustls::DEFAULT_VERSIONS)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_no_client_auth();

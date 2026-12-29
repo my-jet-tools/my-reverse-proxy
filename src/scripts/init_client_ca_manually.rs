@@ -4,7 +4,10 @@ use my_ssh::ssh_settings::OverSshConnectionSettings;
 use my_tls::crl::CrlRecord;
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 
-use crate::{configurations::SslCertificateIdRef, tcp_listener::https::ClientCertificateCa};
+use crate::{
+    configurations::SslCertificateIdRef, settings::ClientCertificateCaSettings,
+    tcp_listener::https::ClientCertificateCa,
+};
 
 /// Where the revocation list the CA ends up with came from.
 pub mod crl_source {
@@ -133,13 +136,13 @@ pub async fn init_client_ca_manually(
         &'static str,
     )> = match crl_pem {
         Some(crl_pem) => Some((
-            crate::scripts::parse_revocation_list(crl_pem.as_slice())?,
+            uploaded_ca.read_revocation_list(crl_pem.as_slice())?,
             // The pasted list is the operator's explicit intent: it is not tied to a source,
             // so the refresh timer will not overwrite it.
             None,
             crl_source::UPLOADED,
         )),
-        None => load_configured_revocation_list(ca_id).await?,
+        None => load_configured_revocation_list(ca_id, &uploaded_ca).await?,
     };
 
     let info = uploaded_ca.get_ca_info();
@@ -171,8 +174,13 @@ pub async fn init_client_ca_manually(
                 }
             }
 
-            let (crl_list, crl_file_source, source) = match explicit_crl.clone() {
-                Some((crl_list, crl_file_source, source)) => (crl_list, crl_file_source, source),
+            let (crl_list, crl_file_source, crl_is_uploaded, source) = match explicit_crl.clone() {
+                Some((crl_list, crl_file_source, source)) => (
+                    crl_list,
+                    crl_file_source,
+                    source == crl_source::UPLOADED,
+                    source,
+                ),
                 None => match existing.as_ref() {
                     // Carry the revocation list of the CA being replaced: dropping it would
                     // silently un-revoke every certificate it lists. Its source is NOT carried —
@@ -181,9 +189,10 @@ pub async fn init_client_ca_manually(
                     Some(existing) if !existing.crl_list.is_empty() => (
                         existing.crl_list.clone(),
                         None,
+                        existing.crl_is_uploaded,
                         crl_source::KEPT_FROM_PREVIOUS,
                     ),
-                    _ => (vec![], None, crl_source::NONE),
+                    _ => (vec![], None, false, crl_source::NONE),
                 },
             };
 
@@ -191,7 +200,7 @@ pub async fn init_client_ca_manually(
 
             config.client_ca.insert(
                 client_ca_id,
-                Arc::new(uploaded_ca.with_crl(crl_list, crl_file_source)),
+                Arc::new(uploaded_ca.with_crl(crl_list, crl_file_source, crl_is_uploaded)),
             );
 
             Ok((crl_records, source, replaced_different_authority))
@@ -224,13 +233,11 @@ pub async fn init_client_ca_manually(
 }
 
 /// The `client_certificate_ca` entry declaring this id, read from the settings FILES rather than
-/// from the `applied_settings` snapshot: that snapshot is only refreshed by a full reload, and a
+/// from the `applied_settings` snapshot: that one is as old as the last reload, and a
 /// stale `revocation_list` must never decide which certificates count as revoked. A settings file
 /// that does not compile fails the upload with its own error - it is the same file that declares
 /// this ca, so the operator has to fix it either way.
-async fn configured_ca_entry(
-    ca_id: &str,
-) -> Result<Option<crate::settings::ClientCertificateCaSettings>, String> {
+async fn configured_ca_entry(ca_id: &str) -> Result<Option<ClientCertificateCaSettings>, String> {
     let settings = crate::settings_compiled::SettingsCompiled::load_settings()
         .await
         .map_err(|err| {
@@ -261,6 +268,7 @@ fn find_pem_block(pem: &[u8], needle: &[u8]) -> bool {
 /// certificates the configuration says are revoked.
 async fn load_configured_revocation_list(
     ca_id: &str,
+    ca: &ClientCertificateCa,
 ) -> Result<
     Option<(
         Vec<CrlRecord>,
@@ -273,43 +281,18 @@ async fn load_configured_revocation_list(
         return Ok(None);
     };
 
-    let Some(revocation_list) = configured
-        .revocation_list
-        .as_deref()
-        .map(|itm| itm.trim())
-        .filter(|itm| !itm.is_empty())
-    else {
-        return Ok(None);
-    };
-
-    let crl_file_src = OverSshConnectionSettings::try_parse(revocation_list).ok_or(format!(
-        "Client certificate ca '{}' declares an invalid revocation list source '{}'. Fix it in the configuration, or upload the revocation list together with the ca.",
-        ca_id, revocation_list
-    ))?;
-
-    let crl = crate::scripts::load_file(&crl_file_src, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT)
+    let revocation_list = super::load_revocation_list(&configured, ca)
         .await
         .map_err(|err| {
             format!(
-                "Client certificate ca '{}' declares 'revocation_list: {}' which can not be read: {}. Refusing to install a ca without the revocations it is configured to enforce - fix the source, or upload the revocation list together with the ca.",
-                ca_id, revocation_list, err
+                "{err}. Refusing to install a ca without the revocations it is configured to enforce - fix the source, or upload the revocation list together with the ca."
             )
         })?;
 
-    let crl = crate::scripts::parse_revocation_list(crl.as_slice()).map_err(|err| {
-        format!(
-            "Client certificate ca '{}' declares 'revocation_list: {}' which does not parse: {}. Fix the source, or upload the revocation list together with the ca.",
-            ca_id, revocation_list, err
-        )
-    })?;
-
-    Ok(Some((
-        crl,
-        // The source is kept, so the refresh timer keeps this list up to date even though the ca
-        // itself was provided by hand.
-        Some(crl_file_src),
-        crl_source::CONFIGURED_SOURCE,
-    )))
+    // The source is kept, so the refresh timer keeps this list up to date even though the ca
+    // itself was provided by hand.
+    Ok(revocation_list
+        .map(|(crl, crl_file_src)| (crl, Some(crl_file_src), crl_source::CONFIGURED_SOURCE)))
 }
 
 #[cfg(test)]

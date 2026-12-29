@@ -92,6 +92,7 @@ mod tests {
 
     fn context() -> OAuthContext {
         OAuthContext::new(
+            "claude",
             &OAuthSettings {
                 client_id: "claude".to_string(),
                 client_secret: "the-secret".into(),
@@ -347,19 +348,29 @@ mod tests {
     #[test]
     fn a_resource_on_another_server_is_an_invalid_target() {
         let context = context();
-        let query = authorize_query().replace(
-            &percent_encode("https://mcp-home.jetdev.eu/mt-risks"),
-            &percent_encode("https://elsewhere.example/mt-risks"),
-        );
 
-        let response = handle_oauth_request(
-            &context,
-            &request(OAuthMethod::Get, "/oauth/authorize", Some(&query), "", &[]),
-        );
+        for resource in [
+            "https://elsewhere.example/mt-risks",
+            "https://mcp-home.jetdev.eu.elsewhere.example/mt-risks",
+            "https://mcp-home.jetdev.eu:8443/mt-risks",
+        ] {
+            let query = authorize_query().replace(
+                &percent_encode("https://mcp-home.jetdev.eu/mt-risks"),
+                &percent_encode(resource),
+            );
 
-        assert!(header(&response, "Location")
-            .unwrap()
-            .contains("error=invalid_target"));
+            let response = handle_oauth_request(
+                &context,
+                &request(OAuthMethod::Get, "/oauth/authorize", Some(&query), "", &[]),
+            );
+
+            assert!(
+                header(&response, "Location")
+                    .unwrap()
+                    .contains("error=invalid_target"),
+                "{resource}"
+            );
+        }
     }
 
     #[test]

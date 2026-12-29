@@ -142,6 +142,16 @@ pub struct GatewayServerSummary {
 
     #[property(description = "Count of authorized_keys paths configured")]
     pub authorized_keys_count: i64,
+
+    #[property(
+        description = "Id of the private key of the secure store its clients know the server by (private_key); null - none is named, see ssh_credentials"
+    )]
+    pub private_key: Option<String>,
+
+    #[property(
+        description = "Id of the ssh entry whose private_key_file its clients know the server by (ssh_credentials); null here and in private_key - the server has no key, and its clients can not check it"
+    )]
+    pub ssh_credentials: Option<String>,
 }
 
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
@@ -433,6 +443,8 @@ pub fn build_settings_summary(
             port: g.port as i64,
             debug: g.is_debug(),
             authorized_keys_count: g.authorized_keys.len() as i64,
+            private_key: g.private_key.clone(),
+            ssh_credentials: g.ssh_credentials.clone(),
         });
 
     let real_time_configurations =

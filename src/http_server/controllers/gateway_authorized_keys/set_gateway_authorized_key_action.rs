@@ -1,7 +1,7 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::{Deserialize, Serialize};
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 #[http_route(
     method: "POST",
@@ -25,17 +25,17 @@ async fn handle_request(
     input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, content, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     let call: SetGatewayAuthorizedKeyCall = parse_call(
-        &input_data.body,
+        content,
         "{\"id\": \"<gateway name>\", \"public_key\": \"ssh-ed25519 ...\", \"ip_white_list\": [\"...\"]}",
     )?;
 
     let id = crate::secure::check_gateway_connection_id(&call.id)
         .map_err(HttpFailResult::as_validation_error)?;
 
-    let public = crate::secure::parse_openssh_ed25519_public(&call.public_key)
+    let public = crate::secure::parse_openssh_ed25519_public("public_key", &call.public_key)
         .map_err(HttpFailResult::as_validation_error)?;
 
     let ip_white_list = crate::secure::check_key_ip_white_list(&call.ip_white_list)

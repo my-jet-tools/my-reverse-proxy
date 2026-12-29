@@ -2,7 +2,7 @@ use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResu
 
 use crate::{http_server::controllers::EncryptedJsonHttpInput, secure::SecureStoreError};
 
-use super::{key_of_encrypted_request, store_refusal};
+use super::{store_refusal, EncryptedCall};
 
 #[http_route(
     method: "POST",
@@ -22,10 +22,10 @@ pub struct GetSecureSettingsAction;
 
 async fn handle_request(
     _action: &GetSecureSettingsAction,
-    _input_data: EncryptedJsonHttpInput,
+    input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     if !crate::app::APP_CTX.secure.is_initialized() {
         return Err(store_refusal(SecureStoreError::NotInitialized));

@@ -4,7 +4,7 @@ use crate::network_stream::*;
 use crate::oauth::*;
 
 use super::super::{H1Reader, HttpConnectionInfo};
-use super::{BodyCollectorSink, NullSink};
+use super::encrypted::{WholeBodyRefusal, WholeBodySink};
 
 /// Largest request body the OAuth endpoints will read into memory. A token
 /// request is a few hundred bytes; anything near this is not one.
@@ -16,12 +16,24 @@ pub enum OAuthGateOutcome {
     /// valid access token. The request body has NOT been touched, so the normal
     /// path can stream it to the upstream.
     Proceed,
-    /// The proxy answered this one itself and the body has been consumed, so the
-    /// connection stays byte-synced and usable for the next request.
-    Answered(Vec<u8>),
+    /// The proxy answers this one itself. The head of the request is off the
+    /// connection.
+    Answered {
+        response: Vec<u8>,
+        body: OAuthRequestBody,
+    },
     /// The body could not be read to the end — the connection is out of sync and
     /// the only safe move is to close it.
     Close,
+}
+
+/// What became of the body of a request the gate answered.
+pub enum OAuthRequestBody {
+    /// It is on the connection, from its start.
+    Unread,
+    Read,
+    /// The next request can not be found behind it.
+    ReadInPart,
 }
 
 /// The h1 side of the OAuth server.
@@ -56,8 +68,7 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
                 ERROR_SERVER_ERROR,
                 "The oauth configuration for this endpoint is not loaded",
             ),
-        )
-        .await;
+        );
     };
 
     // Everything read out of the request buffer is copied before the body is
@@ -71,23 +82,37 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
             request_headers,
             &context,
             &request,
-        )
-        .await;
+        );
     };
 
     // An OAuth endpoint: read the body (the token endpoint's parameters live in
-    // it) and answer from the core.
-    let body = match read_body(h1_reader, request_headers, true).await {
-        Some(body) => body,
-        None => return OAuthGateOutcome::Close,
-    };
+    // it) and answer from the core. At most `MAX_OAUTH_BODY`, and within the
+    // endpoint's `read_timeout` as a whole: a client which sends its form a byte
+    // now and then does not hold the connection.
+    h1_reader.loop_buffer.commit_read(request_headers.end);
 
-    let Some(body) = body else {
-        return OAuthGateOutcome::Answered(build_response_bytes(&oauth_error_response(
-            413,
-            ERROR_INVALID_REQUEST,
-            "The request body is too large for an oauth endpoint",
-        )));
+    let content_length = request_headers.content_length;
+    let mut sink = WholeBodySink::new(content_length, MAX_OAUTH_BODY, None);
+
+    let read = tokio::time::timeout(
+        endpoint_info.timeouts.read_timeout,
+        h1_reader.transfer_body(0, &mut sink, content_length),
+    )
+    .await;
+
+    let body = match (read, sink.into_body()) {
+        (Ok(Ok(_)), Ok(body)) => body,
+        (_, Err(WholeBodyRefusal::TooLarge)) => {
+            return OAuthGateOutcome::Answered {
+                response: build_response_bytes(&oauth_error_response(
+                    413,
+                    ERROR_INVALID_REQUEST,
+                    "The request body is too large for an oauth endpoint",
+                )),
+                body: OAuthRequestBody::ReadInPart,
+            };
+        }
+        _ => return OAuthGateOutcome::Close,
     };
 
     let location_paths: Vec<&str> = endpoint_info
@@ -112,11 +137,14 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
 
     register_credential_failure(http_connection_info, &response);
 
-    OAuthGateOutcome::Answered(build_response_bytes(&response))
+    OAuthGateOutcome::Answered {
+        response: build_response_bytes(&response),
+        body: OAuthRequestBody::Read,
+    }
 }
 
 /// The bearer gate in front of everything this endpoint proxies.
-async fn gate_proxied_request<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+fn gate_proxied_request<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
     h1_reader: &mut H1Reader<TReadPart>,
     http_connection_info: &HttpConnectionInfo,
     request_headers: &Http1Headers,
@@ -137,58 +165,28 @@ async fn gate_proxied_request<TReadPart: NetworkStreamReadPart + Send + Sync + '
         // to the upstream worker.
         BearerGateResult::Allowed => OAuthGateOutcome::Proceed,
         BearerGateResult::Challenge(response) => {
-            answer(h1_reader, http_connection_info, request_headers, response).await
+            answer(h1_reader, http_connection_info, request_headers, response)
         }
     }
 }
 
-/// Consumes the request body (so the connection survives) and returns the
-/// rendered response.
-async fn answer<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+/// An answer to a request whose body nobody needs. The head is still sitting in
+/// the loop buffer — the normal path drops it in `compile_headers`, which this
+/// one never reaches.
+fn answer<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
     h1_reader: &mut H1Reader<TReadPart>,
     http_connection_info: &HttpConnectionInfo,
     request_headers: &Http1Headers,
     response: OAuthHttpResponse,
 ) -> OAuthGateOutcome {
-    if read_body(h1_reader, request_headers, false).await.is_none() {
-        return OAuthGateOutcome::Close;
-    }
+    h1_reader.loop_buffer.commit_read(request_headers.end);
 
     register_credential_failure(http_connection_info, &response);
 
-    OAuthGateOutcome::Answered(build_response_bytes(&response))
-}
-
-/// `None` when the body could not be read to the end; `Some(None)` when it was
-/// read but exceeded the collection limit.
-async fn read_body<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
-    h1_reader: &mut H1Reader<TReadPart>,
-    request_headers: &Http1Headers,
-    collect: bool,
-) -> Option<Option<Vec<u8>>> {
-    // The head is still sitting in the loop buffer — the normal path drops it in
-    // `compile_headers`, which this one never reaches. Without this the body
-    // transfer would start by replaying the request head.
-    h1_reader.loop_buffer.commit_read(request_headers.end);
-
-    let content_length = request_headers.content_length;
-
-    if !collect {
-        let mut sink = NullSink;
-        h1_reader
-            .transfer_body(0, &mut sink, content_length)
-            .await
-            .ok()?;
-        return Some(Some(Vec::new()));
+    OAuthGateOutcome::Answered {
+        response: build_response_bytes(&response),
+        body: OAuthRequestBody::Unread,
     }
-
-    let mut sink = BodyCollectorSink::new(MAX_OAUTH_BODY);
-    h1_reader
-        .transfer_body(0, &mut sink, content_length)
-        .await
-        .ok()?;
-
-    Some(sink.into_body())
 }
 
 /// The parts of the request the OAuth core needs, copied out of the read buffer.

@@ -10,8 +10,9 @@ use super::put_together_port::*;
 ///
 /// The settings applied are updated with what is reloaded, and what the urls of
 /// `real_time_configurations` gave is put next to them anew: a later read of the urls is checked
-/// against the hosts as they are served, not as the last full reload left them. The keys of
-/// `api_keys:` are taken from the files as they are now.
+/// against the hosts as they are served, not as the last full reload left them. What the host names
+/// by an id - the lists, the logins, the certificates, the template, the keys - is taken from the
+/// files as they are now.
 ///
 /// A host of the files which does not compile fails the reload, and nothing is changed.
 pub async fn reload_endpoint_configuration(host_id_to_refresh: &str) -> Result<String, String> {
@@ -151,9 +152,8 @@ pub async fn apply_reloaded_hosts(
 
 /// The settings applied - `None` before the first reload of the settings - with the hosts of
 /// the files `host_ids`, and the ones they take along, as `fresh` has them; and what the urls of
-/// `real_time_configurations` gave put next to them anew. The keys of `api_keys:` are the ones of
-/// `fresh`: a set is of no endpoint, and the files are what it is read from. Also returns the
-/// hosts reloaded.
+/// `real_time_configurations` gave put next to them anew. What the hosts name by an id is the one of
+/// `fresh`: see [`SettingsCompiled::take_what_hosts_name_from`]. Also returns the hosts reloaded.
 pub fn settings_with_reloaded_hosts(
     applied: Option<&SettingsCompiled>,
     fresh: &SettingsCompiled,
@@ -173,7 +173,51 @@ pub fn settings_with_reloaded_hosts(
     };
 
     let mut after = applied.with_hosts_of_files_from(fresh, &host_ids, &answers);
-    after.api_keys = fresh.api_keys.clone();
+    after.take_what_hosts_name_from(fresh);
 
     (after, host_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(ip: &str, user: &str, unlimited_expiration: bool) -> SettingsCompiled {
+        SettingsCompiled::compile_for_tests(&format!(
+            "hosts:\n  a.localhost:8443:\n    endpoint:\n      type: https\n    locations: []\n  b.localhost:8443:\n    endpoint:\n      type: https\n    locations: []\nip_white_lists:\n  office: [{ip}]\ncountry_white_lists:\n  home: [{user}]\nallowed_users:\n  admins: ['{user}@example.com']\ng_auth:\n  google:\n    client_id: id\n    client_secret: secret\n    whitelisted_domains: {user}.example.com\noauth:\n  claude:\n    client_id: id\n    client_secret: secret-{user}\n    consent_password: password\nssl_certificates:\n- id: cert\n  certificate: {user}.crt\n  private_key: {user}.key\nclient_certificate_ca:\n- id: partners\n  ca: {user}.crt\n  unlimited_expiration: {unlimited_expiration}\nendpoint_templates:\n  office:\n    whitelisted_ip: {user}\n"
+        ))
+    }
+
+    /// A host reloaded alone is let into by the lists, the logins and the certificates the files
+    /// have now, not by the ones the last full reload read.
+    #[test]
+    fn what_a_reloaded_host_names_is_taken_from_the_files() {
+        let applied = settings("10.0.0.1", "US", true);
+        let fresh = settings("10.0.0.2", "DE", false);
+
+        let (after, host_ids) = settings_with_reloaded_hosts(
+            Some(&applied),
+            &fresh,
+            BTreeSet::from(["a.localhost:8443".to_string()]),
+        );
+
+        assert_eq!(host_ids, BTreeSet::from(["a.localhost:8443".to_string()]));
+        assert!(after.hosts.contains_key("b.localhost:8443"));
+
+        assert_eq!(after.ip_white_lists["office"], ["10.0.0.2"]);
+        assert_eq!(after.country_white_lists["home"], ["DE"]);
+        assert_eq!(after.allowed_users["admins"], ["DE@example.com"]);
+        assert_eq!(after.g_auth["google"].whitelisted_domains, "DE.example.com");
+        assert_eq!(after.oauth["claude"].client_secret, "secret-DE");
+        assert_eq!(
+            after.ssl_certificates[0].certificate.as_deref(),
+            Some("DE.crt")
+        );
+        assert_eq!(after.client_certificate_ca[0].ca.as_deref(), Some("DE.crt"));
+        assert!(!after.client_certificate_ca[0].get_unlimited_expiration());
+        assert_eq!(
+            after.endpoint_templates["office"].whitelisted_ip.as_deref(),
+            Some("DE")
+        );
+    }
 }

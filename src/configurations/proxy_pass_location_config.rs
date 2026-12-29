@@ -111,14 +111,33 @@ impl ProxyPassLocationConfig {
     }
 
     /// The `api_keys_auth` gate of the location. `values`: every `X-Api-Key` header of the
-    /// request. Shared by the h1 byte pipeline and the hyper path, so both apply the same rule.
-    /// A request it refuses is counted against its source by the IP block-list - the caller
-    /// does that, it has the address.
-    pub fn api_keys_auth_accepts<'a>(&self, values: impl Iterator<Item = &'a [u8]>) -> bool {
-        match self.api_keys_auth.as_deref() {
-            Some(id) => crate::api_keys::request_has_api_key(&APP_CTX.api_keys, id, values),
+    /// request. A request it refuses is counted against `client` by the IP block-list. Shared by
+    /// the h1 byte pipeline and the hyper path, so both apply the same rule.
+    pub fn api_keys_auth_accepts<'a>(
+        &self,
+        values: impl Iterator<Item = &'a [u8]>,
+        client: &crate::types::ConnectionIp,
+    ) -> bool {
+        let Some(id) = self.api_keys_auth.as_deref() else {
+            return true;
+        };
+
+        let check = crate::api_keys::check_api_key(&APP_CTX.api_keys, id, values);
+
+        match check.failure_severity() {
+            Some(severity) => {
+                crate::api_keys::register_rejection(client, severity);
+                false
+            }
             None => true,
         }
+    }
+
+    /// `rate_limit` of the location, for a request of `client`: `Some` - it is over it, and may
+    /// come again in so many seconds (`Retry-After`). On top of the one of the endpoint - see
+    /// [`HttpEndpointInfo::too_many_requests`].
+    pub fn too_many_requests(&self, client: &crate::types::ConnectionIp) -> Option<u64> {
+        self.rate_limit.as_ref()?.refusal(client)
     }
 
     /// The location's own `whitelisted_ip` and `whitelisted_country` - on top of the endpoint's.
@@ -180,15 +199,7 @@ impl ProxyPassLocationConfig {
                         HttpProxyPassContentSource::Http1OverSsh(model)
                     }
                     MyReverseProxyRemoteEndpoint::Direct { remote_host } => {
-                        // A bare socket path is a unix socket: see `upstream_scheme`.
-                        let Some(remote_endpoint_scheme) = upstream_scheme(remote_host) else {
-                            panic!(
-                                "Scheme is not set for remote resource {}",
-                                remote_host.as_str()
-                            );
-                        };
-
-                        match remote_endpoint_scheme {
+                        match upstream_scheme(remote_host) {
                             rust_extensions::remote_endpoint::Scheme::Http => {
                                 let (pool_desc, pool_params, factory) = make_tcp_h1_pool_factory(
                                     remote_host,
@@ -321,15 +332,7 @@ impl ProxyPassLocationConfig {
                         return HttpProxyPassContentSource::Http2OverSsh(model);
                     }
                     MyReverseProxyRemoteEndpoint::Direct { remote_host } => {
-                        // A bare socket path is a unix socket: see `upstream_scheme`.
-                        let Some(remote_endpoint_scheme) = upstream_scheme(remote_host) else {
-                            panic!(
-                                "Scheme is not set for remote resource {}",
-                                remote_host.as_str()
-                            );
-                        };
-
-                        match remote_endpoint_scheme {
+                        match upstream_scheme(remote_host) {
                             rust_extensions::remote_endpoint::Scheme::Http => {
                                 let (pool_desc, pool_params, factory) = make_tcp_h2_pool_factory(
                                     remote_host,
@@ -506,9 +509,7 @@ impl ProxyPassLocationConfig {
             ProxyPassToConfig::Drop => HttpProxyPassContentSource::Drop,
             ProxyPassToConfig::DynamicProxy(config) => {
                 HttpProxyPassContentSource::DynamicProxy(DynamicProxyContentSource {
-                    request_timeout: config.request_timeout,
-                    connect_timeout: config.connect_timeout,
-                    allowed_hosts: config.allowed_hosts.clone().map(std::sync::Arc::new),
+                    config: config.clone(),
                     debug,
                 })
             }

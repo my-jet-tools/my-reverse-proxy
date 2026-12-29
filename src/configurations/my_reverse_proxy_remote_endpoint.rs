@@ -67,7 +67,7 @@ impl MyReverseProxyRemoteEndpoint {
             MyReverseProxyRemoteEndpoint::Gateway { remote_host, .. }
             | MyReverseProxyRemoteEndpoint::Direct { remote_host } => matches!(
                 super::upstream_scheme(remote_host),
-                Some(rust_extensions::remote_endpoint::Scheme::UnixSocket)
+                rust_extensions::remote_endpoint::Scheme::UnixSocket
             ),
             MyReverseProxyRemoteEndpoint::OverSsh { .. } => false,
         }
@@ -83,14 +83,10 @@ impl MyReverseProxyRemoteEndpoint {
             // On Windows `C:/www` is a local folder as `C:\www` is. A path behind ssh is never
             // taken for one: a source which starts with `ssh` does not start with a drive.
             let remote_host = super::drive_path_with_backslashes(remote_host);
-            let over_ssh_connection = OverSshConnectionSettings::try_parse(remote_host.as_ref());
-
-            if over_ssh_connection.is_none() {
-                return Err(format!("Invalid remote host {}", remote_host));
-            }
+            let over_ssh_connection = crate::scripts::ssh::parse_over_ssh(remote_host.as_ref())?;
 
             let over_ssh_connection = crate::scripts::ssh::enrich_with_private_key_or_password(
-                over_ssh_connection.unwrap(),
+                over_ssh_connection,
                 settings_model,
             )
             .await?;

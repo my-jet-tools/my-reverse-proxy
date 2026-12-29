@@ -1,6 +1,8 @@
 use mcp_server_middleware::*;
 use serde::*;
 
+use super::admin_mode_is_open_for;
+
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
 pub struct InitSslCertificateInputData {
     #[property(
@@ -45,17 +47,20 @@ pub struct InitSslCertificateHandler;
 
 impl ToolDefinition for InitSslCertificateHandler {
     const FUNC_NAME: &'static str = "init_ssl_certificate";
-    const DESCRIPTION: &'static str = "Upload (or replace) an SSL certificate in the running proxy by id. WORKFLOW: first call get_ssl_endpoints_status to find the endpoint whose certificate is missing or expired, note its `cert_id` and the domain (`server_name`) it protects, then obtain a PEM certificate + private key issued for that exact domain and pass them here. SAFETY: before storing, this validates that (1) the private key parses and is a supported type, (2) at least one endpoint references `cert_id`, and (3) the certificate actually covers every referencing endpoint's domain (SAN/CN match, wildcards honoured). If the certificate is for a different domain the upload is REFUSED — never bypass this by editing config. On success the certificate is served on the next TLS handshake with no reload. Note: the uploaded certificate is then manually managed and will not be auto-renewed from a configured source until RefreshSslCertificate is used.";
+    const DESCRIPTION: &'static str = "ADMIN MODE. Upload (or replace) an SSL certificate in the running proxy by id. WORKFLOW: first call get_ssl_endpoints_status to find the endpoint whose certificate is missing or expired, note its `cert_id` and the domain (`server_name`) it protects, then obtain a PEM certificate + private key issued for that exact domain and pass them here. SAFETY: before storing, this validates that (1) the private key parses and is a supported type, (2) at least one endpoint references `cert_id`, and (3) the certificate actually covers every referencing endpoint's domain (SAN/CN match, wildcards honoured). If the certificate is for a different domain the upload is REFUSED — never bypass this by editing config. On success the certificate is served on the next TLS handshake with no reload. Note: the uploaded certificate is then manually managed and will not be auto-renewed from a configured source until RefreshSslCertificate is used. Refused while admin mode is closed (see get_mcp_admin_mode): then ask the operator to open it, do not retry.";
 }
 
 #[async_trait::async_trait]
-impl McpToolCall<InitSslCertificateInputData, InitSslCertificateResponse>
+impl McpToolCallEx<InitSslCertificateInputData, InitSslCertificateResponse>
     for InitSslCertificateHandler
 {
     async fn execute_tool_call(
         &self,
         model: InitSslCertificateInputData,
+        ctx: &ToolCallContext,
     ) -> Result<InitSslCertificateResponse, String> {
+        admin_mode_is_open_for(ctx)?;
+
         let result = crate::scripts::init_ssl_cert_manually(
             &model.cert_id,
             model.certificate.into_bytes(),

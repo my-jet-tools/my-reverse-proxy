@@ -3,10 +3,13 @@ use std::{
     time::Duration,
 };
 
+use ed25519_dalek::VerifyingKey;
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use tokio::net::TcpStream;
 
-use crate::tcp_gateway::handshake::{perform_client_handshake, HANDSHAKE_TIMEOUT};
+use crate::tcp_gateway::handshake::{
+    perform_client_handshake, ClientHandshakeOutcome, HANDSHAKE_TIMEOUT,
+};
 use crate::tcp_gateway::session::CompressionLevel;
 use crate::tcp_gateway::{client::*, *};
 
@@ -20,6 +23,8 @@ pub struct TcpGatewayClientParams {
     pub remote_endpoint: String,
     /// The key the handshake is signed with, or where it is taken from at every connect.
     pub signing_key: GatewaySigningKey,
+    /// The key the server has to hold; `None` - the client connects to whoever answers.
+    pub server_public_key: Option<VerifyingKey>,
     /// What the batches of the gateway connection are packed with, in both directions: the
     /// server packs what it sends with the level its client asks for in its handshake.
     pub compression: CompressionLevel,
@@ -36,25 +41,10 @@ pub struct TcpGatewayClient {
 
 impl TcpGatewayClient {
     pub fn new(params: TcpGatewayClientParams) -> Self {
-        let TcpGatewayClientParams {
-            id,
-            remote_endpoint,
-            signing_key,
-            compression,
-            allow_incoming_forward_connections,
-            connect_timeout,
-            debug,
-            sync_ssl_certificates,
-        } = params;
+        let connect_timeout = params.connect_timeout;
+        let debug = params.debug;
 
-        let inner = Arc::new(TcpGatewayInner::new_client(
-            id,
-            remote_endpoint,
-            signing_key,
-            allow_incoming_forward_connections,
-            sync_ssl_certificates,
-            compression,
-        ));
+        let inner = Arc::new(TcpGatewayInner::new_client(params));
         let result = Self {
             inner: inner.clone(),
             next_connection_id: AtomicU32::new(0),
@@ -134,6 +124,8 @@ async fn connection_loop(inner: Arc<TcpGatewayInner>, connect_timeout: Duration,
 
     // Said once each time the key goes missing, not at every look.
     let mut told_key_is_missing = false;
+    // The key of the server which is not checked, as the log has told of it last.
+    let mut told_server_key = None;
 
     while inner.is_running() {
         // The key first: without it there is nothing to connect with. A key of the secure store
@@ -200,12 +192,21 @@ async fn connection_loop(inner: Arc<TcpGatewayInner>, connect_timeout: Duration,
                 &signing_key,
                 inner.gateway_id.as_str(),
                 inner.compression,
+                inner.server_public_key.as_ref(),
             ),
-        )
-        .await;
+        );
 
-        let session_keys = match handshake {
-            Ok(Ok(key)) => key,
+        let handshake = tokio::select! {
+            // Its place on the server is of the client which is started instead of it.
+            _ = inner.stopped() => break,
+            handshake = handshake => handshake,
+        };
+
+        let ClientHandshakeOutcome {
+            session_keys,
+            server_key,
+        } = match handshake {
+            Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => {
                 eprintln!(
                     "Gateway:[{}] handshake to '{}' failed: {err}",
@@ -226,6 +227,11 @@ async fn connection_loop(inner: Arc<TcpGatewayInner>, connect_timeout: Duration,
                 continue;
             }
         };
+
+        if inner.server_public_key.is_none() && told_server_key != Some(server_key) {
+            tell_server_is_not_checked(&inner, server_key.as_ref());
+            told_server_key = Some(server_key);
+        }
 
         let (read, write) = tcp_stream.into_split();
         let (sealer, opener) = session_keys.into_client_ends();
@@ -292,4 +298,22 @@ async fn connection_loop(inner: Arc<TcpGatewayInner>, connect_timeout: Duration,
 
         tokio::time::sleep(RECONNECT_DELAY).await;
     }
+}
+
+/// Says that the client takes whoever answers for its server, and what to write in the settings to
+/// have it checked.
+fn tell_server_is_not_checked(inner: &TcpGatewayInner, server_key: Option<&VerifyingKey>) {
+    let what_to_do = match server_key {
+        Some(server_key) => format!(
+            "The one which has answered holds the key '{}': once you have made sure that it is the key of your server, name it in server_public_key of this client",
+            crate::secure::openssh_verifying_key(server_key)
+        ),
+        None => "The one which has answered has no key: give the server one - private_key or ssh_credentials of its gateway_server - and name its public half in server_public_key of this client".to_string(),
+    };
+
+    println!(
+        "Gateway:[{}] It is not checked that '{}' is the gateway server this client is to connect to. {what_to_do}",
+        inner.get_gateway_id(),
+        inner.gateway_host.as_str(),
+    );
 }

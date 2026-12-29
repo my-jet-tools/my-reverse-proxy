@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use my_ssh::ssh_settings::OverSshConnectionSettings;
-
 use crate::{
     configurations::SslCertificateIdRef, settings::ClientCertificateCaSettings,
     settings_compiled::SettingsCompiled, tcp_listener::https::ClientCertificateCa,
@@ -38,31 +36,17 @@ pub async fn refresh_ca_from_sources<'s>(
         None => return Ok(()),
     };
 
-    let ca_file_src = OverSshConnectionSettings::try_parse(ca_source).ok_or(format!(
-        "Invalid Client Certificate file source {}",
-        ca_source
-    ))?;
+    let ca_file_src = super::ssh::parse_over_ssh(ca_source)
+        .map_err(|err| format!("Invalid Client Certificate file source: {err}"))?;
 
     let ca = super::load_file(&ca_file_src, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT).await?;
 
-    let crl = if let Some(crl_file_path) = client_certificate.revocation_list.as_ref() {
-        let crl_file_src =
-            OverSshConnectionSettings::try_parse(crl_file_path.as_str()).ok_or(format!(
-                "Invalid Client Certificate CRL file source {}",
-                crl_file_path.as_str()
-            ))?;
+    let client_cert = ClientCertificateCa::from_bytes(ca.as_slice(), Some(ca_file_src))?;
 
-        let crl =
-            super::load_file(&crl_file_src, crate::consts::DEFAULT_HTTP_CONNECT_TIMEOUT).await?;
-
-        let crl = super::parse_revocation_list(crl.as_slice())?;
-
-        Some((crl, Some(crl_file_src)))
-    } else {
-        None
+    let client_cert = match super::load_revocation_list(client_certificate, &client_cert).await? {
+        Some((crl, crl_file_src)) => client_cert.with_crl(crl, Some(crl_file_src), false),
+        None => client_cert,
     };
-
-    let client_cert = ClientCertificateCa::from_bytes(ca.as_slice(), Some(ca_file_src), crl)?;
 
     let client_cert = Arc::new(client_cert);
 

@@ -4,18 +4,24 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use crate::configurations::{MyReverseProxyRemoteEndpoint, ProxyPassToConfig, ProxyPassToModel};
+use crate::configurations::{
+    dynamic_upstream, DynamicUpstreamRefusal, MyReverseProxyRemoteEndpoint, ProxyPassToConfig,
+    ProxyPassToModel,
+};
 use crate::h1_remote_connection::{mcp_path, H1PoolHolder};
+use crate::h1_utils::Http1Headers;
 use crate::network_stream::*;
 
 use super::super::{
     H1HeadersKind, H1Reader, HttpConnectionInfo, HttpHeadersReader, ProxyServerError, ReadAhead,
 };
+use super::own_answer::{say_the_connection_closes, OwnAnswer};
+use super::own_response_headers::own_response_headers;
 use super::{
     run_client_writer, run_h2_upstream_request, run_oauth_gate, run_upstream_request,
-    run_ws_tunnel, BodyChannelSink, H2UpstreamRequest, OAuthGateOutcome, ResponseEvent,
-    ResponseQueue, ResponseSlot, UpgradeContext, UpstreamRequest, REQUEST_BODY_CHANNEL_CAPACITY,
-    RESPONSE_CHANNEL_CAPACITY,
+    run_ws_tunnel, BodyChannelSink, H2UpstreamRequest, OAuthGateOutcome, OAuthRequestBody,
+    RequestBodyEvent, ResponseEvent, ResponseQueue, ResponseSlot, UpgradeContext, UpstreamRequest,
+    REQUEST_BODY_CHANNEL_CAPACITY, RESPONSE_CHANNEL_CAPACITY,
 };
 
 /// How many response slots may be queued ahead of the writer. H1 serves one
@@ -65,7 +71,7 @@ impl Drop for ConnGauge {
 }
 
 /// What the per-request reader step decided about the connection.
-enum ReaderStep {
+pub(super) enum ReaderStep {
     /// Keep reading the next request on this connection.
     Continue,
     /// Close the connection (error already responded, drop, or desync).
@@ -268,7 +274,12 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                     // tell - unless it has no other endpoint.
                     None => http_connection_info.listen_config.endpoints.len() > 1,
                 },
-                None => false,
+                // Of the endpoint the connection was accepted for - not of the one the request
+                // before it named.
+                None => {
+                    current.host_endpoint.get_server_name()
+                        != http_connection_info.accepted_server_name()
+                }
             },
         };
 
@@ -278,19 +289,11 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
     if needs_endpoint_resolve {
         let was_none = http_connection_info.endpoint_info.is_none();
-        // Only relevant on the reload path: a request with no `Host` keeps the
-        // vhost this connection was accepted with (from the TLS SNI) instead of
-        // being refused because a multi-vhost port cannot pick one on its own.
-        let accepted_server_name = http_connection_info
-            .endpoint_info
-            .as_ref()
-            .and_then(|endpoint_info| endpoint_info.host_endpoint.get_server_name())
-            .map(|server_name| server_name.to_string());
 
         http_connection_info.endpoint_info = h1_reader.try_find_endpoint_info(
             &request_headers,
             &http_connection_info.listen_config,
-            accepted_server_name.as_deref(),
+            http_connection_info.accepted_server_name(),
         );
         if was_none && http_connection_info.endpoint_info.is_some() {
             first_endpoint_of_connection = true;
@@ -408,13 +411,16 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
     h1_reader.timeouts = end_point_info.timeouts;
     let write_timeout = end_point_info.timeouts.write_timeout;
-    // The last request `max_requests_per_connection` lets the connection serve closes it once
-    // it is answered - as an endpoint with `keep_alive: false` closes after each one.
+    // The connection is closed once this request is answered: the client asks for that with its
+    // `Connection: close`, it is the last request `max_requests_per_connection` lets the
+    // connection serve, or the endpoint has `keep_alive: false`.
     let keep_alive = end_point_info.keep_alive
+        && !request_headers.connection.close
         && http_connection_info.requests
             < end_point_info
                 .connection_settings
                 .max_requests_per_connection;
+    http_connection_info.closes_after_answer = !keep_alive;
     let endpoint_for_error = end_point_info.host_endpoint.as_str().to_string();
     let max_request_body = end_point_info.max_request_body;
 
@@ -466,6 +472,20 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         .await;
     }
 
+    // The IP block-list, and `rate_limit` of the endpoint - nginx's `limit_req`. Before everything
+    // the endpoint answers itself, its oauth pages included: guessing a password is limited as
+    // well.
+    if let Some(retry_after) = end_point_info.too_many_requests(&http_connection_info.connection_ip)
+    {
+        return too_many_requests(
+            queue_tx,
+            write_timeout,
+            retry_after,
+            http_connection_info.access.take(),
+        )
+        .await;
+    }
+
     // An endpoint which was given an access setting it can not apply serves
     // nobody. Everybody is refused without a word; a debug ip is told the reason.
     if let Some(reason) = end_point_info.not_served_reason.as_ref() {
@@ -489,25 +509,32 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         crate::app::APP_CTX.rps.inc_domain(domain);
     }
 
-    // A path with a `..`, a `.` or an empty segment is not matched to a location:
-    // the location is picked by the path as it is written, and the upstream may
-    // resolve the segment and serve another one. Before the oauth gate too - it
-    // looks a location up by the path as well.
-    let (path_is_ambiguous, is_head) = {
-        let first_line = request_headers.get_first_line(h1_reader.loop_buffer.get_data());
-        let (method, path, _query) = first_line.get_verb_path_and_query();
-        (crate::types::has_ambiguous_segment(path), method == "HEAD")
+    // A path with a `..`, a `.` or an empty segment, or which an upstream may read as
+    // one of another location, is not matched to a location: the location is picked by
+    // the path as it is written, and the upstream would serve another one. Before the
+    // oauth gate too - it looks a location up by the path as well.
+    //
+    // A target has no fragment (RFC 9112 §3.2). The path is read up to the `#`, while the
+    // upstream would get the target whole, and may read more of it.
+    let (path_is_ambiguous, own_answer) = {
+        let buffer = h1_reader.loop_buffer.get_data();
+        let first_line = request_headers.get_first_line(buffer);
+        let (_method, path, _query) = first_line.get_verb_path_and_query();
+        let has_fragment = first_line.get_path_and_query().contains('#');
+
+        (
+            has_fragment || end_point_info.path_is_ambiguous(path),
+            OwnAnswer::to(&request_headers, buffer, keep_alive, write_timeout),
+        )
     };
 
     if path_is_ambiguous {
         return refuse_the_path(
             h1_reader,
             &request_headers,
+            own_answer,
             queue_tx,
-            write_timeout,
-            is_head,
-            keep_alive,
-            http_connection_info.access.take(),
+            http_connection_info,
         )
         .await;
     }
@@ -527,18 +554,21 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     {
         OAuthGateOutcome::Proceed => {}
         OAuthGateOutcome::Close => return ReaderStep::Close,
-        OAuthGateOutcome::Answered(bytes) => {
-            return match emit_single_response(
-                queue_tx,
-                write_timeout,
-                bytes,
-                http_connection_info.access.take(),
-            )
-            .await
-            {
-                ReaderStep::Continue if !keep_alive => ReaderStep::Close,
-                other => other,
+        OAuthGateOutcome::Answered { response, body } => {
+            let own_answer = match body {
+                OAuthRequestBody::Unread => own_answer,
+                OAuthRequestBody::Read => own_answer.with_body_read(),
+                OAuthRequestBody::ReadInPart => own_answer.with_body_read().closing(),
             };
+
+            return own_answer
+                .send(
+                    h1_reader,
+                    queue_tx,
+                    response,
+                    http_connection_info.access.take(),
+                )
+                .await;
         }
     }
 
@@ -569,7 +599,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
         let preflight_answer = allowed_origins
             .preflight(method.as_bytes(), || request_headers.headers_of(buf))
-            .map(|preflight| preflight.h1_answer(keep_alive));
+            .map(|preflight| preflight.h1_answer());
 
         // Checked to be visible ASCII by `listed_origin`.
         let cors_origin = allowed_origins
@@ -590,24 +620,16 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     }
 
     if let Some(answer) = preflight_answer {
-        // The head is still in the loop buffer, and a body - a preflight has none - comes off
-        // the connection before the answer.
         h1_reader.loop_buffer.commit_read(request_headers.end);
 
-        let request_was_read = h1_reader
-            .transfer_body(0, &mut super::NullSink, request_headers.content_length)
-            .await
-            .is_ok();
-
-        return emit_own_response(
-            queue_tx,
-            write_timeout,
-            answer,
-            false,
-            keep_alive && request_was_read,
-            http_connection_info.access.take(),
-        )
-        .await;
+        return own_answer
+            .send(
+                h1_reader,
+                queue_tx,
+                answer,
+                http_connection_info.access.take(),
+            )
+            .await;
     }
 
     http_connection_info.cors_origin = cors_origin;
@@ -651,11 +673,9 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             return refuse_the_path(
                 h1_reader,
                 &request_headers,
+                own_answer,
                 queue_tx,
-                write_timeout,
-                is_head,
-                keep_alive,
-                http_connection_info.access.take(),
+                http_connection_info,
             )
             .await;
         }
@@ -682,11 +702,9 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         .await;
     }
 
-    // `rate_limit` of the endpoint and of the location - nginx's `limit_req`. Before `authorize`:
-    // guessing a key is limited as well.
-    if let Some(retry_after) =
-        end_point_info.rate_limit_refusal(location, &http_connection_info.connection_ip)
-    {
+    // `rate_limit` of the location - nginx's `limit_req`. Before `authorize`: guessing a key is
+    // limited as well.
+    if let Some(retry_after) = location.too_many_requests(&http_connection_info.connection_ip) {
         return too_many_requests(
             queue_tx,
             write_timeout,
@@ -763,55 +781,36 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                     .await
                 }
             };
-            let endpoint =
-                match rust_extensions::remote_endpoint::RemoteEndpointOwned::try_parse(proxy_to) {
-                    Ok(e) => e,
-                    Err(_) => {
-                        return respond_error(
-                            queue_tx,
-                            http_connection_info,
-                            Some(&endpoint_for_error),
-                            ProxyServerError::ProxyToHeaderInvalid,
-                        )
-                        .await
-                    }
-                };
-            use rust_extensions::remote_endpoint::Scheme;
-            match endpoint.get_scheme() {
-                Some(Scheme::Http) | Some(Scheme::Https) | Some(Scheme::Ws) | Some(Scheme::Wss) => {
-                }
-                _ => {
+            let upstream = match dynamic_upstream(&proxy_to, &config.allowed_hosts) {
+                Ok(upstream) => upstream,
+                Err(refusal) => {
                     return respond_error(
                         queue_tx,
                         http_connection_info,
                         Some(&endpoint_for_error),
-                        ProxyServerError::ProxyToHeaderInvalid,
+                        match refusal {
+                            DynamicUpstreamRefusal::Invalid => {
+                                ProxyServerError::ProxyToHeaderInvalid
+                            }
+                            DynamicUpstreamRefusal::HostNotAllowed => {
+                                ProxyServerError::ProxyToHostNotAllowed
+                            }
+                        },
                     )
                     .await
                 }
-            }
-            if let Some(allowed) = &config.allowed_hosts {
-                let host = endpoint.get_host();
-                if !allowed.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-                    return respond_error(
-                        queue_tx,
-                        http_connection_info,
-                        Some(&endpoint_for_error),
-                        ProxyServerError::ProxyToHostNotAllowed,
-                    )
-                    .await;
-                }
-            }
-            let host_port = endpoint.get_host_port().to_string();
+            };
+            let host_port = upstream.endpoint.get_host_port().to_string();
             let synth = ProxyPassToConfig::Http1(ProxyPassToModel {
                 remote_host: MyReverseProxyRemoteEndpoint::Direct {
-                    remote_host: Arc::new(endpoint),
+                    remote_host: Arc::new(upstream.endpoint),
                 },
                 socket_path_and_query: None,
                 server_name: None,
                 request_timeout: config.request_timeout,
                 connect_timeout: config.connect_timeout,
                 pool_tuning: crate::configurations::PoolTuning::default(),
+                may_be_control_port: upstream.may_be_control_port,
             });
             (Some(synth), Some(host_port))
         }
@@ -827,18 +826,16 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     // put headers on. What `modify_http_headers` add to a response is taken here,
     // while the request the values may be filled from is still in the buffer.
     let own_response_headers = match &location.proxy_pass_to {
-        ProxyPassToConfig::Static(_) | ProxyPassToConfig::FilesPath(_) => {
-            headers_added_to_a_response(
-                HttpHeadersReader {
-                    http_headers: &request_headers,
-                    payload: h1_reader.loop_buffer.get_data(),
-                },
-                &end_point_info,
-                location,
-                http_connection_info,
-                &identity,
-            )
-        }
+        ProxyPassToConfig::Static(_) | ProxyPassToConfig::FilesPath(_) => own_response_headers(
+            HttpHeadersReader {
+                http_headers: &request_headers,
+                payload: h1_reader.loop_buffer.get_data(),
+            },
+            &end_point_info,
+            location,
+            http_connection_info,
+            &identity,
+        ),
         _ => Vec::new(),
     };
 
@@ -864,8 +861,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         }
     };
 
-    // Static / files: synthesize the response without an upstream worker. Drain
-    // the request body first so the connection stays byte-synced for reuse.
+    // Static / files: synthesize the response without an upstream worker.
     if let ProxyPassToConfig::Static(cfg) = &location.proxy_pass_to {
         let mut builder = crate::h1_utils::Http1ResponseBuilder::new(cfg.status_code);
         if let Some(content_type) = cfg.content_type.as_ref() {
@@ -879,20 +875,15 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
             Ok(bytes) => bytes,
             Err(refusal) => refusal,
         };
-        let mut null = super::NullSink;
-        let request_was_read = h1_reader
-            .transfer_body(0, &mut null, content_length)
-            .await
-            .is_ok();
-        return emit_own_response(
-            queue_tx,
-            write_timeout,
-            bytes,
-            is_head,
-            keep_alive && request_was_read,
-            http_connection_info.access.take(),
-        )
-        .await;
+
+        return own_answer
+            .send(
+                h1_reader,
+                queue_tx,
+                bytes,
+                http_connection_info.access.take(),
+            )
+            .await;
     }
     if let ProxyPassToConfig::FilesPath(model) = &location.proxy_pass_to {
         // Serve a file from the configured folder (README "Serving the folder
@@ -905,21 +896,21 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         );
         let location_id = location.id;
 
-        // Whatever the answer is, the request body comes off the connection
-        // first.
-        let mut null = super::NullSink;
-        let request_was_read = h1_reader
-            .transfer_body(0, &mut null, content_length)
-            .await
-            .is_ok();
-
-        // The request line sits in the compiled head, which draining the body
-        // did not touch. The query string is not a part of the file name.
+        // The request line sits in the compiled head. The query string is not a
+        // part of the file name.
         let first_line = h1_reader.h1_headers_builder.get_first_line();
         let (method, path, _query) = first_line.get_verb_path_and_query();
 
-        let answer =
+        let mut answer =
             super::answer_files_request(&source, method, path, &own_response_headers).await;
+
+        // An endpoint with keys answers encrypted, and the encryption takes the whole file.
+        if !end_point_info.network_keys.is_empty() {
+            answer = answer
+                .taken_whole(path, end_point_info.buffered_body_limits.max_body)
+                .await;
+        }
+
         if let Some((status, failure)) = answer.returned_5xx {
             crate::app::APP_CTX.proxy_logs.write_returned_5xx(
                 &endpoint_for_error,
@@ -929,23 +920,47 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 failure,
             );
         }
-        // An endpoint with keys answers encrypted: the files of a location too.
-        let bytes = match encrypt_for_the_client(&end_point_info, answer.bytes).await {
+        let mut bytes = match encrypt_for_the_client(&end_point_info, answer.bytes).await {
             Ok(bytes) => bytes,
             Err(refusal) => refusal,
         };
 
         // An ordinary response, a refused path included: the connection goes on
         // and nothing is counted against the source IP.
-        return emit_own_response(
-            queue_tx,
-            write_timeout,
-            bytes,
-            is_head,
-            keep_alive && request_was_read,
-            http_connection_info.access.take(),
-        )
-        .await;
+        let access = http_connection_info.access.take();
+
+        // The length of a big file is in its head already, and that is all a `HEAD` gets.
+        if let Some(file) = answer.file.filter(|_| !own_answer.is_to_a_head()) {
+            own_answer.complete(&mut bytes);
+
+            let ip = http_connection_info.connection_ip.get_ip_log();
+            let (response_tx, response_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
+
+            let slot = ResponseSlot {
+                events: response_rx,
+                write_timeout,
+                access,
+            };
+
+            if queue_tx.send(slot).await.is_err() {
+                return ReaderStep::Close;
+            }
+
+            crate::app::spawn_named("h1_file_worker", async move {
+                if let Err(err) = super::send_file(bytes, file, response_tx).await {
+                    crate::app::APP_CTX.proxy_logs.write(
+                        &endpoint_for_error,
+                        Some(location_id),
+                        ip,
+                        format!("a file was not sent to its end: {err}"),
+                    );
+                }
+            });
+
+            return own_answer.skip_body(h1_reader).await;
+        }
+
+        return own_answer.send(h1_reader, queue_tx, bytes, access).await;
     }
 
     let head = h1_reader.h1_headers_builder.as_slice().to_vec();
@@ -953,7 +968,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     // Clone the owned context before the borrows end.
     let location_id = location.id;
     let location = location.clone();
-    let conn_info = http_connection_info.clone();
+    let mut conn_info = http_connection_info.clone();
 
     // Where a side - the endpoint or the location - has keys, only what can be decrypted and
     // encrypted is passed on: a websocket's frames are neither.
@@ -963,21 +978,24 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
     };
 
     if is_websocket && sides.has_keys() {
-        return emit_own_response(
-            queue_tx,
-            write_timeout,
-            crate::encrypted_location::EncryptedLocationRefusal::websocket_refused().h1_response(),
-            is_head,
-            false,
-            http_connection_info.access.take(),
-        )
-        .await;
+        return own_answer
+            .closing()
+            .send(
+                h1_reader,
+                queue_tx,
+                crate::encrypted_location::EncryptedLocationRefusal::websocket_refused()
+                    .h1_response(),
+                http_connection_info.access.take(),
+            )
+            .await;
     }
 
     if is_websocket {
         // Upgrade is terminal for the connection — hand a context back to the
         // connection entry, which reclaims the client write half and tunnels.
         // (No request body on a websocket handshake.)
+        conn_info.closes_after_answer = true;
+
         return ReaderStep::Upgrade(Box::new(UpgradeContext {
             proxy_pass_to: proxy_pass_to_owned,
             end_point_info,
@@ -991,7 +1009,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
     // Reserve this request's ordered output slot, then spawn its worker.
     let (response_tx, response_rx) = mpsc::channel::<ResponseEvent>(RESPONSE_CHANNEL_CAPACITY);
-    let (body_tx, body_rx) = mpsc::channel::<Vec<u8>>(REQUEST_BODY_CHANNEL_CAPACITY);
+    let (body_tx, body_rx) = mpsc::channel::<RequestBodyEvent>(REQUEST_BODY_CHANNEL_CAPACITY);
 
     if queue_tx
         .send(ResponseSlot {
@@ -1052,7 +1070,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 location_id,
                 head,
                 request_content_length: content_length,
-                is_head,
+                is_head: own_answer.is_to_a_head(),
                 answer,
                 body_rx,
                 response_tx,
@@ -1069,6 +1087,7 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
                 http_connection_info: conn_info,
                 location_id,
                 head,
+                is_head: own_answer.is_to_a_head(),
                 answer,
                 body_rx,
                 response_tx,
@@ -1078,9 +1097,11 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
 
     // A body taken whole goes to the worker in one piece.
     if let Some(body) = whole_body {
-        if !body.is_empty() && body_tx.send(body).await.is_err() {
+        if !body.is_empty() && body_tx.send(RequestBodyEvent::Chunk(body)).await.is_err() {
             return ReaderStep::Close;
         }
+
+        let _ = body_tx.send(RequestBodyEvent::End).await;
 
         return if keep_alive {
             ReaderStep::Continue
@@ -1089,16 +1110,23 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         };
     }
 
-    // Stream the request body to the worker. When done, drop body_tx so the
-    // worker's body_rx closes.
+    // Stream the request body to the worker, and say when it is over. A body which broke is
+    // told by the closed channel alone.
     let mut body_sink = BodyChannelSink::new(body_tx, max_request_body);
-    match h1_reader
+    let transferred = h1_reader
         .transfer_body(0, &mut body_sink, content_length)
-        .await
-    {
-        Ok(_) if keep_alive => ReaderStep::Continue,
-        // keep_alive=false endpoint: close after this request.
-        Ok(_) => ReaderStep::Close,
+        .await;
+
+    match transferred {
+        Ok(_) => {
+            body_sink.finish().await;
+
+            if keep_alive {
+                ReaderStep::Continue
+            } else {
+                ReaderStep::Close
+            }
+        }
         // Worker gone or client body read failed → connection desynced, close.
         Err(_) => ReaderStep::Close,
     }
@@ -1128,117 +1156,31 @@ async fn encrypt_for_the_client(
 }
 
 /// Answers `400 Bad Request` to a request whose path names its resource in more
-/// than one way, once its body is off the connection. An ordinary response, as a
-/// files location gives to a path it refuses: the connection goes on and nothing
-/// is counted against the source IP.
+/// than one way. An ordinary response, as a files location gives to a path it
+/// refuses: the connection goes on and nothing is counted against the source IP.
 async fn refuse_the_path<ReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
     h1_reader: &mut H1Reader<ReadPart>,
-    request_headers: &crate::h1_utils::Http1Headers,
+    request_headers: &Http1Headers,
+    own_answer: OwnAnswer,
     queue_tx: &ResponseQueue,
-    write_timeout: Duration,
-    is_head: bool,
-    keep_alive: bool,
-    access: Option<crate::access_log::AccessRecord>,
+    http_connection_info: &mut HttpConnectionInfo,
 ) -> ReaderStep {
     // The head is still in the loop buffer: `compile_headers` drops it on the
     // way to a location, and this request gets to none.
     h1_reader.loop_buffer.commit_read(request_headers.end);
 
-    // The request body comes off the connection first.
-    let mut null = super::NullSink;
-    let request_was_read = h1_reader
-        .transfer_body(0, &mut null, request_headers.content_length)
+    own_answer
+        .send(
+            h1_reader,
+            queue_tx,
+            crate::error_templates::BAD_REQUEST.to_vec(),
+            http_connection_info.access.take(),
+        )
         .await
-        .is_ok();
-
-    emit_own_response(
-        queue_tx,
-        write_timeout,
-        crate::error_templates::BAD_REQUEST.to_vec(),
-        is_head,
-        keep_alive && request_was_read,
-        access,
-    )
-    .await
 }
 
-/// Sends a response the proxy made itself - of a static or a files location, the
-/// 400 of a refused path - and says what becomes of the connection.
-///
-/// `is_head`: the request was a `HEAD`. Its response is the head alone, with the
-/// `content-length` the same request with `GET` would get: a body sent after it
-/// would be read by the client as the start of the next response.
-///
-/// `connection_goes_on`: `false` when the endpoint does not keep connections
-/// alive, or when the body of the request could not be read to its end - what is
-/// left of it on the connection would be read as the next request. The response
-/// is sent all the same, and the connection is closed behind it.
-async fn emit_own_response(
-    queue_tx: &ResponseQueue,
-    write_timeout: Duration,
-    mut response: Vec<u8>,
-    is_head: bool,
-    connection_goes_on: bool,
-    access: Option<crate::access_log::AccessRecord>,
-) -> ReaderStep {
-    if is_head {
-        cut_the_body_off(&mut response);
-    }
-
-    match emit_single_response(queue_tx, write_timeout, response, access).await {
-        ReaderStep::Continue if !connection_goes_on => ReaderStep::Close,
-        other => other,
-    }
-}
-
-/// Leaves the head of an HTTP/1.1 response - the status line, the headers and the
-/// empty line behind them.
-fn cut_the_body_off(response: &mut Vec<u8>) {
-    const END_OF_HEAD: &[u8] = b"\r\n\r\n";
-
-    if let Some(end) = response
-        .windows(END_OF_HEAD.len())
-        .position(|window| window == END_OF_HEAD)
-    {
-        response.truncate(end + END_OF_HEAD.len());
-    }
-}
-
-/// The headers `modify_http_headers` of the endpoint and of the location add to a
-/// response, with their values filled from the request - for a response the proxy
-/// makes itself. The headers of the endpoint first, as on a proxied response.
-fn headers_added_to_a_response(
-    request: HttpHeadersReader<'_>,
-    end_point_info: &crate::configurations::HttpEndpointInfo,
-    location: &crate::configurations::ProxyPassLocationConfig,
-    http_connection_info: &HttpConnectionInfo,
-    identity: &Option<crate::http_proxy_pass::HttpProxyPassIdentity>,
-) -> Vec<(String, String)> {
-    let mut result = Vec::new();
-
-    for rules in [
-        &end_point_info.modify_response_headers,
-        &location.modify_response_headers,
-    ] {
-        for (name, value) in rules.iter_add() {
-            let value =
-                crate::scripts::populate_value(request, http_connection_info, identity, value);
-
-            if value.as_str().is_empty() {
-                continue;
-            }
-
-            result.push((name.to_string(), value.as_str().to_string()));
-        }
-    }
-
-    result
-}
-
-/// Push a single fully-formed response (already-built bytes) as one ordered
-/// slot and keep the connection open. Returns `Close` only if the writer is gone.
-/// `429 Too Many Requests` of a `rate_limit`, with its `Retry-After` - and the end of the
-/// connection: a body of the request, if it has one, was not read.
+/// `429 Too Many Requests` of the IP block-list or of a `rate_limit`, with its `Retry-After` - and
+/// the end of the connection: a body of the request, if it has one, was not read.
 async fn too_many_requests(
     queue_tx: &ResponseQueue,
     write_timeout: Duration,
@@ -1262,7 +1204,9 @@ async fn too_many_requests(
     ReaderStep::Close
 }
 
-async fn emit_single_response(
+/// Push a single fully-formed response (already-built bytes) as one ordered
+/// slot and keep the connection open. Returns `Close` only if the writer is gone.
+pub(super) async fn emit_single_response(
     queue_tx: &ResponseQueue,
     write_timeout: Duration,
     bytes: Vec<u8>,
@@ -1317,6 +1261,9 @@ async fn respond_error(
     }
 
     if let Some(page) = handling.page {
+        let mut page = page.to_vec();
+        say_the_connection_closes(&mut page);
+
         let (tx, rx) = mpsc::channel::<ResponseEvent>(2);
         if queue_tx
             .send(ResponseSlot {
@@ -1326,7 +1273,7 @@ async fn respond_error(
             })
             .await
             .is_ok()
-            && tx.send(ResponseEvent::Chunk(page.to_vec())).await.is_ok()
+            && tx.send(ResponseEvent::Chunk(page)).await.is_ok()
         {
             let _ = tx.send(ResponseEvent::Done).await;
         }

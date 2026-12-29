@@ -5,7 +5,7 @@
 
 use my_http_server::macros::MyHttpInput;
 
-use super::{key_of_encrypted_request, store_refusal};
+use super::{store_refusal, EncryptedCall};
 
 mod get_secure_settings_action;
 pub use get_secure_settings_action::*;
@@ -16,7 +16,7 @@ pub use set_secure_settings_action::*;
 #[derive(MyHttpInput)]
 pub struct EncryptedYamlHttpInput {
     #[http_body_raw(
-        description = "The settings YAML, encrypted with a network key (Content-Encoding: aes128gcm): FlUrl's encrypted(&key), or bin/encrypted_call"
+        description = "The settings YAML, encrypted with a network key (Content-Encoding: aes128gcm): FlUrl's encrypted(&key), or bin/encrypted_call. A first line `POST <path of the request>` before the YAML says which route the call is for: a call for another route is refused with 400"
     )]
     pub body: Vec<u8>,
 }

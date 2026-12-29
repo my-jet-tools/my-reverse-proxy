@@ -284,6 +284,91 @@ async fn the_private_keys_are_read_and_installed_encrypted_only() {
     }
 }
 
+/// The route of a request is outside its encryption: whoever stands between the operator and the
+/// proxy can send the body to another route. The sender names the route inside, and a body which
+/// names another one is refused. The store of the tests is never opened: a call which is taken is
+/// refused for that, with `503`.
+#[tokio::test]
+async fn a_call_encrypted_for_one_route_is_not_taken_by_another() {
+    crate::secure::use_test_network_key();
+
+    let port = start_control_port().await;
+
+    let call = |route: &'static str, body: &'static str| async move {
+        let headers = "Content-Encoding: aes128gcm\r\n";
+        let response = post_bytes(port, route, headers, &encrypted_with_test_key(body)).await;
+        (
+            response.status,
+            String::from_utf8_lossy(&response.body).to_string(),
+        )
+    };
+
+    let generate = "POST /api/network-keys/v1/generate\n{\"id\": \"orders\"}";
+    let (status, answer) = call("/api/network-keys/v1/generate", generate).await;
+    assert_eq!(status, 503, "{answer}");
+
+    for route in [
+        "/api/network-keys/v1/delete",
+        "/api/network-keys/v1/download",
+        "/api/network-keys/v1/list",
+        "/api/private-keys/v1/generate",
+    ] {
+        let (status, answer) = call(route, generate).await;
+        assert_eq!(status, 400, "{route}: {answer}");
+        assert!(answer.contains("another route"), "{route}: {answer}");
+    }
+
+    // `{}` is the body of every list. A route which changes something takes it only when the call
+    // names this route.
+    for (route, body) in [
+        ("/api/gateway-server/v1/delete", "{}"),
+        ("/api/secure-settings/v1/set", "{}"),
+        ("/api/mcp/v1/admin-mode", "{}"),
+        ("/api/mcp/v1/admin-mode", "{\"ip\": \"203.0.113.7\"}"),
+    ] {
+        let (status, answer) = call(route, body).await;
+        assert_eq!(status, 400, "{route}: {answer}");
+        assert!(answer.contains("has to name its route"), "{answer}");
+    }
+
+    for (route, body) in [
+        (
+            "/api/gateway-server/v1/delete",
+            "POST /api/gateway-server/v1/delete\n{}",
+        ),
+        (
+            "/api/secure-settings/v1/set",
+            "POST /api/secure-settings/v1/set\n{}",
+        ),
+    ] {
+        let (status, answer) = call(route, body).await;
+        assert_eq!(status, 503, "{route}: {answer}");
+    }
+
+    // The address to open admin mode for is not one: refused, and nothing is opened.
+    let (status, answer) = call(
+        "/api/mcp/v1/admin-mode",
+        "{\"minutes\": 10, \"ip\": \"the office\"}",
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer.contains("ip is not an address"), "{answer}");
+}
+
+/// `body` as the operator sends it: encrypted with the network key of the tests.
+fn encrypted_with_test_key(body: &str) -> Vec<u8> {
+    use my_http_server::{EncryptedBody, HttpBodyEncryptionKey};
+
+    let key = HttpBodyEncryptionKey::from_bytes(&crate::secure::TEST_NETWORK_KEY).unwrap();
+
+    EncryptedBody {
+        salt: EncryptedBody::random_salt(),
+        timestamp: rust_extensions::date_time::DateTimeAsMicroseconds::now(),
+        body: body.as_bytes().to_vec(),
+    }
+    .encrypt(&key)
+}
+
 /// The pool of network keys over the encrypted API: only an encrypted call is taken, it is
 /// answered encrypted with its key, and a key given is never repeated. The store of the tests is
 /// never opened: what needs it is refused for that.
@@ -359,6 +444,166 @@ async fn the_network_keys_are_listed_and_set_encrypted_only() {
     }
 }
 
+/// Nothing here asks for a login, and the browser of the operator reaches the port: a page of
+/// another site - under a name which was pointed at this address, or as it is - gets nothing.
+#[tokio::test]
+async fn a_page_of_another_site_does_not_reach_the_control_port() {
+    let port = start_control_port().await;
+
+    let own = format!("localhost:{port}");
+    let foreign = format!("another-site.example:{port}");
+
+    let connect = || async { TcpStream::connect(("127.0.0.1", port)).await.unwrap() };
+
+    for target in ["/index.html", "/api/logs/port?id=1", "/swagger", "/mcp"] {
+        let response = get_on(connect().await, &foreign, target).await;
+        assert_eq!(response.status, 403, "{target}");
+        assert!(contains(&response.body, b"http_control_hosts"), "{target}");
+    }
+
+    let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    for (host, origin, is_taken) in [
+        (&own, None, true),
+        (&own, Some(format!("http://{own}")), true),
+        (
+            &own,
+            Some("https://another-site.example".to_string()),
+            false,
+        ),
+        (&own, Some("null".to_string()), false),
+        (&foreign, Some(format!("http://{foreign}")), false),
+    ] {
+        let headers = match origin.as_deref() {
+            Some(origin) => format!("Origin: {origin}\r\n"),
+            None => String::new(),
+        };
+
+        let response = post_on(connect().await, host, "/mcp", &headers, ping).await;
+        assert_eq!(response.status != 403, is_taken, "{host} {origin:?}");
+    }
+}
+
+/// The proxy on the other end of a gateway serves this control port under a name of its own, with
+/// nothing to set here. A page of another site is one there too.
+#[tokio::test]
+async fn what_comes_through_a_gateway_is_taken_under_any_name() {
+    let port = start_control_port().await;
+
+    let control_port = crate::types::ControlPortAddress {
+        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        unix_socket: None,
+    };
+
+    let connect = || async {
+        let stream = TcpStream::connect(control_port.addr).await.unwrap();
+        let caller = crate::app::APP_CTX
+            .gateway_callers
+            .note(&stream, &control_port)
+            .unwrap();
+        (stream, caller)
+    };
+
+    let name = "admin.example.com";
+
+    let (stream, _caller) = connect().await;
+    let response = get_on(stream, name, "/index.html").await;
+    assert_eq!(response.status, 200);
+
+    let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    for (origin, is_taken) in [
+        ("https://admin.example.com", true),
+        ("https://another-site.example", false),
+    ] {
+        let headers = format!("Origin: {origin}\r\n");
+
+        let (stream, _caller) = connect().await;
+        let response = post_on(stream, name, "/mcp", &headers, ping).await;
+        assert_eq!(response.status != 403, is_taken, "{origin}");
+    }
+}
+
+/// Without admin mode an MCP client changes nothing of the proxy, and does not read the secrets of
+/// the dynamic settings file. A file it could write would be applied by the next reload of the
+/// operator, or by the next start. (None of the calls would write anything if it were let in.)
+#[tokio::test]
+async fn an_mcp_client_changes_nothing_without_admin_mode() {
+    let port = start_control_port().await;
+
+    let initialize = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}"#;
+    let accept = "Accept: application/json, text/event-stream\r\n";
+
+    let response = post(port, "/mcp", accept, initialize).await;
+    assert_eq!(response.status, 200);
+
+    let session_id = response
+        .head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap();
+
+    for (tool, arguments) in [
+        ("set_dynamic_settings", r#"{"content": "not settings"}"#),
+        ("get_dynamic_settings", "{}"),
+        (
+            "init_ssl_certificate",
+            r#"{"cert_id": "no-such", "certificate": "", "private_key": ""}"#,
+        ),
+        (
+            "init_client_certificate_ca",
+            r#"{"ca_id": "no-such", "ca": ""}"#,
+        ),
+        ("generate_private_key", r#"{"id": ""}"#),
+        ("set_secure_settings", r#"{"content": "not settings"}"#),
+        ("get_secure_settings", "{}"),
+    ] {
+        let call = format!(
+            r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {arguments}}}}}"#
+        );
+        let headers = format!("{accept}Mcp-Session-Id: {session_id}\r\n");
+
+        let response = post(port, "/mcp", &headers, &call).await;
+        assert!(
+            contains(&response.body, b"MCP admin mode is closed"),
+            "{tool}"
+        );
+    }
+}
+
+/// MCP answers its path in any letter case, so where the requests of a session come from is written
+/// down in any: a session of two addresses is nobody's to change the proxy with.
+#[tokio::test]
+async fn an_mcp_session_is_followed_in_every_spelling_of_the_path() {
+    let port = start_control_port().await;
+    let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
+    let caller_of = |session: &str| crate::app::APP_CTX.mcp_session_callers.get(session);
+
+    for path in ["/mcp", "/MCP", "/Mcp"] {
+        let session = format!("a session of two addresses, {path}");
+        let from = |ip: &str| format!("Mcp-Session-Id: {session}\r\nX-Forwarded-For: {ip}\r\n");
+
+        let first = post(port, "/mcp", &from("203.0.113.7"), ping).await;
+        assert!(
+            matches!(
+                caller_of(&session),
+                crate::app::McpSessionCaller::From(crate::app::CallerIp::Ip(_))
+            ),
+            "{path}"
+        );
+
+        let second = post(port, path, &from("198.51.100.1"), ping).await;
+        assert_eq!(first.status, second.status, "{path}");
+        assert_eq!(
+            caller_of(&session),
+            crate::app::McpSessionCaller::Mixed,
+            "{path}"
+        );
+    }
+}
+
 /// One POST with a JSON body on a connection of its own; the response is read up to the close.
 /// `headers` are more header lines, each ended with `\r\n`.
 async fn post(port: u16, target: &str, headers: &str, body: &str) -> Response {
@@ -383,8 +628,10 @@ async fn post_on(
         "POST {target} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
+    // At once: a refusal closes the connection as soon as it has the head, and a body which comes
+    // later resets it - with the answer, when the client has not read it yet.
+    let request = [head.as_bytes(), body].concat();
+    stream.write_all(&request).await.unwrap();
 
     let mut received = Vec::new();
     tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut received))
@@ -397,6 +644,7 @@ async fn post_on(
 
     Response {
         status: head[9..12].parse().unwrap(),
+        head,
         body: received[head_end..].to_vec(),
     }
 }
@@ -441,6 +689,7 @@ async fn an_address_which_is_not_loopback() -> Option<IpAddr> {
 
 struct Response {
     status: u16,
+    head: String,
     body: Vec<u8>,
 }
 
@@ -623,6 +872,7 @@ async fn get_on(
 
     Response {
         status,
+        head,
         body: received[head_end..].to_vec(),
     }
 }

@@ -4,7 +4,11 @@ use tokio::sync::mpsc;
 
 use crate::network_stream::*;
 
-use super::super::H1Writer;
+use super::super::{
+    transfer_body::{as_chunk, LAST_CHUNK},
+    AnswerFraming, H1Writer,
+};
+use super::RequestBodyEvent;
 
 /// One unit of a single response, produced by a worker task and consumed by the
 /// client-writer task. A response is a stream of `Chunk`s terminated by exactly
@@ -51,13 +55,38 @@ pub const RESPONSE_CHANNEL_CAPACITY: usize = 4;
 /// `transfer_known_size` / `transfer_chunked_body` primitives) to pump the
 /// upstream response body straight into the writer's per-slot channel, with one
 /// copy out of the reused loop buffer.
+///
+/// A body which ends with the connection of the upstream comes with no framing, and goes on in
+/// chunks: see [`AnswerFraming::head_for_the_client`].
 pub struct ChannelSink {
     tx: mpsc::Sender<ResponseEvent>,
+    in_chunks: bool,
 }
 
 impl ChannelSink {
-    pub fn new(tx: mpsc::Sender<ResponseEvent>) -> Self {
-        Self { tx }
+    pub fn new(tx: mpsc::Sender<ResponseEvent>, framing: AnswerFraming) -> Self {
+        Self {
+            tx,
+            in_chunks: framing == AnswerFraming::UntilClose,
+        }
+    }
+
+    /// The body is over: the client is told so, where nothing in the body tells it.
+    pub async fn finish(self) -> Result<(), NetworkError> {
+        if !self.in_chunks {
+            return Ok(());
+        }
+
+        self.send(LAST_CHUNK.to_vec()).await
+    }
+
+    /// The receiver (writer task) going away means the client connection is
+    /// gone — surface it as a disconnect so the body pump stops.
+    async fn send(&self, bytes: Vec<u8>) -> Result<(), NetworkError> {
+        self.tx
+            .send(ResponseEvent::Chunk(bytes))
+            .await
+            .map_err(|_| NetworkError::Disconnected)
     }
 }
 
@@ -69,22 +98,22 @@ impl H1Writer for ChannelSink {
         buffer: &[u8],
         _timeout: Duration,
     ) -> Result<(), NetworkError> {
-        // The receiver (writer task) going away means the client connection is
-        // gone — surface it as a disconnect so the body pump stops.
-        self.tx
-            .send(ResponseEvent::Chunk(buffer.to_vec()))
-            .await
-            .map_err(|_| NetworkError::Disconnected)
+        self.send(if self.in_chunks {
+            as_chunk(buffer)
+        } else {
+            buffer.to_vec()
+        })
+        .await
     }
 }
 
 /// An [`H1Writer`] sink that streams REQUEST body chunks from the reader to the
-/// worker over an `mpsc<Vec<u8>>`. Lets the reader reuse `H1Reader::transfer_body`
+/// worker as [`RequestBodyEvent`]s. Lets the reader reuse `H1Reader::transfer_body`
 /// to pump the request body into the worker. A closed receiver (worker gone /
 /// abandoned the request) surfaces as a disconnect so the reader stops and
 /// closes the connection.
 pub struct BodyChannelSink {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<RequestBodyEvent>,
     /// `max_request_body`: past so many bytes the body is cut - as a body which stopped coming
     /// is. Counted as the body comes on the wire, the framing of its chunks with it.
     max_size: Option<usize>,
@@ -92,12 +121,18 @@ pub struct BodyChannelSink {
 }
 
 impl BodyChannelSink {
-    pub fn new(tx: mpsc::Sender<Vec<u8>>, max_size: Option<usize>) -> Self {
+    pub fn new(tx: mpsc::Sender<RequestBodyEvent>, max_size: Option<usize>) -> Self {
         Self {
             tx,
             max_size,
             passed: 0,
         }
+    }
+
+    /// Tells the worker that the body is over: all of it was read off the client. A worker which
+    /// is gone by then has answered without it.
+    pub async fn finish(self) {
+        let _ = self.tx.send(RequestBodyEvent::End).await;
     }
 }
 
@@ -118,7 +153,7 @@ impl H1Writer for BodyChannelSink {
         }
 
         self.tx
-            .send(buffer.to_vec())
+            .send(RequestBodyEvent::Chunk(buffer.to_vec()))
             .await
             .map_err(|_| NetworkError::Disconnected)
     }
@@ -127,20 +162,3 @@ impl H1Writer for BodyChannelSink {
 /// Bounded capacity of the request-body channel (reader → worker). Same
 /// back-pressure rationale as [`RESPONSE_CHANNEL_CAPACITY`].
 pub const REQUEST_BODY_CHANNEL_CAPACITY: usize = 4;
-
-/// An [`H1Writer`] that discards everything. Used to DRAIN the request body off
-/// the client stream for responses synthesized without an upstream worker
-/// (static / files), so the connection stays byte-synced for the next request.
-pub struct NullSink;
-
-#[async_trait::async_trait]
-impl H1Writer for NullSink {
-    async fn write_http_payload(
-        &mut self,
-        _request_id: u64,
-        _buffer: &[u8],
-        _timeout: Duration,
-    ) -> Result<(), NetworkError> {
-        Ok(())
-    }
-}

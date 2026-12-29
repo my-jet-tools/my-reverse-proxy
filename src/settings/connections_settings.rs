@@ -6,11 +6,14 @@ const DEFAULT_BUFFER_SIZE: usize = 1024 * 512;
 const DEFAULT_CONNECT_TO_REMOTE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionsSettings {
     pub buffer_size: Option<String>,
     /// Connect timeout for `type: tcp` port-forward endpoints, in milliseconds.
     pub connect_to_remote_timeout: Option<u64>,
-    pub session_key: Option<String>,
+    /// What the sign-ins of `google_auth` are sealed with - see
+    /// [`crate::google_auth::SignInKey`].
+    pub session_key: Option<crate::types::ProtectedString>,
 }
 
 impl ConnectionsSettings {

@@ -26,9 +26,38 @@ pub fn build_base_url(is_https: bool, host: &str) -> String {
     format!("{}://{}", scheme, host)
 }
 
+/// The path of `url` on the endpoint `base_url` - empty for the endpoint itself.
+/// `None`: it is not on this endpoint, as `https://host.evil/x` is not on
+/// `https://host`.
+pub fn path_on_endpoint<'s>(base_url: &str, url: &'s str) -> Option<&'s str> {
+    let path = crate::types::after_prefix_ignoring_case(url, base_url.trim_end_matches('/'))?;
+
+    (path.is_empty() || path.starts_with('/')).then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_is_on_the_endpoint_or_is_not() {
+        for (url, path) in [
+            ("https://mcp-home.jetdev.eu", Some("")),
+            ("https://mcp-home.jetdev.eu/", Some("/")),
+            ("https://mcp-home.jetdev.eu/mt-risks", Some("/mt-risks")),
+            ("https://MCP-Home.jetdev.eu/mt-risks", Some("/mt-risks")),
+            ("https://mcp-home.jetdev.eu.evil.example/mt-risks", None),
+            ("https://mcp-home.jetdev.eu:8443/mt-risks", None),
+            ("https://mcp-home.jetdev.eu@evil.example/", None),
+            ("http://mcp-home.jetdev.eu/mt-risks", None),
+            ("https://mcp-home", None),
+            ("", None),
+        ] {
+            for base_url in ["https://mcp-home.jetdev.eu", "https://mcp-home.jetdev.eu/"] {
+                assert_eq!(path_on_endpoint(base_url, url), path, "{url}");
+            }
+        }
+    }
 
     #[test]
     fn a_plain_host_keeps_its_scheme() {

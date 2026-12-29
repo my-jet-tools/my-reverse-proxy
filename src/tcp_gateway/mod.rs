@@ -3,6 +3,8 @@ mod gateway_contracts;
 pub use gateway_contracts::*;
 mod flow_control;
 pub use flow_control::*;
+mod gateway_signing_key;
+pub use gateway_signing_key::*;
 mod tcp_connection_inner;
 pub use tcp_connection_inner::*;
 

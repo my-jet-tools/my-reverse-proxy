@@ -1,13 +1,13 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::{Deserialize, Serialize};
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 #[http_route(
     method: "POST",
     route: "/api/private-keys/v1/set",
     summary: "Install a private key in the secure store",
-    description: "Encrypted with a network key (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"london\", \"private_key\": \"<OpenSSH private key>\", \"passphrase\": \"...\"}` - an Ed25519 key in OpenSSH form, what `gateway_keygen` writes; `passphrase` only for a key encrypted with one. It is kept in the secure store under `id`, in place of the key the id had, and a gateway client with `private_key: <id>` signs its next connect with it. The answer is `{\"id\", \"public_key\"}`: the line for `authorized_keys` of the gateway server.",
+    description: "Encrypted with a network key (Content-Encoding: aes128gcm), and answered encrypted with the same key. Body: JSON `{\"id\": \"london\", \"private_key\": \"<OpenSSH private key>\", \"passphrase\": \"...\"}` - an Ed25519 key in OpenSSH form, what `gateway_keygen` writes; `passphrase` only for a key encrypted with one. It is kept in the secure store under `id`, in place of the key the id had, and a gateway client with `private_key: <id>` signs its next connect with it, as a gateway server with it proves with it who it is. The answer is `{\"id\", \"public_key\"}`: the line for `authorized_keys` of the gateway server, or for `server_public_key` of its clients.",
     controller: "PrivateKeys",
     input_data: EncryptedJsonHttpInput,
     result:[
@@ -25,10 +25,10 @@ async fn handle_request(
     input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, content, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     let call: SetPrivateKeyCall = parse_call(
-        &input_data.body,
+        content,
         "{\"id\": \"...\", \"private_key\": \"...\", \"passphrase\": \"...\"}",
     )?;
 

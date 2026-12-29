@@ -165,7 +165,8 @@ fn client_config(
     version: &'static SupportedProtocolVersion,
     client_certificate: Option<&TestCa>,
 ) -> Arc<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+    let builder = crate::ssl::client_config_builder(&[version])
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert));
 

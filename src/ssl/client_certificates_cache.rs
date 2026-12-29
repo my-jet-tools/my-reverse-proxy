@@ -55,16 +55,27 @@ impl ClientCertificatesCache {
         result
     }
 
-    pub fn update_crl(&mut self, id: String, crl: Vec<CrlRecord>) {
-        let data = self.data.remove(&id);
-
-        if data.is_none() {
+    /// The revocation list of `list_of` as `file_source` has it now. A ca whose list is of another
+    /// source - it was uploaded, or its settings were changed, while the file was read - keeps its
+    /// own, and so does one which was replaced by another authority meanwhile.
+    pub fn update_crl(
+        &mut self,
+        id: &str,
+        file_source: &OverSshConnectionSettings,
+        list_of: &ClientCertificateCa,
+        crl: Vec<CrlRecord>,
+    ) {
+        let Some(ca) = self.data.get_mut(id) else {
             return;
+        };
+
+        let is_of_the_source = ca
+            .crl_file_source
+            .as_ref()
+            .is_some_and(|source| source.to_string() == file_source.to_string());
+
+        if is_of_the_source && ca.is_same_authority_as(list_of) {
+            *ca = Arc::new(ca.update_crl(crl));
         }
-
-        let data = data.unwrap();
-
-        self.data
-            .insert(id, Arc::new(data.as_ref().update_crl(crl)));
     }
 }

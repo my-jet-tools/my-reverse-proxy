@@ -1,7 +1,7 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::Serialize;
 
-use super::{key_of_encrypted_request, EncryptedJsonHttpInput, GatewayConnectionHttpModel};
+use super::{EncryptedCall, EncryptedJsonHttpInput, GatewayConnectionHttpModel};
 
 #[http_route(
     method: "POST",
@@ -20,10 +20,10 @@ pub struct ListGatewayConnectionsAction;
 
 async fn handle_request(
     _action: &ListGatewayConnectionsAction,
-    _input_data: EncryptedJsonHttpInput,
+    input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     let gateway_connections = crate::scripts::list_gateway_connections()
         .into_iter()

@@ -15,7 +15,9 @@ use std::borrow::Cow;
 /// `path`: the request path as received - not decoded, without the query string. It is decoded
 /// for the check only, and once. A backslash is taken for a separator as well: there are
 /// upstreams to which it is one. What follows a `;` in a segment is left out: `..;` is `..` to
-/// an upstream which takes the path parameters off first.
+/// an upstream which takes the path parameters off first, and `/;a=b/x` is `//x`.
+///
+/// A path which passes may still be read as one of another location: see [`other_readings`].
 ///
 /// A path which does not start with `/` - `*`, `host:443`, `http://host/x` - is not looked at:
 /// every location starts with `/`, so such a path is matched by none.
@@ -24,24 +26,23 @@ pub fn has_ambiguous_segment(path: &str) -> bool {
         return false;
     }
 
-    let decoded = percent_decode_once(path.as_bytes());
+    has_ambiguous_segment_decoded(&percent_decode_once(path.as_bytes()))
+}
 
-    let mut segments = decoded[1..].split(|b| *b == b'/' || *b == b'\\').peekable();
+/// [`has_ambiguous_segment`] of a path which starts with `/` and is decoded.
+fn has_ambiguous_segment_decoded(decoded: &[u8]) -> bool {
+    let mut segments = decoded[1..].split(is_separator).peekable();
 
     while let Some(segment) = segments.next() {
-        // The last segment may be empty: `/api/`.
-        if segment.is_empty() {
-            if segments.peek().is_some() {
-                return true;
-            }
-
-            continue;
-        }
-
         let name = match segment.iter().position(|b| *b == b';') {
             Some(parameters) => &segment[..parameters],
             None => segment,
         };
+
+        // The last segment may be empty: `/api/`.
+        if name.is_empty() && segments.peek().is_some() {
+            return true;
+        }
 
         if name == b"." || name == b".." {
             return true;
@@ -49,6 +50,114 @@ pub fn has_ambiguous_segment(path: &str) -> bool {
     }
 
     false
+}
+
+fn is_separator(byte: &u8) -> bool {
+    matches!(byte, b'/' | b'\\')
+}
+
+/// The other paths an upstream may take the path of a request for - each decoded. Empty for a path
+/// which is read in one way, as nearly every path is.
+///
+/// To some upstreams a backslash is a separator, and some take the path parameters - `;` and what
+/// follows it in a segment - off before they look for the resource: `/api\admin` and
+/// `/api;a=b/admin` are `/api/admin` to them. Neither is refused by itself: `/users/CORP%5Cjohn` and
+/// `/orders;year=2026/total` are good names. A request is refused when another location is picked by
+/// one of these - `HttpEndpointInfo::path_is_ambiguous`.
+///
+/// `path`: the request path as received - not decoded, without the query string. One which does not
+/// start with `/` is of no location however it is read.
+pub fn other_readings(path: &str) -> Vec<Vec<u8>> {
+    if !path.starts_with('/') {
+        return Vec::new();
+    }
+
+    let decoded = percent_decode_once(path.as_bytes());
+
+    let with_slashes = decoded
+        .contains(&b'\\')
+        .then(|| with_backslashes_as_slashes(&decoded));
+
+    if !decoded.contains(&b';') {
+        return with_slashes.into_iter().collect();
+    }
+
+    let mut result = vec![without_parameters(&decoded)];
+
+    if let Some(with_slashes) = with_slashes {
+        // Which of the two is done first makes a difference: `/a;x\b`.
+        result.push(with_backslashes_as_slashes(&result[0]));
+        result.push(without_parameters(&with_slashes));
+        result.push(with_slashes);
+    }
+
+    result
+}
+
+fn with_backslashes_as_slashes(decoded: &[u8]) -> Vec<u8> {
+    decoded
+        .iter()
+        .map(|b| if *b == b'\\' { b'/' } else { *b })
+        .collect()
+}
+
+/// `decoded` without what follows a `;` in each of its segments.
+fn without_parameters(decoded: &[u8]) -> Vec<u8> {
+    let mut is_parameter = false;
+
+    decoded
+        .iter()
+        .copied()
+        .filter(|b| {
+            match b {
+                b';' => is_parameter = true,
+                b'/' => is_parameter = false,
+                _ => {}
+            }
+
+            !is_parameter
+        })
+        .collect()
+}
+
+/// Why no request is ever of a location with this path, if none is. The rules of such a location
+/// would guard nothing, without a word.
+///
+/// A request is of a location when its path starts with the one of the location: the last segment
+/// of `location_path` may be a part of a name - `/.` is of `/.env` and of `/.git/config`.
+pub fn why_no_request_has_path(location_path: &str) -> Option<&'static str> {
+    // Every path starts with it.
+    if location_path.is_empty() {
+        return None;
+    }
+
+    if location_path.contains(['?', '#']) {
+        return Some(
+            "a location is looked for by the path alone, without the query string. In a name '?' \
+             is written %3F, and '#' %23",
+        );
+    }
+
+    let decoded = percent_decode_once(location_path.as_bytes());
+
+    if decoded.first() != Some(&b'/') {
+        return Some("the path of a request starts with '/'");
+    }
+
+    // Each has another reading, which is not of this location.
+    if decoded.iter().any(|b| matches!(b, b';' | b'\\')) {
+        return Some(
+            "a request with a ';' or a '\\' in the part of its path a location is picked by is \
+             refused: an upstream may read it as another path",
+        );
+    }
+
+    let last_separator = decoded.iter().rposition(is_separator).unwrap_or(0);
+
+    has_ambiguous_segment_decoded(&decoded[..=last_separator]).then_some(
+        "a request with a '..', a '.' or an empty segment in its path is refused before a \
+         location is looked for",
+    )
 }
 
 /// Whether a request with this target is a request of the location with the path
@@ -68,7 +177,11 @@ pub fn is_path_of_location(target: &str, location_path: &str) -> bool {
         None => target,
     };
 
-    let path = percent_decode_once(path.as_bytes());
+    is_decoded_path_of_location(&percent_decode_once(path.as_bytes()), location_path)
+}
+
+/// [`is_path_of_location`] of a path which is decoded: one of [`other_readings`].
+pub fn is_decoded_path_of_location(path: &[u8], location_path: &str) -> bool {
     let location_path = percent_decode_once(location_path.as_bytes());
 
     match path.get(..location_path.len()) {
@@ -185,7 +298,10 @@ fn hex_digit(b: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_ambiguous_segment, is_path_of_location, path_for_log, strip_location_path};
+    use super::{
+        has_ambiguous_segment, is_path_of_location, other_readings, path_for_log,
+        strip_location_path, why_no_request_has_path,
+    };
 
     /// The target sent upstream by a location with `strip_path`, checked to be a request of the
     /// location first: the cut is made for those only.
@@ -490,8 +606,81 @@ mod tests {
             "/%2E/secure/x",
             "/.;/secure/x",
             "/.;a=b/secure/x",
+            // Without the path parameters this is an empty segment.
+            "/;/secure/x",
+            "/;a=b/secure/x",
+            "/open/%3Ba/secure/x",
         ] {
             assert!(has_ambiguous_segment(path), "{path}");
+        }
+    }
+
+    /// Each path an upstream may take the request for, next to the one the location is picked by.
+    #[test]
+    fn a_path_is_read_without_its_parameters_and_with_a_backslash_for_a_separator() {
+        for (path, readings) in [
+            ("/", &[][..]),
+            ("/api/admin", &[]),
+            ("/a%2Fb/%61", &[]),
+            ("*", &[]),
+            ("host;x:443", &[]),
+            ("/api;x/admin", &["/api/admin"]),
+            ("/api%3Bx/admin", &["/api/admin"]),
+            ("/api;x;y=1/admin;z", &["/api/admin"]),
+            ("/%61pi;x", &["/api"]),
+            // Decoded once: this is the name `%3Bx`.
+            ("/%253Bx", &[]),
+            ("/api\\admin", &["/api/admin"]),
+            ("/api%5cadmin%5C", &["/api/admin/"]),
+            (
+                "/a\\b;x\\c/d",
+                &["/a\\b/d", "/a/b/d", "/a/b/c/d", "/a/b;x/c/d"],
+            ),
+        ] {
+            let seen = other_readings(path);
+            let seen: Vec<_> = seen.iter().map(|b| String::from_utf8_lossy(b)).collect();
+            assert_eq!(seen, readings, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_location_no_request_gets_to_is_told_from_the_others() {
+        for path in [
+            "",
+            "/",
+            "/api",
+            "/api/",
+            "/my%20docs/",
+            "/a%3Fb",
+            // The start of a name: of `/.env`, `/.well-known/x`, `/a/..b`.
+            "/.",
+            "/..",
+            "/a/.",
+            "/a/..",
+            "%2Fapi",
+        ] {
+            assert_eq!(why_no_request_has_path(path), None, "{path}");
+        }
+
+        for path in [
+            "api",
+            "api/v1",
+            "*",
+            "http://host/api",
+            "/search?type=x",
+            "/docs#top",
+            "//",
+            "/a//",
+            "//api",
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a;b/",
+            "/a%3Bb/",
+            "/a\\b",
+            "/a%5Cb",
+        ] {
+            assert!(why_no_request_has_path(path).is_some(), "{path}");
         }
     }
 

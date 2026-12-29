@@ -1,6 +1,6 @@
 use super::{
-    build_resource_metadata_url, error_body, OAuthContext, OAuthHttpResponse, TokenKind,
-    ERROR_INVALID_TOKEN,
+    build_resource_metadata_url, error_body, path_on_endpoint, OAuthContext, OAuthHttpResponse,
+    TokenKind, ERROR_INVALID_TOKEN,
 };
 
 /// What the gate needs to know about a request that is on its way to an
@@ -43,13 +43,17 @@ pub fn check_bearer(context: &OAuthContext, request: &BearerGateRequest) -> Bear
         ));
     };
 
-    if let Some(audience) = verified.audience.as_deref() {
-        if !audience_allows(audience, request.base_url, request.resource_path) {
-            return BearerGateResult::Challenge(challenge(
-                request,
-                Some("The access token was issued for a different resource"),
-            ));
-        }
+    // A token which does not say what it is for is an older one: the client
+    // refreshes it, and gets one which does.
+    let opens_this_resource = verified.audience.is_some_and(|audience| {
+        audience_allows(&audience, request.base_url, request.resource_path)
+    });
+
+    if !opens_this_resource {
+        return BearerGateResult::Challenge(challenge(
+            request,
+            Some("The access token was issued for a different resource"),
+        ));
     }
 
     BearerGateResult::Allowed
@@ -57,19 +61,9 @@ pub fn check_bearer(context: &OAuthContext, request: &BearerGateRequest) -> Bear
 
 /// The token out of an `Authorization: Bearer …` header, if that is what it is.
 pub fn bearer_token(authorization: Option<&str>) -> Option<&str> {
-    let authorization = authorization?.trim();
+    let token = crate::types::after_prefix_ignoring_case(authorization?.trim(), "Bearer ")?.trim();
 
-    if authorization.len() <= 7 || !authorization[..7].eq_ignore_ascii_case("Bearer ") {
-        return None;
-    }
-
-    let token = authorization[7..].trim();
-
-    if token.is_empty() {
-        return None;
-    }
-
-    Some(token)
+    (!token.is_empty()).then_some(token)
 }
 
 /// Whether a token minted for `audience` may be used on `resource_path`.
@@ -79,21 +73,12 @@ pub fn bearer_token(authorization: Option<&str>) -> Option<&str> {
 /// nothing else. This is what stops a token handed out for one MCP server on the
 /// host from being replayed against another.
 fn audience_allows(audience: &str, base_url: &str, resource_path: &str) -> bool {
-    let audience = audience.trim_end_matches('/');
-    let base_url = base_url.trim_end_matches('/');
-
-    let Some(audience_path) = audience.strip_prefix(base_url) else {
+    let Some(audience_path) = path_on_endpoint(base_url, audience.trim_end_matches('/')) else {
         return false;
     };
 
-    if audience_path.is_empty() || audience_path == "/" {
+    if audience_path.is_empty() {
         return true;
-    }
-
-    // The audience must be a path, not the rest of another host that happens to
-    // start with ours (`https://host.evil` against a base of `https://host`).
-    if !audience_path.starts_with('/') {
-        return false;
     }
 
     let resource_path = if resource_path.is_empty() {
@@ -145,6 +130,7 @@ mod tests {
 
     fn context() -> OAuthContext {
         OAuthContext::new(
+            "claude",
             &OAuthSettings {
                 client_id: "claude".to_string(),
                 client_secret: "the-secret".into(),
@@ -231,7 +217,7 @@ mod tests {
         let context = context();
         let token = context
             .signer
-            .mint(TokenKind::Access, "mcp", None, 3600)
+            .mint(TokenKind::Access, "mcp", BASE_URL, 3600)
             .unwrap();
 
         assert!(is_allowed(check_bearer(
@@ -245,7 +231,7 @@ mod tests {
         let context = context();
         let token = context
             .signer
-            .mint(TokenKind::Access, "mcp", None, 3600)
+            .mint(TokenKind::Access, "mcp", BASE_URL, 3600)
             .unwrap();
 
         assert!(is_allowed(check_bearer(
@@ -255,11 +241,25 @@ mod tests {
     }
 
     #[test]
+    fn a_header_which_is_no_bearer_token_has_none() {
+        for header in [
+            "",
+            "Bearer",
+            "Bearer  ",
+            "Basic abc",
+            // `Bearer ` would end inside the letter.
+            "Bearer\u{e9}abc",
+        ] {
+            assert_eq!(bearer_token(Some(header)), None, "{header}");
+        }
+    }
+
+    #[test]
     fn a_refresh_token_does_not_open_the_gate() {
         let context = context();
         let token = context
             .signer
-            .mint(TokenKind::Refresh, "mcp", None, 3600)
+            .mint(TokenKind::Refresh, "mcp", BASE_URL, 3600)
             .unwrap();
 
         assert!(!is_allowed(check_bearer(
@@ -276,7 +276,7 @@ mod tests {
             .mint(
                 TokenKind::Access,
                 "mcp",
-                Some("https://mcp-home.jetdev.eu/mt-risks"),
+                "https://mcp-home.jetdev.eu/mt-risks",
                 3600,
             )
             .unwrap();
@@ -312,7 +312,7 @@ mod tests {
             .mint(
                 TokenKind::Access,
                 "mcp",
-                Some("https://elsewhere.example/mt-risks"),
+                "https://elsewhere.example/mt-risks",
                 3600,
             )
             .unwrap();
@@ -323,17 +323,51 @@ mod tests {
         )));
     }
 
+    /// One block may stand on several endpoints. A client which asked for no
+    /// resource is let in where it was authorized, and nowhere else.
+    #[test]
+    fn a_token_of_one_endpoint_does_not_open_another_of_the_same_block() {
+        let context = context();
+        let token = context
+            .signer
+            .mint(TokenKind::Access, "mcp", BASE_URL, 3600)
+            .unwrap();
+        let header = format!("Bearer {}", token);
+
+        assert!(is_allowed(check_bearer(
+            &context,
+            &gate_request(Some(&header), "/mt-risks")
+        )));
+        assert!(!is_allowed(check_bearer(
+            &context,
+            &BearerGateRequest {
+                base_url: "https://mcp-admin.jetdev.eu",
+                ..gate_request(Some(&header), "/mt-risks")
+            }
+        )));
+    }
+
+    /// The client refreshes it, and gets one which says what it is for.
+    #[test]
+    fn an_older_token_which_does_not_say_what_it_is_for_is_refused() {
+        let context = context();
+        let header = format!("Bearer {}", older_token(&context.signer, TokenKind::Access));
+
+        let response = challenge_of(check_bearer(
+            &context,
+            &gate_request(Some(&header), "/mt-risks"),
+        ));
+
+        assert_eq!(response.status_code, 401);
+        assert!(www_authenticate(&response).contains("error=\"invalid_token\""));
+    }
+
     #[test]
     fn an_endpoint_wide_token_covers_every_location() {
         let context = context();
         let token = context
             .signer
-            .mint(
-                TokenKind::Access,
-                "mcp",
-                Some("https://mcp-home.jetdev.eu"),
-                3600,
-            )
+            .mint(TokenKind::Access, "mcp", "https://mcp-home.jetdev.eu", 3600)
             .unwrap();
 
         assert!(is_allowed(check_bearer(

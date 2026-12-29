@@ -3,8 +3,11 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 
 use crate::{
-    secure::{AuthorizedKeys, StoredGatewayServer},
-    tcp_gateway::server::{GatewayServerKeys, TcpGatewayServer},
+    secure::{SecureState, StoredGatewayServer},
+    tcp_gateway::{
+        server::{GatewayServerKeys, TcpGatewayServer, TcpGatewayServerParams},
+        GatewaySigningKey,
+    },
     types::WhiteListedIpList,
 };
 
@@ -79,7 +82,7 @@ impl GatewayServerChange<'_> {
     pub async fn apply(
         &mut self,
         model: Option<&StoredGatewayServer>,
-        authorized_keys: &Arc<AuthorizedKeys>,
+        secure: &SecureState,
     ) -> Result<(), String> {
         if let Some(settings_server) = self.slot.from_settings.as_ref() {
             return match model {
@@ -110,7 +113,7 @@ impl GatewayServerChange<'_> {
             .is_some_and(|itm| itm.model.port == model.port);
 
         if !same_port {
-            let server = start(model, authorized_keys)?;
+            let server = start(model, secure)?;
             let previous = self.from_store.take();
             self.run(model.clone(), server);
 
@@ -125,13 +128,13 @@ impl GatewayServerChange<'_> {
             self.slot.current.store(None);
             previous.server.shutdown().await;
 
-            return match start(model, authorized_keys) {
+            return match start(model, secure) {
                 Ok(server) => {
                     self.run(model.clone(), server);
                     Ok(())
                 }
                 Err(err) => {
-                    match start(&previous.model, authorized_keys) {
+                    match start(&previous.model, secure) {
                         Ok(server) => self.run(previous.model, server),
                         Err(again) => println!(
                             "Gateway server of the secure store: the one there was does not start again either: {again}"
@@ -153,23 +156,31 @@ impl GatewayServerChange<'_> {
     }
 }
 
-/// The server of `model`: it lets in the keys the store authorizes - it has no files of keys.
-fn start(
-    model: &StoredGatewayServer,
-    authorized_keys: &Arc<AuthorizedKeys>,
-) -> Result<TcpGatewayServer, String> {
+/// The server of `model`: it lets in the keys the store authorizes - it has no files of keys -
+/// and its own key is one of the store too.
+fn start(model: &StoredGatewayServer, secure: &SecureState) -> Result<TcpGatewayServer, String> {
     let allowed_ip = if model.allowed_ip.is_empty() {
         None
     } else {
         Some(WhiteListedIpList::new(&model.allowed_ip))
     };
 
-    TcpGatewayServer::new(
-        format!("0.0.0.0:{}", model.port),
-        GatewayServerKeys::new(Vec::new(), authorized_keys.clone()),
+    let signing_key = if model.private_key.is_empty() {
+        None
+    } else {
+        Some(GatewaySigningKey::Stored {
+            id: model.private_key.clone(),
+            keys: secure.private_keys.clone(),
+        })
+    };
+
+    TcpGatewayServer::new(TcpGatewayServerParams {
+        listen: format!("0.0.0.0:{}", model.port),
+        authorized_keys: GatewayServerKeys::new(Vec::new(), secure.gateway_authorized_keys.clone()),
+        signing_key,
         allowed_ip,
-        model.debug,
-    )
+        debug: model.debug,
+    })
 }
 
 #[cfg(test)]
@@ -180,8 +191,7 @@ mod tests {
     fn server_at(port: u16) -> StoredGatewayServer {
         StoredGatewayServer {
             port: port as u32,
-            allowed_ip: Vec::new(),
-            debug: false,
+            ..Default::default()
         }
     }
 
@@ -194,12 +204,12 @@ mod tests {
     #[tokio::test]
     async fn the_server_of_the_store_is_started_replaced_and_stopped() {
         let slot = GatewayServerSlot::new(None);
-        let keys = Arc::new(AuthorizedKeys::new());
+        let secure = SecureState::new();
         let (first, second) = (free_port().await, free_port().await);
 
         slot.change()
             .await
-            .apply(Some(&server_at(first)), &keys)
+            .apply(Some(&server_at(first)), &secure)
             .await
             .unwrap();
         assert!(slot.get().is_some());
@@ -212,7 +222,7 @@ mod tests {
         };
         slot.change()
             .await
-            .apply(Some(&debug), &keys)
+            .apply(Some(&debug), &secure)
             .await
             .unwrap();
         assert!(listens(first).await);
@@ -220,13 +230,13 @@ mod tests {
 
         slot.change()
             .await
-            .apply(Some(&server_at(second)), &keys)
+            .apply(Some(&server_at(second)), &secure)
             .await
             .unwrap();
         assert!(listens(second).await);
         assert!(!listens(first).await);
 
-        slot.change().await.apply(None, &keys).await.unwrap();
+        slot.change().await.apply(None, &secure).await.unwrap();
         assert!(slot.get().is_none());
         assert!(!listens(second).await);
     }
@@ -235,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_which_can_not_listen_leaves_the_one_there_was() {
         let slot = GatewayServerSlot::new(None);
-        let keys = Arc::new(AuthorizedKeys::new());
+        let secure = SecureState::new();
         let running = free_port().await;
 
         let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
@@ -243,7 +253,7 @@ mod tests {
 
         slot.change()
             .await
-            .apply(Some(&server_at(running)), &keys)
+            .apply(Some(&server_at(running)), &secure)
             .await
             .unwrap();
 
@@ -252,7 +262,7 @@ mod tests {
         let err = slot
             .change()
             .await
-            .apply(Some(&server_at(taken_port)), &keys)
+            .apply(Some(&server_at(taken_port)), &secure)
             .await
             .unwrap_err();
         assert!(err.contains("can not listen"), "{err}");
@@ -267,26 +277,27 @@ mod tests {
     #[tokio::test]
     async fn the_server_of_the_settings_is_not_displaced() {
         let port = free_port().await;
-        let settings_server = TcpGatewayServer::new(
-            format!("127.0.0.1:{port}"),
-            Vec::<ed25519_dalek::VerifyingKey>::new(),
-            None,
-            false,
-        )
+        let settings_server = TcpGatewayServer::new(TcpGatewayServerParams {
+            listen: format!("127.0.0.1:{port}"),
+            authorized_keys: Vec::new().into(),
+            signing_key: None,
+            allowed_ip: None,
+            debug: false,
+        })
         .unwrap();
 
         let slot = GatewayServerSlot::new(Some(settings_server));
-        let keys = Arc::new(AuthorizedKeys::new());
+        let secure = SecureState::new();
 
         let err = slot
             .change()
             .await
-            .apply(Some(&server_at(free_port().await)), &keys)
+            .apply(Some(&server_at(free_port().await)), &secure)
             .await
             .unwrap_err();
         assert!(err.contains("The settings have a gateway server"), "{err}");
 
-        slot.change().await.apply(None, &keys).await.unwrap();
+        slot.change().await.apply(None, &secure).await.unwrap();
         assert_eq!(
             slot.get().unwrap().listen_addr(),
             format!("127.0.0.1:{port}")

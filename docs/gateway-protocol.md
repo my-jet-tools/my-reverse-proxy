@@ -9,10 +9,10 @@ transport, handshake, frame types, batching/compression and limits.
 - **Forward secrecy.** Compromise of a long-term key must not decrypt past
   recorded sessions. Achieved via ephemeral X25519 ECDHE; the symmetric keys
   are derived per connection and exist only in process memory.
-- **SSH-style authentication of the client.** The server keeps a list of
-  authorized Ed25519 public keys. Each client signs the handshake with its
-  private key. No CA, and no host key: the client does not authenticate the
-  server (see Threat model).
+- **SSH-style authentication of both ends.** The server keeps a list of
+  authorized Ed25519 public keys, and each client signs its part of the
+  handshake with its private key. The server signs its part with a key of its
+  own, which the client knows as it knows a host key of ssh. No CA.
 - **Speed.** A frame is sealed and opened with the AES instructions of the
   CPU, in place; batches are packed with LZ4 or Zstandard, whichever the
   compression level of the connection says; reading and opening a frame is
@@ -20,18 +20,16 @@ transport, handshake, frame types, batching/compression and limits.
 - **One version, nothing negotiated.** The handshake is not extensible: a
   peer with another `protocol_version` fails at handshake — the end which
   gets its frame refuses it, logs both versions and closes the connection.
-  Both ends of a gateway connection are version 2 — the frames, the cipher
-  and the handshake of version 1 are gone, and nothing of it is kept for a
-  peer which still speaks it. Every tunnelled connection is flow controlled
+  Both ends of a gateway connection are version 3 — the server proves who it
+  is; the frames and the cipher are the ones of version 2 — and nothing is
+  kept for a peer of an earlier one. Every tunnelled connection is flow controlled
   and ends with `FIN` or `RST`: the protocol has no optional features, and
   nothing is advertised or negotiated once the handshake is done.
 
-Out of scope: server authentication. The client does not verify the server's
-identity: what the server sends in the handshake is an ephemeral key with
-nothing signed. Somebody who only watches the wire can not read it; somebody
-who can answer the client's connection in place of the server can (see
-Threat model). The gateway is meant for links between hosts which list each
-other's addresses. Adding a server host key is a future extension.
+The key of the server is optional, and so is checking it: a server without one,
+and a client which is not told which key its server holds, connect as well. Such
+a client takes whoever answers at the address for its server (see Threat model),
+and says so in its log, with the key it was shown.
 
 ## Transport frame
 
@@ -76,14 +74,14 @@ regular frames.
 
 | Field            | Size  | Notes                                                          |
 |------------------|-------|----------------------------------------------------------------|
-| `protocol_version` | 1 B | `2`                                                            |
+| `protocol_version` | 1 B | `3`                                                            |
 | `compression`      | 1 B | the compression level of this connection, for both directions: `0` — off, from `1` on — a row of the table in [gateway-compression.md](gateway-compression.md) |
 | `client_eph_pub`   | 32 B | X25519 ephemeral public key                                    |
 | `client_id_pub`    | 32 B | Ed25519 long-term public key (used to look up authorized list) |
 | `timestamp_us`     | 8 B | i64 LE microseconds since epoch (anti-replay)                 |
 | `gateway_name_len` | 4 B | u32 LE                                                         |
 | `gateway_name`     | var | UTF-8 bytes                                                    |
-| `signature`        | 64 B | Ed25519 signature over `"gateway-handshake-v2:"‖client_eph_pub‖timestamp_us‖compression‖gateway_name` |
+| `signature`        | 64 B | Ed25519 signature over `"gateway-handshake-v3:"‖client_eph_pub‖timestamp_us‖compression‖gateway_name` |
 
 The level is under the signature: a link which changed it on the way would
 leave the two ends packing differently.
@@ -92,23 +90,43 @@ leave the two ends packing differently.
 
 | Field           | Size | Notes                          |
 |-----------------|------|--------------------------------|
-| `protocol_version` | 1 B | `2`                         |
+| `protocol_version` | 1 B | `3`                         |
 | `server_eph_pub`   | 32 B | X25519 ephemeral public key |
+| `server_id_pub`    | 32 B | Ed25519 long-term public key of the server |
+| `signature`        | 64 B | Ed25519 signature over `"gateway-server-handshake-v3:"‖client_eph_pub‖server_eph_pub` |
+
+A server which has no key sends the first two fields alone: the length of the
+frame — 33 or 129 bytes — says which of the two it is. Both ephemeral keys are
+under the signature, so it is good for this connection alone, and what one end
+signs begins in another way than what the other one does.
 
 ### Server-side validation
 
 1. Parse `ClientHandshake`. Reject (close connection) if:
-   - `protocol_version` is not 2 — looked at before anything else, since the
+   - `protocol_version` is not 3 — looked at before anything else, since the
      frame of another version is laid out another way,
    - `compression` is a level this side has no row for — a client of a
      build whose table is longer,
    - `client_id_pub` is not in the configured authorized list,
    - `signature` does not verify against `client_id_pub`,
-   - `timestamp_us` is more than 60 seconds away from `now()`.
-2. Generate a fresh X25519 ephemeral keypair, send `ServerHandshake`.
+   - `timestamp_us` is more than 60 seconds away from `now()`,
+   - `client_eph_pub` is one of the few points with which `shared` below is
+     zero whatever the other key is.
+2. Generate a fresh X25519 ephemeral keypair, send `ServerHandshake` — signed
+   with the key of the server, when it has one.
 
-The client rejects a `ServerHandshake` of another `protocol_version` the
-same way.
+### Client-side validation
+
+The client rejects a `ServerHandshake`, and closes the connection, if:
+
+- `protocol_version` is not 3,
+- `signature` does not verify against `server_id_pub`,
+- the client is told the key of its server (`server_public_key`), and
+  `server_id_pub` is another one, or the server has none,
+- `server_eph_pub` is one with which `shared` below is zero.
+
+Nothing is sealed or opened before that: a client which is told the key sends no
+frame to another server, and takes none from it.
 
 ### Session key derivation
 
@@ -119,7 +137,7 @@ shared      = X25519(my_eph_priv, their_eph_pub)
 key_material = HKDF-SHA256(
     ikm  = shared,
     salt = client_eph_pub || server_eph_pub,
-    info = "gateway-session-v2",
+    info = "gateway-session-v3",
     out  = 64 bytes,
 )
 client_to_server_key = key_material[0..32]    // what the client seals with
@@ -375,6 +393,13 @@ neither may meet an id the acceptor does not know yet. An initiator whose
 credit at `CONNECT_OK` is under 1 MiB fails the connect and closes the
 connection.
 
+`remote_host` is `host:port` or the full path of a unix socket, and the
+acceptor connects to whatever it is: everything its host reaches, the loopback
+and the control port of its own proxy too. That is what a gateway is for, so no
+target is refused. The control port answers under the names it knows; it takes
+the connections the acceptor opens to it under any, since the name is one of the
+proxy on the other end.
+
 `CONNECTION_ERROR` is the acceptor's refusal: connections this way are not
 allowed, the id is taken, the window is out of range, or the connect to the
 target failed or timed out. Its text is the reason: it becomes the error of
@@ -585,6 +610,44 @@ from - the target's socket, the client's write - as on a direct TCP
 connection, and a close behind it arrives once the data before it has been
 taken.
 
+## Files
+
+```
+GET_FILE_REQUEST   [u8 TYPE = 9][u32 request_id][path: UTF-8]
+GET_FILE_RESPONSE  [u8 TYPE = 10][u32 request_id][u8 status][content]
+```
+
+A location whose folder is behind a gateway asks for a file by its path on
+the other end: the folder of the location with the path of the request, which
+the asking end has checked - it has no `..` in it - behind it. A leading `~`
+is the home directory of the end which has the file.
+
+That end reads the path it is sent as it is: it does not know the folder of
+the location, and any file its proxy can read may be asked for. One which is
+not there, can not be read or is too big is answered with the error status.
+How big a file may be, and how many are read at a time, is under Limits.
+
+## Certificates
+
+```
+SYNC_SSL_CERTIFICATES_REQUEST   [u8 TYPE = 12][u32 count]([u32 len][cert_id]) x count
+SYNC_SSL_CERTIFICATES           [u8 TYPE = 11][u32 len][cert_id][u32 len][certificate, PEM][u32 len][private key, PEM]
+SYNC_SSL_CERTIFICATE_NOT_FOUND  [u8 TYPE = 13][u32 len][cert_id]
+```
+
+The client asks for the ids of its `sync_ssl_certificates` as soon as it is
+connected, and once a minute for the ones it does not have or which expire
+within a day. The server answers for each id by itself, with the certificate
+or with "not found".
+
+- A certificate goes with its private key, to any client which asks for it: the
+  server gives every one it has but `self_signed`, which each proxy makes for
+  itself. One of its settings which no host of the server uses is loaded from
+  its source when it is asked for first.
+- The endpoints of a proxy take their certificates by the id: the client takes
+  an answer only for an id of its own list. Anything else the server sends -
+  a certificate under the id of one of the client's own - changes nothing.
+
 ## Liveness
 
 - The handshake must complete within 10 seconds on either side.
@@ -609,6 +672,10 @@ taken.
   quiet while the other one moves data ends nothing.
 - Closing a gateway connection ends its read loop as well, even one blocked
   on a socket whose peer is gone.
+- A server which is stopped - replaced or removed over the API - closes its
+  port and its connections, and lets in nobody who is in the middle of a
+  handshake: that connection is closed too. A client which is stopped does
+  not finish its handshake either.
 - A connection is registered under the gateway name the client sends. A
   reconnect displaces the previous registration, and the displaced
   connection is closed. A connection that ends unregisters only itself, so
@@ -617,16 +684,19 @@ taken.
 
 ## Configuration shape
 
-YAML — relies on the existing `ssh:` registry for client private keys.
+YAML — relies on the existing `ssh:` registry for the private keys of both ends.
 
 ```yaml
 ssh:
   gateway-london:
     private_key_file: "~/keys/gateway_id_ed25519"
     passphrase: "secret"
+  gateway-server:
+    private_key_file: "~/keys/gateway_server_ed25519"
 
 gateway_server:
   port: 5125
+  ssh_credentials: "gateway-server"
   authorized_keys:
     - "~/keys/gateway_london.pub"
     - "~/keys/gateway_amsterdam.pub"
@@ -635,15 +705,27 @@ gateway_clients:
   to-main:
     remote_host: "1.2.3.4:5125"
     ssh_credentials: "gateway-london"
+    server_public_key: "ssh-ed25519 AAAA..."
     compress: 2
+    sync_ssl_certificates:
+      - "wildcard"
 ```
 
-- The client's private key is loaded by reading `private_key_file` from the
-  named `ssh:` entry, decrypted with `passphrase` if present, parsed via
-  the `ssh-key` crate. Only Ed25519 keys are accepted.
+- The private key of an end is loaded by reading `private_key_file` from the
+  `ssh:` entry its `ssh_credentials` names, decrypted with `passphrase` if
+  present, parsed via the `ssh-key` crate. Only Ed25519 keys are accepted. Or
+  it is a private key of the secure store, which `private_key` names in place of
+  `ssh_credentials` and which is taken at every handshake. A client has to have
+  one of the two. A server may go without; one whose key the store does not have
+  yet goes on without it until it is there.
+- `server_public_key` of a client is the public half of the key of its server,
+  the line itself and not a file. A line which is not one fails the startup.
+  Without it the client connects to whoever answers.
 - The server's `authorized_keys` is a list of paths to standard `*.pub`
   files (one Ed25519 public key per file, OpenSSH text format). Files are
   read at startup; failure to read or parse any of them fails fast.
+- `sync_ssl_certificates` of a client are the certificates it takes from its
+  server: see Certificates.
 - `compress` on a client is the compression level of its gateway
   connection, in both directions: `0` or nothing — off, from `1` on — a row
   of the table in [gateway-compression.md](gateway-compression.md). The
@@ -658,17 +740,28 @@ gateway_clients:
   not reveal past traffic.
 - **Active MITM without any client private key:** Cannot complete the
   server-side handshake (requires forging a signature), so it never reaches
-  the real server. It can answer a client in the server's place, though:
-  the client completes the handshake with whoever sends it an ephemeral
-  key. Such a party reads what the client sends and can send it any frame a
-  server may — a file request, a certificate, a `CONNECT` where
-  `allow_incoming_forward_connections` is on.
+  the real server. Nor can it answer in the server's place a client which has
+  `server_public_key`: that takes the private key of the server. A client
+  without the setting completes the handshake with whoever sends it an
+  ephemeral key. Such a party reads what the client sends, and can send it any
+  frame a server may — a file request, a certificate the client asks for, a
+  `CONNECT` where `allow_incoming_forward_connections` is on.
+- **What an end which is let in may do:** Everything, by design: a gateway
+  gives one machine the use of the other one. It connects to whatever the other
+  end reaches, the control port of its proxy included, reads whatever file its
+  proxy can read, and a client takes whatever certificate its server has, with
+  the private key. A server connects this way to a client which has
+  `allow_incoming_forward_connections`. So both ends are machines of one owner,
+  and what keeps others out is the handshake: the list of the server, its
+  `allowed_ip`, and `server_public_key` of the client.
 - **A replayed `ClientHandshake`:** Accepted within the 60 seconds its
   timestamp allows. Whoever replays it can not use the session - it has no
   key for it - but the connection registered under that name is displaced.
-- **Active MITM that controls a client's private key:** Can impersonate
-  that client. There is no host pinning to detect this on the client
-  side. Not in scope at this revision.
+- **Whoever has the private key of an end:** Can take its place towards the
+  other one: a client's — as that client, until its public key is taken off the
+  list of the server; the server's — in front of every client which checks it,
+  until their `server_public_key` is another one. Past traffic stays closed to
+  them.
 - **A frame changed on the way:** Does not open — the tag covers the whole
   batch — and the gateway connection is closed. Neither does one which is
   repeated, left out before, or taken from the other direction. `LEN` is

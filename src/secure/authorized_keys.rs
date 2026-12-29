@@ -77,18 +77,18 @@ pub fn check_key_ip_white_list(list: &[String]) -> Result<Vec<String>, String> {
 
 /// An OpenSSH public key of Ed25519: a line of an `authorized_keys` file,
 /// `ssh-ed25519 AAAA... comment` - what `get_public_key`, `generate` and the `.pub` file of
-/// `gateway_keygen` give.
-pub fn parse_openssh_ed25519_public(text: &str) -> Result<VerifyingKey, String> {
+/// `gateway_keygen` give. `field` is where it was given: every error begins with it.
+pub fn parse_openssh_ed25519_public(field: &str, text: &str) -> Result<VerifyingKey, String> {
     let public = ssh_key::PublicKey::from_openssh(text.trim())
-        .map_err(|err| format!("public_key is not an OpenSSH public key: {err}"))?;
+        .map_err(|err| format!("{field} is not an OpenSSH public key: {err}"))?;
 
     let ed25519 = public
         .key_data()
         .ed25519()
-        .ok_or_else(|| "public_key is not an Ed25519 key, which the gateway takes".to_string())?;
+        .ok_or_else(|| format!("{field} is not an Ed25519 key, which the gateway takes"))?;
 
     VerifyingKey::from_bytes(&ed25519.0)
-        .map_err(|err| format!("public_key is not a valid Ed25519 key: {err}"))
+        .map_err(|err| format!("{field} is not a valid Ed25519 key: {err}"))
 }
 
 /// `key` as a line of an `authorized_keys` file: `ssh-ed25519 AAAA...`.
@@ -113,18 +113,16 @@ mod tests {
         let key = SigningKey::from_bytes(&[5; 32]).verifying_key();
         let line = openssh_verifying_key(&key);
 
-        assert_eq!(parse_openssh_ed25519_public(&line).unwrap(), key);
-        assert_eq!(
-            parse_openssh_ed25519_public(&format!("  {line} gateway-london\n")).unwrap(),
-            key
-        );
+        let parse = |text: &str| parse_openssh_ed25519_public("public_key", text).unwrap();
+        assert_eq!(parse(&line), key);
+        assert_eq!(parse(&format!("  {line} gateway-london\n")), key);
     }
 
     #[test]
     fn what_is_not_an_ed25519_public_key_is_refused() {
         for text in ["", "ssh-ed25519", "ssh-ed25519 AAAA", "not a key"] {
-            let err = parse_openssh_ed25519_public(text).unwrap_err();
-            assert!(err.contains("public_key"), "{err}");
+            let err = parse_openssh_ed25519_public("public_key", text).unwrap_err();
+            assert!(err.starts_with("public_key is not"), "{err}");
         }
     }
 

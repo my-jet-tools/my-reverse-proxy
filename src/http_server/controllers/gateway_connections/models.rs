@@ -9,6 +9,8 @@ pub struct GatewayConnectionHttpModel {
     pub id: String,
     pub remote_host: String,
     pub private_key: String,
+    /// `ssh-ed25519 AAAA...`; `null` - it is not checked which server answers.
+    pub server_public_key: Option<String>,
     pub compress: u32,
     /// Milliseconds; `null` - the default of 5 seconds.
     pub connect_timeout: Option<u64>,
@@ -21,6 +23,7 @@ pub struct GatewayConnectionHttpModel {
 impl GatewayConnectionHttpModel {
     pub fn new(connection: StoredGatewayConnection, connected: bool) -> Self {
         Self {
+            server_public_key: connection.server_public_key_line(),
             id: connection.id,
             remote_host: connection.remote_host,
             private_key: connection.private_key,

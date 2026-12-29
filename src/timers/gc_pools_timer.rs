@@ -109,9 +109,7 @@ fn absorb_location(location: &ProxyPassLocationConfig, out: &mut DesiredKeys) {
 
     // An `mcp` / `http` location may have a unix socket too: `create_data_source` takes a bare
     // socket path for one, and so must this, or its pool is drained on the next tick.
-    let Some(scheme) = crate::configurations::upstream_scheme(remote_host) else {
-        return;
-    };
+    let scheme = crate::configurations::upstream_scheme(remote_host);
 
     // Mirrors the factory `create_data_source` picks for the same pair — an h2
     // location with a ws/wss upstream is served by the h1 pools.

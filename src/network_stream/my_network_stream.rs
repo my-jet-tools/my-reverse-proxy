@@ -212,7 +212,8 @@ impl NetworkStream for my_ssh::SshAsyncChannel {
             .unwrap()
             .open_remote_tcp_stream(
                 remote_endpoint.get_host(),
-                remote_endpoint.get_port().unwrap(),
+                // The port `SshConnector` takes for an address without one.
+                remote_endpoint.get_port().unwrap_or(80),
                 timeout,
             )
             .await;

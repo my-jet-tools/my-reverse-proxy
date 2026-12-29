@@ -115,20 +115,20 @@ impl ClientCertVerifier for MyClientCertVerifier {
             Some(now)
         };
 
-        if let Some(client_certificate) =
-            self.ca
-                .verify_cert(end_entity, self.ca_id.as_str(), check_validity_at)
+        match self
+            .ca
+            .verify_cert(end_entity, self.ca_id.as_str(), check_validity_at)
         {
-            self.client_cert_cell.set(client_certificate);
+            Ok(client_certificate) => {
+                self.client_cert_cell.set(client_certificate);
 
-            return Ok(
-                my_tls::tokio_rustls::rustls::server::danger::ClientCertVerified::assertion(),
-            );
+                Ok(my_tls::tokio_rustls::rustls::server::danger::ClientCertVerified::assertion())
+            }
+            // For the log: the client gets an alert, and no reason in it.
+            Err(reason) => Err(my_tls::tokio_rustls::rustls::Error::General(format!(
+                "Client certificate is not valid: {reason}"
+            ))),
         }
-
-        Err(my_tls::tokio_rustls::rustls::Error::General(
-            "Client certificate is not valid".to_string(),
-        ))
     }
 }
 

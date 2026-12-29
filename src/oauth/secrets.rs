@@ -1,11 +1,10 @@
 use base64::Engine;
-use rand_core::{OsRng, RngCore};
 
 /// Random bytes from the OS CSPRNG — the same source the gateway handshake and
 /// the key generator already use, so there is one randomness story in the crate.
 pub fn random_bytes(amount: usize) -> Vec<u8> {
     let mut buffer = vec![0u8; amount];
-    OsRng.fill_bytes(&mut buffer);
+    getrandom::fill(&mut buffer).expect("the system gives random bytes");
     buffer
 }
 

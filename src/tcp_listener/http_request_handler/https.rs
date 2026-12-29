@@ -15,7 +15,10 @@ use crate::{
 };
 
 use super::{
-    utils::{create_bad_request_response, create_err_response, BadRequestReason, RejectedRequest},
+    utils::{
+        create_bad_request_response, create_err_response, host_of_request, BadRequestReason,
+        RejectedRequest,
+    },
     LiveEndpointCache,
 };
 
@@ -57,38 +60,28 @@ impl HttpsRequestsHandler {
         // connection was accepted with.
         let listen_port_config = self.endpoints.load_current().await;
 
-        let host: String = if let Some(host) = req.uri().host() {
-            host.to_string()
-        } else if let Some(host) = req
-            .headers()
-            .get(hyper::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.split(':').next().unwrap_or(v).trim())
-            .filter(|v| !v.is_empty())
-        {
-            // Origin-form HTTP/1.1 request (e.g. an http/1.1 client reaching this
-            // h2-typed endpoint via ALPN fallback): the authority is only in the
-            // `Host` header, not the request URI.
-            host.to_string()
-        } else {
-            crate::app::APP_CTX.proxy_logs.write_port(
-                listen_port_config.listen_host.get_log_key().as_str(),
-                self.connection_ip.get_ip_log(),
-                format!(
-                    "Rejected request: can not detect host. Uri:{}. Headers: {:?}",
-                    req.uri(),
-                    crate::types::HeaderList::new(
-                        req.headers(),
-                        &listen_port_config.required_headers()
-                    )
-                ),
-            );
-            return Err(create_bad_request_response(
-                &self.connection_ip,
-                req,
-                &listen_port_config,
-                BadRequestReason::HostNotDetected,
-            ));
+        let host = match host_of_request(req) {
+            Ok(host) => host.to_string(),
+            Err(reason) => {
+                crate::app::APP_CTX.proxy_logs.write_port(
+                    listen_port_config.listen_host.get_log_key().as_str(),
+                    self.connection_ip.get_ip_log(),
+                    format!(
+                        "Rejected request: {reason:?}. Uri:{}. Headers: {:?}",
+                        crate::types::LoggedUri(req.uri()),
+                        crate::types::HeaderList::new(
+                            req.headers(),
+                            &listen_port_config.required_headers()
+                        )
+                    ),
+                );
+                return Err(create_bad_request_response(
+                    &self.connection_ip,
+                    req,
+                    &listen_port_config,
+                    reason,
+                ));
+            }
         };
 
         let host_key = host.to_ascii_lowercase();
@@ -198,7 +191,11 @@ impl HttpsRequestsHandler {
                 http_endpoint_info.host_endpoint.as_str(),
                 None,
                 self.connection_ip.get_ip_log(),
-                format!("Detected. [{}]{:?}", req.method(), req.uri()),
+                format!(
+                    "Detected. [{}]{}",
+                    req.method(),
+                    crate::types::LoggedUri(req.uri())
+                ),
             );
         }
 
@@ -220,9 +217,11 @@ impl HttpsRequestsHandler {
         let http_proxy_pass =
             HttpProxyPass::new(http_endpoint_info, listening_port_info, client_certificate).await;
 
-        Ok(self
-            .endpoints
-            .insert_or_get_existing(host_key, Arc::new(http_proxy_pass)))
+        Ok(self.endpoints.insert_or_get_existing(
+            &listen_port_config,
+            host_key,
+            Arc::new(http_proxy_pass),
+        ))
     }
 
     pub async fn handle_request(
@@ -230,12 +229,13 @@ impl HttpsRequestsHandler {
         req: hyper::Request<hyper::body::Incoming>,
     ) -> hyper::Result<hyper::Response<BoxBody<Bytes, String>>> {
         let request = self.lifetime.request_started();
+        let is_head = req.method() == hyper::Method::HEAD;
         let mut access =
             crate::access_log::record_of_hyper_request(&req, self.connection_ip.get_ip_log());
 
         let proxy_pass = match self.get_http_proxy_pass(&req).await {
             Ok(proxy_pass) => proxy_pass,
-            Err(rejected) => return Ok(self.watched(*rejected, request, None, access)),
+            Err(rejected) => return Ok(self.watched(*rejected, is_head, request, None, access)),
         };
 
         // Who the request is of. A `cloudflare: true` endpoint reached otherwise than through
@@ -257,7 +257,7 @@ impl HttpsRequestsHandler {
         let response =
             super::handle_requests::handle_requests(req, &proxy_pass, client, &self.cut).await?;
 
-        Ok(self.watched(response, request, Some(&proxy_pass), access))
+        Ok(self.watched(response, is_head, request, Some(&proxy_pass), access))
     }
 
     /// `response` as it goes out: on the connection until it is out, and not held longer than
@@ -266,6 +266,7 @@ impl HttpsRequestsHandler {
     fn watched(
         &self,
         response: hyper::Response<BoxBody<Bytes, String>>,
+        is_head: bool,
         request: crate::tcp_listener::ActiveRequest,
         proxy_pass: Option<&HttpProxyPass>,
         access: Option<crate::access_log::AccessRecord>,
@@ -282,6 +283,12 @@ impl HttpsRequestsHandler {
         };
 
         let status = response.status().as_u16();
+
+        let response = if is_head {
+            super::utils::head_alone(response)
+        } else {
+            response
+        };
 
         response.map(|body| {
             WatchedResponseBody::new(body, request, send_timeout, access, status).boxed()

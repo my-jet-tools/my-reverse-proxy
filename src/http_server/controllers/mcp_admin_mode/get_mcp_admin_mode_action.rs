@@ -2,7 +2,7 @@ use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResu
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use serde::Serialize;
 
-use super::{key_of_encrypted_request, EncryptedJsonHttpInput};
+use super::{EncryptedCall, EncryptedJsonHttpInput};
 
 #[http_route(
     method: "POST",
@@ -21,10 +21,10 @@ pub struct GetMcpAdminModeAction;
 
 async fn handle_request(
     _action: &GetMcpAdminModeAction,
-    _input_data: EncryptedJsonHttpInput,
+    input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     let state = crate::app::APP_CTX
         .mcp_admin_mode

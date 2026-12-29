@@ -1,7 +1,7 @@
 //! The private keys of the secure store over the encrypted API: every call is encrypted with a
 //! network key, and answered encrypted with the same key. See docs/secure-parameters.md.
 
-use super::{key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput};
+use super::{parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput};
 
 mod set_private_key_action;
 pub use set_private_key_action::*;

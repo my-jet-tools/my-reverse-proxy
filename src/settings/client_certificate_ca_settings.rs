@@ -1,6 +1,7 @@
 use serde::*;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClientCertificateCaSettings {
     pub id: String,
     /// Source of the CA certificate (local file or over-ssh). When omitted (or empty), the CA
@@ -20,6 +21,14 @@ pub struct ClientCertificateCaSettings {
 impl ClientCertificateCaSettings {
     pub fn get_unlimited_expiration(&self) -> bool {
         self.unlimited_expiration.unwrap_or(false)
+    }
+
+    /// The source of the revocation list of a ca which is uploaded. A blank one is none.
+    pub fn get_revocation_list(&self) -> Option<&str> {
+        self.revocation_list
+            .as_deref()
+            .map(|itm| itm.trim())
+            .filter(|itm| !itm.is_empty())
     }
 
     /// `None` means the CA certificate has no configured source and is uploaded at runtime.

@@ -6,17 +6,18 @@ use tokio::sync::mpsc;
 
 use crate::configurations::{HttpEndpointInfo, ProxyPassToConfig};
 use crate::h1_proxy_server::{
-    H1HeadersKind, H1Reader, H1Writer, HttpConnectionInfo, ProxyServerError,
+    AnswerFraming, H1HeadersKind, H1Reader, H1Writer, HttpConnectionInfo, ProxyServerError,
 };
 use crate::h1_remote_connection::{H1PoolHolder, OwnedUpstream};
-use crate::h1_utils::HttpContentLength;
+use crate::network_stream::NetworkError;
 
-use super::{ChannelSink, ResponseEvent};
+use super::{ChannelSink, RequestBodyEvent, ResponseEvent};
 
 /// Total attempts to deliver the request to an upstream. The request is replayed
 /// (head + the part of the body already taken from the client) on a fresh
-/// connection only while NOTHING has reached the client yet AND that part still
-/// fits [`REPLAY_WINDOW`] — see [`run_upstream_request`] for the exact rule.
+/// connection only while NOTHING has reached the client yet, that part still
+/// fits [`REPLAY_WINDOW`] AND the upstream can not have executed the request, or
+/// may execute it twice — see [`run_upstream_request`] for the exact rule.
 const MAX_DELIVERY_ATTEMPTS: u32 = 2;
 
 /// How much of an already-forwarded request body is kept in memory so the request
@@ -44,13 +45,14 @@ pub struct UpstreamRequest {
     pub location_id: i64,
     /// Compiled request head (status line + headers), ready to write to upstream.
     pub head: Vec<u8>,
+    /// The request is a `HEAD`: its response has no body, whatever its headers say.
+    pub is_head: bool,
     /// What is done to the answer where the keys of the endpoint and of the location are not the
     /// same: decrypted with the ones of the location, encrypted with the one of the endpoint.
     /// `None`: it goes as it comes.
     pub answer: Option<crate::encrypted_location::AnswerPlan>,
-    /// Request body chunks streamed from the reader; closed (sender dropped)
-    /// when the body is fully forwarded.
-    pub body_rx: mpsc::Receiver<Vec<u8>>,
+    /// The request body, streamed from the reader as it comes.
+    pub body_rx: mpsc::Receiver<RequestBodyEvent>,
     /// Response events to the client-writer for this request's slot.
     pub response_tx: mpsc::Sender<ResponseEvent>,
 }
@@ -59,19 +61,30 @@ pub struct UpstreamRequest {
 /// the first [`REPLAY_WINDOW`] bytes so one delivery attempt can be repeated on a
 /// fresh connection.
 struct RequestBodyPump {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<RequestBodyEvent>,
     /// Everything taken from `rx` so far, or `None` once the body outgrew the
     /// window — from that point the request cannot be replayed.
     replay: Option<Vec<u8>>,
-    /// The reader closed its side: the whole body has been taken off the client.
+    /// The whole body has been taken off the client.
     completed: bool,
     /// Body bytes taken from the client (traffic accounting). Counted once, so a
     /// replayed request is not counted twice.
     total: u64,
 }
 
+/// How the delivery of a request body to an upstream ended.
+#[derive(Debug, PartialEq)]
+enum BodyDelivery {
+    /// The upstream was sent all of it.
+    Whole,
+    /// The upstream did not take it.
+    UpstreamBroke,
+    /// The client did not send all of it: there is no such request, and nothing to try again.
+    ClientBroke,
+}
+
 impl RequestBodyPump {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    fn new(rx: mpsc::Receiver<RequestBodyEvent>) -> Self {
         Self {
             rx,
             replay: Some(Vec::new()),
@@ -106,14 +119,36 @@ impl RequestBodyPump {
             .is_ok()
     }
 
+    /// Everything of the body: [`Self::resend`], then [`Self::stream`].
+    async fn deliver<TWriter: H1Writer + Send + Sync + 'static>(
+        &mut self,
+        upstream: &mut TWriter,
+        write_timeout: Duration,
+    ) -> BodyDelivery {
+        if !self.resend(upstream, write_timeout).await {
+            return BodyDelivery::UpstreamBroke;
+        }
+
+        self.stream(upstream, write_timeout).await
+    }
+
     /// Forward the rest of the body chunk by chunk, as the reader delivers it.
     /// Nothing is accumulated beyond the replay window.
     async fn stream<TWriter: H1Writer + Send + Sync + 'static>(
         &mut self,
         upstream: &mut TWriter,
         write_timeout: Duration,
-    ) -> bool {
-        while let Some(chunk) = self.rx.recv().await {
+    ) -> BodyDelivery {
+        while !self.completed {
+            let chunk = match self.rx.recv().await {
+                Some(RequestBodyEvent::Chunk(chunk)) => chunk,
+                Some(RequestBodyEvent::End) => {
+                    self.completed = true;
+                    break;
+                }
+                None => return BodyDelivery::ClientBroke,
+            };
+
             self.total += chunk.len() as u64;
 
             // Remembered BEFORE the write: a chunk that fails on the wire still
@@ -131,35 +166,35 @@ impl RequestBodyPump {
                 .await
                 .is_err()
             {
-                return false;
+                return BodyDelivery::UpstreamBroke;
             }
         }
 
-        self.completed = true;
-        true
+        BodyDelivery::Whole
     }
 
     /// Take (and discard) whatever is left of the body after the request has
     /// already failed, so the CLIENT connection stays byte-synced for the next
     /// request. Bounded by the replay window: reading an arbitrarily large upload
     /// only to throw it away is not worth it — `false` means the connection has to
-    /// be closed instead.
+    /// be closed instead, as it has to be after a body which broke.
     async fn discard_rest(&mut self) -> bool {
-        if self.completed {
-            return true;
-        }
-
         let mut discarded = 0usize;
 
-        while let Some(chunk) = self.rx.recv().await {
-            self.total += chunk.len() as u64;
-            discarded += chunk.len();
-            if discarded > REPLAY_WINDOW {
-                return false;
+        while !self.completed {
+            match self.rx.recv().await {
+                Some(RequestBodyEvent::Chunk(chunk)) => {
+                    self.total += chunk.len() as u64;
+                    discarded += chunk.len();
+                    if discarded > REPLAY_WINDOW {
+                        return false;
+                    }
+                }
+                Some(RequestBodyEvent::End) => self.completed = true,
+                None => return false,
             }
         }
 
-        self.completed = true;
         true
     }
 }
@@ -167,18 +202,22 @@ impl RequestBodyPump {
 /// Drive one request against an upstream: acquire a connection, write the head,
 /// stream the body, read the response, and stream it back as [`ResponseEvent`]s.
 ///
-/// Replay rule — the dividing line is whether the CLIENT has seen anything yet,
-/// not which side of the exchange failed:
-/// - While no response byte has been handed to the client, a failure on an
-///   already-established (reused) connection is treated as that connection being
-///   stale: reset it and replay head + the already-forwarded body on a fresh one,
-///   up to [`MAX_DELIVERY_ATTEMPTS`]. The replay is invisible, so it is safe even
-///   for a non-idempotent POST. It needs the body still to be inside
-///   [`REPLAY_WINDOW`]; a bigger body is streamed through and answered instead of
-///   being replayed.
-///   This covers the case a write-only rule cannot see: when the upstream closed
-///   a kept connection, the request write still SUCCEEDS (the bytes land in the
-///   kernel send buffer) and only the response read reports the loss.
+/// Replay rule — the one of the h2 pools (`docs/pool-invisibility-plan.md`): a replay
+/// is invisible to the client, and must not make the upstream execute twice what
+/// is not to be executed twice.
+/// - The request could not be WRITTEN whole: the upstream has not got it. Reset the
+///   connection and replay head + the already-forwarded body on a fresh one, up to
+///   [`MAX_DELIVERY_ATTEMPTS`], whatever the method is. It needs the body still to
+///   be inside [`REPLAY_WINDOW`]; a bigger body is streamed through and answered
+///   instead of being replayed.
+/// - The request was written, and a REUSED connection ended before its answer. The
+///   upstream closed a connection it had no use for, and never saw the request (the
+///   write still SUCCEEDS then: the bytes land in the kernel send buffer) — or it
+///   executed the request, and failed to say so. Nobody can tell, so only a request
+///   of an idempotent method is replayed; a POST is answered with an error. It is
+///   rare: a connection which ended while nobody used it is noticed before anything
+///   is written to it ([`H1PoolHolder::acquire`]), so this one ended at that very
+///   moment.
 /// - A failure on a FRESHLY dialled connection is a broken upstream, not
 ///   staleness — replaying it would just hit the same wall, so it is answered.
 /// - A timeout is never replayed: the upstream may be working on the request.
@@ -193,6 +232,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         http_connection_info,
         location_id,
         head,
+        is_head,
         answer,
         body_rx,
         response_tx,
@@ -226,14 +266,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
     // Deliver the request, replaying it while the client has seen nothing yet.
     // Breaks with a connection whose response head has been read.
     let mut attempt = 0u32;
-    let (
-        upstream,
-        mut resp_reader,
-        response_content_length,
-        response_is_websocket,
-        disconnect_trigger,
-        ssh_handler,
-    ) = 'attempt: loop {
+    let (upstream, mut resp_reader, framing, upstream_closes, disconnect_trigger, ssh_handler) = 'attempt: loop {
         attempt += 1;
         // Whether a replay is still possible is re-checked at every failure site:
         // streaming the body can end the replay window mid-attempt.
@@ -241,6 +274,11 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
 
         let (mut owned, reused) = match pool.acquire(&proxy_pass_to).await {
             Ok(c) => c,
+            Err(NetworkError::ControlPortIsNotAllowed) => {
+                let page = crate::error_templates::PROXY_TO_HOST_NOT_ALLOWED.as_slice();
+                fail_request(&response_tx, is_mcp, page, &mut body).await;
+                return;
+            }
             Err(err) => {
                 crate::app::APP_CTX.proxy_logs.write_returned_5xx(
                     endpoint,
@@ -292,14 +330,20 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         // on the first attempt), then stream the rest through as it arrives. Same
         // rule as the head: a write failure means it did not get through → reset
         // and retry.
-        let delivered = body
-            .resend(&mut owned.upstream, timeouts.write_timeout)
-            .await
-            && body
-                .stream(&mut owned.upstream, timeouts.write_timeout)
-                .await;
+        let delivery = body
+            .deliver(&mut owned.upstream, timeouts.write_timeout)
+            .await;
 
-        if !delivered {
+        // The request has no end: the upstream would wait for it, or answer what there is of it
+        // and read the next request of the connection as the rest of this one. The reader closes
+        // the client's connection as well.
+        if delivery == BodyDelivery::ClientBroke {
+            drop(owned);
+            let _ = response_tx.send(ResponseEvent::Abort).await;
+            return;
+        }
+
+        if delivery == BodyDelivery::UpstreamBroke {
             drop(owned);
             if retries_left && body.is_replayable() {
                 continue;
@@ -325,9 +369,10 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         }
 
         // Read the response head. On a REUSED connection a transport failure here
-        // means the upstream had closed it while it was parked — the write could
-        // not tell us, because it only reached the kernel send buffer. Nothing
-        // has been handed to the client, so replay on a fresh connection.
+        // may mean that the upstream closed it as the request was on its way — the
+        // write could not tell us, because it only reached the kernel send buffer.
+        // Nothing has been handed to the client: a request which may be executed
+        // twice is replayed on a fresh connection.
         let OwnedUpstream {
             upstream,
             response_read,
@@ -354,6 +399,7 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
                         && body.is_replayable()
                         && !interim_forwarded
                         && is_stale_connection(&err)
+                        && is_idempotent(&head)
                     {
                         continue 'attempt;
                     }
@@ -396,17 +442,54 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
             }
         };
 
-        let response_content_length = resp_headers.content_length;
+        // A websocket goes through a tunnel of its own, and no request here asked for another
+        // protocol: the upstream which switched to one says nothing more in HTTP.
+        if resp_headers.get_status_code(resp_reader.loop_buffer.get_data()) == Some(101) {
+            disconnect_trigger.store(true, Ordering::Relaxed);
+            crate::app::APP_CTX.proxy_logs.write_returned_5xx(
+                endpoint,
+                Some(location_id),
+                ip.clone(),
+                502,
+                format!(
+                    "upstream {} answered 101 to a request which is no websocket handshake",
+                    proxy_pass_to
+                ),
+            );
+            if interim_forwarded {
+                let _ = response_tx.send(ResponseEvent::Abort).await;
+                return;
+            }
+            fail_request(
+                &response_tx,
+                is_mcp,
+                crate::error_templates::ERROR_GETTING_CONTENT_FROM_REMOTE_RESOURCE.as_slice(),
+                &mut body,
+            )
+            .await;
+            return;
+        }
 
-        let response_is_websocket = match resp_reader.compile_headers(
-            resp_headers,
-            H1HeadersKind::Response(&end_point_info, &location),
-            &http_connection_info,
-            &None,
-            None,
-            None,
-        ) {
-            Ok(ws) => ws,
+        let upstream_closes = resp_headers.connection.close;
+
+        let compiled =
+            AnswerFraming::of(is_head, &resp_headers, resp_reader.loop_buffer.get_data()).and_then(
+                |framing| {
+                    resp_reader
+                        .compile_headers(
+                            resp_headers,
+                            H1HeadersKind::Response(&end_point_info, &location),
+                            &http_connection_info,
+                            &None,
+                            None,
+                            None,
+                        )
+                        .map(|_| framing)
+                },
+            );
+
+        let framing = match compiled {
+            Ok(framing) => framing,
             Err(err) => {
                 disconnect_trigger.store(true, Ordering::Relaxed);
                 let (page, label) = classify_upstream_failure(&err);
@@ -428,8 +511,8 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         break (
             upstream,
             resp_reader,
-            response_content_length,
-            response_is_websocket,
+            framing,
+            upstream_closes,
             disconnect_trigger,
             ssh_handler,
         );
@@ -442,20 +525,19 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
     // answered with an error page.
     let encrypted_answer = match answer.as_ref() {
         Some(plan)
-            if !response_is_websocket
-                && super::encrypted::answer_is_taken_whole(
-                    plan,
-                    resp_reader.h1_headers_builder.as_slice(),
-                    response_content_length,
-                ) =>
+            if super::encrypted::answer_is_taken_whole(
+                plan,
+                resp_reader.h1_headers_builder.as_slice(),
+                framing,
+            ) =>
         {
             let mut sink = super::encrypted::WholeBodySink::for_answer(
-                response_content_length,
+                framing,
                 end_point_info.buffered_body_limits.max_body,
             );
 
             let transferred = resp_reader
-                .transfer_body(upstream.connection_id, &mut sink, response_content_length)
+                .transfer_answer_body(upstream.connection_id, &mut sink, framing)
                 .await;
 
             let content_encoding = crate::encrypted_location::h1_header_values(
@@ -531,29 +613,23 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
             // From here on the client begins receiving the response — any failure must
             // Abort (close the connection), never substitute an error page.
             if response_tx
-                .send(ResponseEvent::Chunk(
-                    resp_reader.h1_headers_builder.as_slice().to_vec(),
-                ))
+                .send(ResponseEvent::Chunk(framing.head_for_the_client(
+                    resp_reader.h1_headers_builder.as_slice(),
+                )))
                 .await
                 .is_err()
             {
                 return; // writer/client gone
             }
 
-            if response_is_websocket {
-                // A non-upgrade request whose response unexpectedly upgrades cannot be
-                // tunneled on this path — close the connection.
-                let _ = response_tx.send(ResponseEvent::Abort).await;
-                return;
-            }
+            let mut sink = ChannelSink::new(response_tx.clone(), framing);
+            let transferred = resp_reader
+                .transfer_answer_body(upstream.connection_id, &mut sink, framing)
+                .await;
 
-            let mut sink = ChannelSink::new(response_tx.clone());
-            match resp_reader
-                .transfer_body(upstream.connection_id, &mut sink, response_content_length)
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(_) => {
+            match transferred {
+                Ok(bytes) if sink.finish().await.is_ok() => bytes,
+                _ => {
                     // Response truncated mid-body — cannot recover, close the connection.
                     let _ = response_tx.send(ResponseEvent::Abort).await;
                     return;
@@ -570,17 +646,16 @@ pub async fn run_upstream_request(req: UpstreamRequest) {
         .traffic
         .record_s2c(endpoint, bytes_to_client as u64);
 
-    // --- Keep-alive reuse. Keep only when safely reusable: self-delimiting
-    // (Content-Length / chunked) response, no leftover bytes, live socket.
-    // Everything else is dropped (closed). An SSE response is not
-    // self-delimiting, so a streaming mcp connection is never kept — only the
-    // short JSON request/response calls are. ---
-    let reusable_framing = matches!(
-        response_content_length,
-        HttpContentLength::Known(_) | HttpContentLength::Chunked
-    );
+    // --- Keep-alive reuse. Keep only when safely reusable: a response which
+    // ended before its connection did, no leftover bytes, live socket, and
+    // no `Connection: close` of the upstream, which is about to close it.
+    // Everything else is dropped (closed). ---
     let (response_read, leftover) = resp_reader.into_read_part();
-    if reusable_framing && leftover.get_data().is_empty() && !disconnect_trigger.load(Ordering::Relaxed) {
+    if framing.leaves_the_connection_open()
+        && !upstream_closes
+        && leftover.get_data().is_empty()
+        && !disconnect_trigger.load(Ordering::Relaxed)
+    {
         let owned = OwnedUpstream {
             upstream,
             response_read,
@@ -608,6 +683,14 @@ fn is_interim_response(headers: &crate::h1_utils::Http1Headers, data: &[u8]) -> 
 /// the connection was alive, the upstream just is not speaking HTTP.
 fn is_stale_connection(err: &ProxyServerError) -> bool {
     matches!(err, ProxyServerError::NetworkError(e) if !e.is_timeout())
+}
+
+/// Whether the request of this compiled head does the same when it is executed twice, by its
+/// method (RFC 9110 §9.2.2).
+fn is_idempotent(head: &[u8]) -> bool {
+    let method = head.split(|byte| *byte == b' ').next().unwrap_or_default();
+
+    hyper::Method::from_bytes(method).is_ok_and(|method| method.is_idempotent())
 }
 
 /// Pick the client error page for an upstream-response failure: unparseable
@@ -678,22 +761,30 @@ async fn fail_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network_stream::NetworkError;
 
-    /// A body whose reader is already gone — nothing left to take.
+    /// A body which is over — nothing left to take.
     fn drained_body() -> RequestBodyPump {
-        let (tx, rx) = mpsc::channel(1);
-        drop(tx);
-        RequestBodyPump::new(rx)
+        body_of(Vec::new())
     }
 
     /// A body pre-loaded with the chunks the reader would deliver.
     fn body_of(chunks: Vec<Vec<u8>>) -> RequestBodyPump {
-        let (tx, rx) = mpsc::channel(chunks.len().max(1));
+        pump_of(chunks, true)
+    }
+
+    /// A body whose client left after `chunks`.
+    fn broken_body_of(chunks: Vec<Vec<u8>>) -> RequestBodyPump {
+        pump_of(chunks, false)
+    }
+
+    fn pump_of(chunks: Vec<Vec<u8>>, ends: bool) -> RequestBodyPump {
+        let (tx, rx) = mpsc::channel(chunks.len() + 1);
         for chunk in chunks {
-            tx.try_send(chunk).unwrap();
+            tx.try_send(RequestBodyEvent::Chunk(chunk)).unwrap();
         }
-        drop(tx);
+        if ends {
+            tx.try_send(RequestBodyEvent::End).unwrap();
+        }
         RequestBodyPump::new(rx)
     }
 
@@ -748,7 +839,10 @@ mod tests {
         let mut body = body_of(vec![b"first".to_vec(), b"second".to_vec()]);
         let mut upstream = RecordingUpstream::new();
 
-        assert!(body.stream(&mut upstream, TIMEOUT).await);
+        assert_eq!(
+            body.stream(&mut upstream, TIMEOUT).await,
+            BodyDelivery::Whole
+        );
 
         assert_eq!(upstream.writes, vec![b"first".to_vec(), b"second".to_vec()]);
         assert_eq!(body.total, 11);
@@ -764,7 +858,10 @@ mod tests {
         let mut body = body_of(vec![big.clone(), b"tail".to_vec()]);
         let mut upstream = RecordingUpstream::new();
 
-        assert!(body.stream(&mut upstream, TIMEOUT).await);
+        assert_eq!(
+            body.stream(&mut upstream, TIMEOUT).await,
+            BodyDelivery::Whole
+        );
 
         assert_eq!(body.total, REPLAY_WINDOW as u64 + 4);
         assert_eq!(upstream.written().len(), REPLAY_WINDOW + 4);
@@ -778,16 +875,41 @@ mod tests {
         let mut body = body_of(vec![b"aa".to_vec(), b"bb".to_vec(), b"cc".to_vec()]);
         let mut broken = RecordingUpstream::failing_from(1);
 
-        assert!(!body.stream(&mut broken, TIMEOUT).await);
+        assert_eq!(
+            body.deliver(&mut broken, TIMEOUT).await,
+            BodyDelivery::UpstreamBroke
+        );
         assert_eq!(broken.written(), b"aa".to_vec());
         assert!(body.is_replayable());
 
-        let mut fresh = RecordingUpstream::new();
-        assert!(body.resend(&mut fresh, TIMEOUT).await);
-        assert!(body.stream(&mut fresh, TIMEOUT).await);
+        // The second one takes the end of the body as well, and a third one has it all.
+        for _ in 0..2 {
+            let mut fresh = RecordingUpstream::new();
+            assert_eq!(body.deliver(&mut fresh, TIMEOUT).await, BodyDelivery::Whole);
 
-        assert_eq!(fresh.written(), b"aabbcc".to_vec());
-        assert_eq!(body.total, 6);
+            assert_eq!(fresh.written(), b"aabbcc".to_vec());
+            assert_eq!(body.total, 6);
+        }
+    }
+
+    /// A channel closed with no end of the body in it is a client which left, or a body which is
+    /// refused: not a shorter body.
+    #[tokio::test]
+    async fn a_body_which_broke_is_not_a_whole_one() {
+        let mut body = broken_body_of(vec![b"half of".to_vec()]);
+        let mut upstream = RecordingUpstream::new();
+
+        assert_eq!(
+            body.deliver(&mut upstream, TIMEOUT).await,
+            BodyDelivery::ClientBroke
+        );
+        assert_eq!(upstream.written(), b"half of".to_vec());
+
+        assert!(
+            !broken_body_of(vec![b"half of".to_vec()])
+                .discard_rest()
+                .await
+        );
     }
 
     /// The rest of a body has to come off the client socket before the connection
@@ -802,11 +924,27 @@ mod tests {
         assert!(!huge.discard_rest().await);
     }
 
-    /// The case the whole fix exists for: the upstream closed a kept connection,
-    /// so the request write landed in the kernel buffer and only the response
-    /// read reported it.
     #[test]
-    fn a_dropped_transport_is_stale_and_replayable() {
+    fn a_request_is_idempotent_by_its_method() {
+        for method in ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"] {
+            assert!(
+                is_idempotent(format!("{method} /order HTTP/1.1\r\n\r\n").as_bytes()),
+                "{method}"
+            );
+        }
+
+        for method in ["POST", "PATCH", "CONNECT", "LOCK", "get", ""] {
+            assert!(
+                !is_idempotent(format!("{method} /order HTTP/1.1\r\n\r\n").as_bytes()),
+                "{method}"
+            );
+        }
+    }
+
+    /// The upstream closed a kept connection, so the request write landed in the
+    /// kernel buffer and only the response read reported it.
+    #[test]
+    fn a_dropped_transport_is_stale() {
         assert!(is_stale_connection(&ProxyServerError::NetworkError(
             NetworkError::Disconnected
         )));
@@ -885,8 +1023,8 @@ mod tests {
         assert!(!is_interim_response(&head_of(src), src));
     }
 
-    /// 101 is 1xx but it is an upgrade — a final answer on this exchange, handled
-    /// by the websocket branch rather than read past.
+    /// 101 is 1xx but it is an upgrade — a final answer on this exchange, refused rather than
+    /// read past.
     #[test]
     fn an_upgrade_is_not_interim() {
         let src = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";

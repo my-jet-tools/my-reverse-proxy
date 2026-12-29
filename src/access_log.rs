@@ -360,11 +360,7 @@ impl AccessLogFile {
             let _ = std::fs::create_dir_all(dir);
         }
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.settings.path)
-        {
+        match crate::private_file::open_log_file(&self.settings.path) {
             Ok(file) => {
                 self.size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
                 self.file = Some(file);

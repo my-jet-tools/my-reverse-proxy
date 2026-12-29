@@ -194,7 +194,8 @@ impl SecureState {
                     .map_err(InitializeError::Failed)?;
                 (InitializeOutcome::Created, model)
             }
-            SecureStoreLookup::Opened(mut model) => {
+            SecureStoreLookup::Opened(model) => {
+                let mut model = *model;
                 if let Some(snapshot) = snapshot {
                     model.network_key_pool = stored_pool(snapshot);
                     write_store(path.clone(), files_key.clone(), model.clone())
@@ -406,16 +407,7 @@ impl SecureState {
         connection: StoredGatewayConnection,
     ) -> Result<(), SecureStoreError> {
         self.change_store(|model| {
-            if !model
-                .private_keys
-                .iter()
-                .any(|itm| itm.id == connection.private_key)
-            {
-                return Err(SecureStoreError::Invalid(format!(
-                    "There is no private key '{}' in the secure store: generate or set it first",
-                    connection.private_key
-                )));
-            }
+            check_private_key_is_there(model, &connection.private_key)?;
 
             if model.gateway_connections.contains(&connection) {
                 return Ok(false);
@@ -507,12 +499,27 @@ impl SecureState {
         model.gateway_server.clone()
     }
 
-    /// Keeps `server` in the store, in place of the one there was.
+    /// Whether the store can keep `server`: it is opened, and the private key `server` names - when
+    /// it names one - is in it.
+    pub fn check_gateway_server(
+        &self,
+        server: &StoredGatewayServer,
+    ) -> Result<(), SecureStoreError> {
+        let opened = self.opened.load();
+        let opened = opened.as_ref().ok_or(SecureStoreError::NotInitialized)?;
+        let model = opened.model.lock();
+        check_private_key_of_server(&model, server)
+    }
+
+    /// Keeps `server` in the store, in place of the one there was. It has to pass
+    /// [`Self::check_gateway_server`].
     pub async fn set_gateway_server(
         &self,
         server: StoredGatewayServer,
     ) -> Result<(), SecureStoreError> {
         self.change_store(|model| {
+            check_private_key_of_server(model, &server)?;
+
             if model.gateway_server.as_ref() == Some(&server) {
                 return Ok(false);
             }
@@ -631,6 +638,28 @@ pub fn check_admin_read_mode_ip_whitelist(ip_whitelist: &[String]) -> Result<Vec
         .collect()
 }
 
+/// What names a private key names one which is there: another one would be waited for in silence.
+fn check_private_key_is_there(model: &SecureStoreModel, id: &str) -> Result<(), SecureStoreError> {
+    if model.private_keys.iter().any(|itm| itm.id == id) {
+        return Ok(());
+    }
+
+    Err(SecureStoreError::Invalid(format!(
+        "There is no private key '{id}' in the secure store: generate or set it first"
+    )))
+}
+
+fn check_private_key_of_server(
+    model: &SecureStoreModel,
+    server: &StoredGatewayServer,
+) -> Result<(), SecureStoreError> {
+    if server.private_key.is_empty() {
+        return Ok(());
+    }
+
+    check_private_key_is_there(model, &server.private_key)
+}
+
 /// The private keys of the store as signing keys, by their ids.
 fn private_keys_of(
     path: &str,
@@ -724,10 +753,8 @@ fn same_stored_key(stored: &[u8], key: &SecureKey) -> bool {
 
 /// A new key of 32 random bytes, out of the random source of the operating system.
 fn generate_secure_key() -> SecureKey {
-    use rand_core::RngCore;
-
     let mut key = zeroize::Zeroizing::new([0u8; SECURE_KEY_LEN]);
-    rand_core::OsRng.fill_bytes(&mut *key);
+    getrandom::fill(&mut *key).expect("the system gives random bytes");
     key
 }
 
@@ -1066,8 +1093,27 @@ mod tests {
             port: 30000,
             allowed_ip: vec!["10.0.0.0/24".to_string()],
             debug: true,
+            private_key: "to-london".to_string(),
         };
         assert_eq!(restarted.gateway_server(), None);
+
+        // The key it names has to be there first, as the one of a connection.
+        let of_no_key = StoredGatewayServer {
+            private_key: "of-server".to_string(),
+            ..server.clone()
+        };
+        for refused in [
+            restarted.check_gateway_server(&of_no_key),
+            restarted.set_gateway_server(of_no_key.clone()).await,
+        ] {
+            assert!(
+                matches!(refused, Err(SecureStoreError::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(restarted.gateway_server(), None);
+
+        restarted.check_gateway_server(&server).unwrap();
         restarted.set_gateway_server(server.clone()).await.unwrap();
 
         assert_eq!(restarted.secure_settings(), None);

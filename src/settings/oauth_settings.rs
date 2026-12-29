@@ -9,6 +9,7 @@ use crate::types::ProtectedString;
 /// types the same `client_id` / `client_secret` into the "Add custom connector"
 /// dialog on claude.ai, so there is nothing for a registration endpoint to do.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthSettings {
     pub client_id: String,
     pub client_secret: ProtectedString,

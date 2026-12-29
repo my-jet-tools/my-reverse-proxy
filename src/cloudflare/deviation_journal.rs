@@ -270,12 +270,8 @@ impl JournalWriter {
 
         let path = self.dir.join(file_name(hour));
 
-        let opened = std::fs::create_dir_all(&self.dir).and_then(|_| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-        });
+        let opened = std::fs::create_dir_all(&self.dir)
+            .and_then(|_| crate::private_file::open_log_file(&path));
 
         self.current = Some(match opened {
             Ok(file) => {

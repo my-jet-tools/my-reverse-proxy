@@ -1,5 +1,3 @@
-use my_ssh::ssh_settings::OverSshConnectionSettings;
-
 use crate::{configurations::*, settings_compiled::SettingsCompiled};
 
 pub async fn update_ssh_config_list(settings_model: &SettingsCompiled) {
@@ -7,19 +5,14 @@ pub async fn update_ssh_config_list(settings_model: &SettingsCompiled) {
 
     for (config_id, settings) in &settings_model.ssh {
         if let Some(password) = &settings.password {
-            to_add.push((
-                config_id.to_string(),
-                SshConfig::Password(password.clone()),
-            ));
+            to_add.push((config_id.to_string(), SshConfig::Password(password.clone())));
         } else if let Some(private_key_file) = &settings.private_key_file {
-            let file_source = match OverSshConnectionSettings::try_parse(private_key_file.as_str())
-            {
-                Some(file_source) => file_source,
-                None => {
+            let file_source = match super::ssh::parse_over_ssh(private_key_file.as_str()) {
+                Ok(file_source) => file_source,
+                Err(err) => {
                     println!(
-                        "Skipping ssh configuration {}. Invalid SSL private Key file source {}",
-                        config_id,
-                        private_key_file.as_str(),
+                        "Skipping ssh configuration {config_id}. Invalid private key file source: \
+                         {err}"
                     );
                     continue;
                 }

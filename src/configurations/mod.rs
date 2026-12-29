@@ -55,3 +55,5 @@ mod modify_headers_config;
 pub use modify_headers_config::*;
 mod proxy_pass_to_config;
 pub use proxy_pass_to_config::*;
+mod dynamic_upstream;
+pub use dynamic_upstream::*;

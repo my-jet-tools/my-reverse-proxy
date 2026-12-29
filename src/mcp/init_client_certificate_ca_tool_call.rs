@@ -1,6 +1,8 @@
 use mcp_server_middleware::*;
 use serde::*;
 
+use super::admin_mode_is_open_for;
+
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
 pub struct InitClientCertificateCaInputData {
     #[property(
@@ -71,17 +73,20 @@ pub struct InitClientCertificateCaHandler;
 
 impl ToolDefinition for InitClientCertificateCaHandler {
     const FUNC_NAME: &'static str = "init_client_certificate_ca";
-    const DESCRIPTION: &'static str = "Upload (or replace) the client certificate ca (mTLS trust anchor) of a running endpoint by id. WORKFLOW: first call get_client_ca_endpoints_status to find the endpoint whose ca is not loaded and note its `ca_id`, then pass the CA certificate PEM here. SAFETY: before storing, this validates that (1) the PEM contains exactly one readable x509 certificate, (2) at least one endpoint requires `ca_id`, and (3) if a ca is already loaded under that id, the uploaded one is the SAME authority - replacing it with an unrelated ca is refused unless `replace_different_ca` is set. This ca decides WHICH CLIENTS ARE TRUSTED by that endpoint: installing an unrelated ca lets its certificate holders in, so upload only material the operator handed you for this endpoint, and never set `replace_different_ca` to get past a refusal on your own initiative. Revocation is fail-closed: with no `crl` passed, the `revocation_list` configured for this ca id is loaded and the upload is REFUSED if it can not be read, so a manual upload never quietly disables revocation. On success the ca is used on the next TLS handshake with no reload - connections already established keep the ca they handshook with, so replacing a compromised ca does not by itself drop the clients already connected under it.";
+    const DESCRIPTION: &'static str = "ADMIN MODE. Upload (or replace) the client certificate ca (mTLS trust anchor) of a running endpoint by id. WORKFLOW: first call get_client_ca_endpoints_status to find the endpoint whose ca is not loaded and note its `ca_id`, then pass the CA certificate PEM here. SAFETY: before storing, this validates that (1) the PEM contains exactly one readable x509 certificate, (2) at least one endpoint requires `ca_id`, and (3) if a ca is already loaded under that id, the uploaded one is the SAME authority - replacing it with an unrelated ca is refused unless `replace_different_ca` is set. This ca decides WHICH CLIENTS ARE TRUSTED by that endpoint: installing an unrelated ca lets its certificate holders in, so upload only material the operator handed you for this endpoint, and never set `replace_different_ca` to get past a refusal on your own initiative. Revocation is fail-closed: with no `crl` passed, the `revocation_list` configured for this ca id is loaded and the upload is REFUSED if it can not be read, so a manual upload never quietly disables revocation. On success the ca is used on the next TLS handshake with no reload - connections already established keep the ca they handshook with, so replacing a compromised ca does not by itself drop the clients already connected under it. Refused while admin mode is closed (see get_mcp_admin_mode): then ask the operator to open it, do not retry.";
 }
 
 #[async_trait::async_trait]
-impl McpToolCall<InitClientCertificateCaInputData, InitClientCertificateCaResponse>
+impl McpToolCallEx<InitClientCertificateCaInputData, InitClientCertificateCaResponse>
     for InitClientCertificateCaHandler
 {
     async fn execute_tool_call(
         &self,
         model: InitClientCertificateCaInputData,
+        ctx: &ToolCallContext,
     ) -> Result<InitClientCertificateCaResponse, String> {
+        admin_mode_is_open_for(ctx)?;
+
         let crl = model
             .crl
             .map(|crl| crl.trim().to_string())

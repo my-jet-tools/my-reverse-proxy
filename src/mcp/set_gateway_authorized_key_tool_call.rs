@@ -40,7 +40,7 @@ impl McpToolCallEx<SetGatewayAuthorizedKeyInputData, AuthorizedKeyMcpModel>
         admin_mode_is_open_for(ctx)?;
 
         let id = crate::secure::check_gateway_connection_id(&model.id)?;
-        let public = crate::secure::parse_openssh_ed25519_public(&model.public_key)?;
+        let public = crate::secure::parse_openssh_ed25519_public("public_key", &model.public_key)?;
         let ip_white_list = crate::secure::check_key_ip_white_list(&model.ip_white_list)?;
 
         crate::app::APP_CTX

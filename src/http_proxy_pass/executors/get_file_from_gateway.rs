@@ -35,7 +35,7 @@ pub async fn get_file_from_gateway_connection(
         Ok(content) => Ok(RequestExecutorResult {
             status_code: 200,
             content_type: WebContentType::detect_by_extension(full_path.as_str()),
-            body: content,
+            body: content.into(),
         }),
         Err(err) => match err {
             FileRequestError::FileNotFound => Err(ProxyPassError::NoLocationFound),

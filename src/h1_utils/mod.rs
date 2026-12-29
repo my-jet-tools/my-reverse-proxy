@@ -1,3 +1,5 @@
+mod connection_header;
+pub use connection_header::*;
 mod http_first_line_verification;
 pub use http_first_line_verification::*;
 mod http_headers;
@@ -8,5 +10,9 @@ mod http1_headers_builder;
 pub use http1_headers_builder::*;
 mod http_header;
 pub use http_header::*;
+mod header_value;
+pub use header_value::*;
 mod http1_response_builder;
 pub use http1_response_builder::*;
+mod websocket_handshake;
+pub use websocket_handshake::*;

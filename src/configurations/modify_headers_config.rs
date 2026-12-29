@@ -57,6 +57,9 @@ impl ModifyHeadersConfig {
         if let Some(global) = src.global_modify_headers_settings.as_mut() {
             result.populate_request(global);
         }
+        if let Some(template) = src.template_modify_headers_settings.as_mut() {
+            result.populate_request(template);
+        }
         if let Some(end_point) = src.endpoint_modify_headers_settings.as_mut() {
             result.populate_request(end_point);
         }
@@ -68,6 +71,9 @@ impl ModifyHeadersConfig {
         let mut result = Self::default();
         if let Some(global) = src.global_modify_headers_settings.as_mut() {
             result.populate_response(global);
+        }
+        if let Some(template) = src.template_modify_headers_settings.as_mut() {
+            result.populate_response(template);
         }
         if let Some(end_point) = src.endpoint_modify_headers_settings.as_mut() {
             result.populate_response(end_point);

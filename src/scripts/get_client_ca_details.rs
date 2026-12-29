@@ -31,8 +31,8 @@ pub async fn get_client_ca_details(ca_id: &str) -> Option<ClientCaDetails> {
 
     let info = ca.get_ca_info();
 
-    // From the running endpoints that require this ca (the value the handshake enforces), not from
-    // the `applied_settings` snapshot, which a partial reload leaves behind.
+    // From the running endpoints that require this ca: the value the handshake enforces. The
+    // `applied_settings` snapshot can have another one after a reload of another host.
     let unlimited_expiration = super::get_client_ca_endpoints_status()
         .await
         .into_iter()

@@ -5,6 +5,13 @@ pub const SITE_CSS: &[u8] = b"body { margin: 0 }";
 /// What a files location must never serve: it is beside the folder, not in it.
 pub const SECRET: &[u8] = b"the secret beside the folder";
 
+/// Content of a file as big as it takes, with no two pieces of it alike.
+pub fn big_content(size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|no| ((no >> 16) ^ (no >> 8) ^ no) as u8)
+        .collect()
+}
+
 /// A folder for a files location to serve - `root`, with `index.html` and `css/site.css` in it -
 /// and `secret.txt` beside it. A directory of its own for each test, removed when the test ends.
 pub struct TestSite {

@@ -1,7 +1,6 @@
-use std::io::Write;
-
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use ed25519_dalek::VerifyingKey;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -75,6 +74,9 @@ pub struct StoredGatewayServer {
     pub allowed_ip: Vec<String>,
     #[prost(bool, tag = "3")]
     pub debug: bool,
+    /// The id of the private key of the store the clients know the server by. Empty - it has none.
+    #[prost(string, tag = "4")]
+    pub private_key: String,
 }
 
 /// A private key of the store: what a gateway client names with `private_key:`.
@@ -113,6 +115,30 @@ pub struct StoredGatewayConnection {
     pub sync_ssl_certificates: Vec<String>,
     #[prost(bool, tag = "8")]
     pub debug: bool,
+    /// The 32 bytes of the Ed25519 public key the gateway server has to hold. Empty - it is not
+    /// checked.
+    #[prost(bytes = "vec", tag = "9")]
+    pub server_public_key: Vec<u8>,
+}
+
+impl StoredGatewayConnection {
+    /// The key the gateway server has to hold; `None` - it is not checked. An error: what is kept
+    /// is no key.
+    pub fn get_server_public_key(&self) -> Result<Option<VerifyingKey>, String> {
+        if self.server_public_key.is_empty() {
+            return Ok(None);
+        }
+
+        VerifyingKey::try_from(self.server_public_key.as_slice())
+            .map(Some)
+            .map_err(|err| format!("server_public_key is not a valid Ed25519 key: {err}"))
+    }
+
+    /// The same as a line of OpenSSH, `ssh-ed25519 AAAA...`: what tells of the connection shows.
+    pub fn server_public_key_line(&self) -> Option<String> {
+        let key = self.get_server_public_key().ok()??;
+        Some(super::openssh_verifying_key(&key))
+    }
 }
 
 /// A public key the gateway server lets in: under one gateway name - its id - and from the
@@ -135,7 +161,7 @@ pub struct StoredAuthorizedKey {
 pub enum SecureStoreLookup {
     /// There is no file: the store is created by the first initialize.
     Missing,
-    Opened(SecureStoreModel),
+    Opened(Box<SecureStoreModel>),
     /// The file is a store, and this key does not open it - or it is damaged, which AES-GCM can
     /// not tell from another key.
     WrongKey,
@@ -186,7 +212,7 @@ pub fn read_secure_store(
         format!("the secure store {path} opens, and what is in it can not be read: {err}")
     })?;
 
-    Ok(SecureStoreLookup::Opened(model))
+    Ok(SecureStoreLookup::Opened(Box::new(model)))
 }
 
 /// Writes `model` to `path`, encrypted with `files_key`: into a file next to it first, which then
@@ -220,48 +246,8 @@ pub fn write_secure_store(
     content.extend_from_slice(&nonce);
     content.extend_from_slice(&sealed);
 
-    let target = std::path::Path::new(path);
-
-    if let Some(folder) = target
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(folder).map_err(|err| {
-            format!(
-                "the folder of the secure store {} can not be created: {err}",
-                folder.display()
-            )
-        })?;
-    }
-
-    let mut temporary = target.as_os_str().to_owned();
-    temporary.push(format!(".tmp-{}", std::process::id()));
-    let temporary = std::path::PathBuf::from(temporary);
-
-    let written =
-        write_owner_only(&temporary, &content).and_then(|_| std::fs::rename(&temporary, target));
-
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("the secure store {path} can not be written: {err}"));
-    }
-
-    Ok(())
-}
-
-fn write_owner_only(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(path)?;
-    file.write_all(content)?;
-    file.sync_all()
+    crate::private_file::write_private_file(std::path::Path::new(path), &content)
+        .map_err(|err| format!("the secure store {path} can not be written: {err}"))
 }
 
 fn store_cipher(files_key: &[u8; SECURE_KEY_LEN]) -> LessSafeKey {
@@ -301,6 +287,7 @@ mod tests {
                 private_key: "london".to_string(),
                 compress: 1,
                 sync_ssl_certificates: vec!["cert".to_string()],
+                server_public_key: vec![9u8; 32],
                 ..Default::default()
             }],
             gateway_authorized_keys: vec![StoredAuthorizedKey {
@@ -312,6 +299,7 @@ mod tests {
                 port: 30000,
                 allowed_ip: vec!["10.0.0.0/24".to_string()],
                 debug: false,
+                private_key: "london".to_string(),
             }),
             settings_yaml: "hosts: {}\n".to_string(),
             admin_read_mode_ip_whitelist: vec!["203.0.113.7".to_string()],
@@ -354,7 +342,7 @@ mod tests {
         let SecureStoreLookup::Opened(opened) = lookup else {
             panic!("the store does not open with its key");
         };
-        assert_eq!(opened, model());
+        assert_eq!(*opened, model());
 
         // Nothing of what is in it is to be seen in the file.
         assert!(!content.windows(32).any(|window| window == [1u8; 32]));

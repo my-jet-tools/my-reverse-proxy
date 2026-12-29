@@ -99,11 +99,16 @@ pub fn handle_connection(
         // listening address. Skipped when the client IP is unknown (unix socket), matching the
         // location-level allow-list check in HttpProxyPass::send_payload. The client of a
         // connection served by the rules of Cloudflare is known only from each of its requests:
-        // they are checked one by one.
-        let refusal = if endpoint_info
+        // they are checked one by one. But a `type: mcp` endpoint reads no request, and nothing
+        // would check after this: its client is the peer, a Cloudflare server too.
+        let checked_by_request = !matches!(
+            endpoint_info.listen_endpoint_type,
+            ListenHttpEndpointType::Mcp
+        ) && endpoint_info
             .cloudflare
-            .is_through_cloudflare(&connection_ip)
-        {
+            .is_through_cloudflare(&connection_ip);
+
+        let refusal = if checked_by_request {
             None
         } else {
             endpoint_info.address_refusal(&connection_ip).await

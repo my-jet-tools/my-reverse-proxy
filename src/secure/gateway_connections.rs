@@ -14,6 +14,9 @@ pub struct GatewayConnectionInput {
     pub remote_host: String,
     /// The id of the private key of the store the handshake is signed with.
     pub private_key: String,
+    /// The public key the gateway server has to hold, `ssh-ed25519 AAAA...`; nothing - it is not
+    /// checked.
+    pub server_public_key: Option<String>,
     /// The compression level: 0 or nothing - off.
     pub compress: Option<u64>,
     /// The connect timeout in milliseconds; nothing - the default one.
@@ -33,6 +36,13 @@ impl GatewayConnectionInput {
         let private_key = super::check_private_key_id(&self.private_key)
             .map_err(|err| format!("private_key: {err}"))?
             .to_string();
+
+        let server_public_key = match self.server_public_key {
+            Some(line) => super::parse_openssh_ed25519_public("server_public_key", &line)?
+                .to_bytes()
+                .to_vec(),
+            None => Vec::new(),
+        };
 
         let compress = match self.compress {
             None => 0,
@@ -71,6 +81,7 @@ impl GatewayConnectionInput {
             id,
             remote_host,
             private_key,
+            server_public_key,
             compress,
             connect_timeout_ms,
             allow_incoming_forward_connections: self
@@ -89,17 +100,28 @@ impl GatewayConnectionInput {
 pub struct GatewayServerInput {
     /// It listens at `0.0.0.0:<port>`.
     pub port: u64,
+    /// The id of the private key of the store the clients know the server by; nothing - it has
+    /// none.
+    pub private_key: Option<String>,
     /// Who may connect at all, before the handshake; nothing or none - anybody.
     pub allowed_ip: Option<Vec<String>>,
     pub debug: Option<bool>,
 }
 
 impl GatewayServerInput {
-    /// What the store keeps, or why the call is refused.
+    /// What the store keeps, or why the call is refused. Whether the private key is in the store
+    /// is checked where the store is written.
     pub fn check(self) -> Result<StoredGatewayServer, String> {
         let port = match u16::try_from(self.port) {
             Ok(port) if port > 0 => port as u32,
             _ => return Err(format!("port {} is not a port", self.port)),
+        };
+
+        let private_key = match self.private_key {
+            Some(id) => super::check_private_key_id(&id)
+                .map_err(|err| format!("private_key: {err}"))?
+                .to_string(),
+            None => String::new(),
         };
 
         let mut allowed_ip = Vec::new();
@@ -113,6 +135,7 @@ impl GatewayServerInput {
 
         Ok(StoredGatewayServer {
             port,
+            private_key,
             allowed_ip,
             debug: self.debug.unwrap_or(false),
         })
@@ -187,12 +210,16 @@ mod tests {
         assert_eq!(stored.connect_timeout_ms, 0);
         assert!(!stored.allow_incoming_forward_connections);
         assert!(stored.sync_ssl_certificates.is_empty());
+        assert_eq!(stored.get_server_public_key(), Ok(None));
         assert!(!stored.debug);
     }
 
     #[test]
     fn what_a_call_gives_is_kept() {
+        let server_key = crate::secure::generate_signing_key().verifying_key();
+
         let stored = GatewayConnectionInput {
+            server_public_key: Some(crate::secure::openssh_verifying_key(&server_key)),
             compress: Some(1),
             connect_timeout: Some(2500),
             allow_incoming_forward_connections: Some(true),
@@ -207,7 +234,22 @@ mod tests {
         assert_eq!(stored.connect_timeout_ms, 2500);
         assert!(stored.allow_incoming_forward_connections);
         assert_eq!(stored.sync_ssl_certificates, ["cert"]);
+        assert_eq!(stored.get_server_public_key(), Ok(Some(server_key)));
         assert!(stored.debug);
+    }
+
+    /// Given wrong, it is not taken for one which is not given: any server would do then.
+    #[test]
+    fn a_key_of_the_server_which_is_not_one_is_refused() {
+        for line in ["", "of-server", "ssh-ed25519 AAAA"] {
+            let err = GatewayConnectionInput {
+                server_public_key: Some(line.to_string()),
+                ..input()
+            }
+            .check()
+            .unwrap_err();
+            assert!(err.starts_with("server_public_key"), "{err}");
+        }
     }
 
     #[test]
@@ -229,13 +271,15 @@ mod tests {
     fn a_gateway_server_listens_at_a_port_and_takes_ip_list_entries() {
         let server = GatewayServerInput {
             port: 30000,
+            private_key: Some(" of-server ".to_string()),
             allowed_ip: Some(vec![" 10.0.0.0/24 ".to_string()]),
-            debug: None,
+            ..Default::default()
         }
         .check()
         .unwrap();
 
         assert_eq!(server.port, 30000);
+        assert_eq!(server.private_key, "of-server");
         assert_eq!(server.allowed_ip, ["10.0.0.0/24"]);
         assert!(!server.debug);
 
@@ -252,11 +296,29 @@ mod tests {
         let err = GatewayServerInput {
             port: 30000,
             allowed_ip: Some(vec!["office".to_string()]),
-            debug: None,
+            ..Default::default()
         }
         .check()
         .unwrap_err();
         assert!(err.starts_with("allowed_ip"), "{err}");
+
+        // It may go without a key of its own.
+        let server = GatewayServerInput {
+            port: 30000,
+            ..Default::default()
+        }
+        .check()
+        .unwrap();
+        assert_eq!(server.private_key, "");
+
+        let err = GatewayServerInput {
+            port: 30000,
+            private_key: Some(" ".to_string()),
+            ..Default::default()
+        }
+        .check()
+        .unwrap_err();
+        assert!(err.starts_with("private_key"), "{err}");
     }
 
     #[test]

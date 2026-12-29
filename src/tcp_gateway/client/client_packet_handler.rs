@@ -17,7 +17,7 @@ impl TcpGatewayClientPacketHandler {
     async fn handle_client_packet<'d>(
         &self,
         contract: TcpGatewayContract<'d>,
-        _tcp_gateway: &Arc<TcpGatewayInner>,
+        tcp_gateway: &Arc<TcpGatewayInner>,
         gateway_connection: &Arc<TcpGatewayConnection>,
     ) {
         match contract {
@@ -152,6 +152,10 @@ impl TcpGatewayClientPacketHandler {
             }
 
             TcpGatewayContract::SyncSslCertificateNotFound { cert_id } => {
+                if !is_synced(tcp_gateway, gateway_connection, cert_id) {
+                    return;
+                }
+
                 let cert_id = cert_id.to_string();
                 let gw_id = gateway_connection.get_gateway_id();
 
@@ -197,6 +201,10 @@ impl TcpGatewayClientPacketHandler {
                 cert_pem,
                 private_key_pem,
             } => {
+                if !is_synced(tcp_gateway, gateway_connection, cert_id) {
+                    return;
+                }
+
                 let cert_id = cert_id.to_string();
                 let gw_id = gateway_connection.get_gateway_id();
                 let cert_vec: Vec<u8> = cert_pem.as_slice().to_vec();
@@ -237,6 +245,29 @@ impl TcpGatewayClientPacketHandler {
             }
         }
     }
+}
+
+/// Whether the certificate `cert_id` is one this client syncs. The endpoints of this proxy take
+/// their certificates by the id: what the server says of any other one - of its own ones, say - is
+/// not for the server to change.
+fn is_synced(
+    tcp_gateway: &TcpGatewayInner,
+    gateway_connection: &TcpGatewayConnection,
+    cert_id: &str,
+) -> bool {
+    let is_synced = tcp_gateway
+        .sync_ssl_certificates
+        .iter()
+        .any(|id| id == cert_id);
+
+    if !is_synced {
+        eprintln!(
+            "Gateway client: [{}] sent ssl_certificate {cert_id:?}, which is not in sync_ssl_certificates of this client - it is not taken",
+            gateway_connection.get_gateway_id()
+        );
+    }
+
+    is_synced
 }
 
 #[async_trait::async_trait]

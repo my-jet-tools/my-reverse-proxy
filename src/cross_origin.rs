@@ -152,9 +152,8 @@ impl Preflight<'_> {
         result
     }
 
-    /// The answer as the h1 pipeline writes it: `204`, no body. `keep_alive`: the connection goes
-    /// on after it.
-    pub fn h1_answer(&self, keep_alive: bool) -> Vec<u8> {
+    /// The answer as the h1 pipeline writes it: `204`, no body.
+    pub fn h1_answer(&self) -> Vec<u8> {
         let mut out = crate::h1_utils::Http1HeadersBuilder::new();
         out.push_response_first_line(204);
 
@@ -166,11 +165,6 @@ impl Preflight<'_> {
         }
 
         out.push_header("Access-Control-Max-Age", &PREFLIGHT_MAX_AGE.to_string());
-
-        if !keep_alive {
-            out.push_header("Connection", "close");
-        }
-
         out.push_cl_cr();
         out.into_bytes()
     }
@@ -267,6 +261,21 @@ impl Origin {
         Some(Self::new(scheme.to_string(), host, port))
     }
 
+    /// Lowercase.
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    /// Lowercase; an IPv6 address in its brackets.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The one written, else the one of the scheme.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
     fn new(scheme: String, host: &str, port: Option<u16>) -> Self {
         let port = port.or_else(|| default_port(&scheme));
 
@@ -336,9 +345,7 @@ fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
 
 /// Whether an `Upgrade` value asks for a websocket - among the protocols it lists, in any case.
 pub fn upgrades_to_websocket(value: &[u8]) -> bool {
-    value
-        .split(|&byte| byte == b',')
-        .any(|protocol| protocol.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+    crate::h1_utils::lists(value, b"websocket")
 }
 
 /// Whether a request of `method` is looked at: one of any method but `GET`, `HEAD` and `OPTIONS`,
@@ -1054,7 +1061,7 @@ mod tests {
             }
         );
 
-        let answer = String::from_utf8(preflight.h1_answer(true)).unwrap();
+        let answer = String::from_utf8(preflight.h1_answer()).unwrap();
         assert!(
             answer.starts_with("HTTP/1.1 204 No Content\r\n"),
             "{answer}"
@@ -1070,10 +1077,6 @@ mod tests {
             assert!(answer.contains(line), "{line}: {answer}");
         }
         assert!(answer.ends_with("\r\n\r\n"), "{answer}");
-        assert!(!answer.contains("Connection: close"), "{answer}");
-        assert!(String::from_utf8(preflight.h1_answer(false))
-            .unwrap()
-            .contains("Connection: close\r\n"));
 
         let hyper = preflight.hyper_answer();
         assert_eq!(hyper.status(), hyper::StatusCode::NO_CONTENT);
@@ -1093,7 +1096,7 @@ mod tests {
         ];
         let preflight = preflight_of(&list, "OPTIONS", &headers).unwrap();
         assert_eq!(preflight.headers, None);
-        assert!(!String::from_utf8(preflight.h1_answer(true))
+        assert!(!String::from_utf8(preflight.h1_answer())
             .unwrap()
             .contains("Access-Control-Allow-Headers"));
     }

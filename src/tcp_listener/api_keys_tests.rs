@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -22,6 +23,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+use super::ambiguous_path_tests::{H1Client, H2Client};
 use crate::{
     app::APP_CTX,
     configurations::{EndpointHttpHostString, ListenHttpEndpointType},
@@ -148,6 +150,17 @@ async fn start_endpoint_with_location_ids(
     host_yaml: &str,
     settings: &SettingsCompiled,
 ) -> (u16, Vec<i64>) {
+    start_endpoint_for(None, endpoint_type, host_yaml, settings).await
+}
+
+/// [`start_endpoint_with_location_ids`], where every connection comes from `peer` - `None`: from
+/// where it does come, the loopback.
+async fn start_endpoint_for(
+    peer: Option<SocketAddr>,
+    endpoint_type: ListenHttpEndpointType,
+    host_yaml: &str,
+    settings: &SettingsCompiled,
+) -> (u16, Vec<i64>) {
     // A port no other test of the run was handed: the proxy never meets a configuration another
     // test published for its port (src/test_ports.rs).
     let listener = TcpListener::bind(("127.0.0.1", crate::test_ports::free_port().await))
@@ -189,7 +202,7 @@ async fn start_endpoint_with_location_ids(
             // `http` and `http2` alike: the first bytes of the connection tell h2 from http/1.1.
             super::plain_http::kick_connection(
                 tcp_stream,
-                client_addr.into(),
+                peer.unwrap_or(client_addr).into(),
                 listening_addr.into(),
                 configuration.clone(),
                 crate::app::ConnectionSlot::unlimited(),
@@ -602,5 +615,127 @@ async fn a_key_is_masked_in_the_logs_and_goes_on_to_the_upstream() {
                 "{name}: the headers are expected in the logs, with the key masked: {log:#?}"
             );
         }
+    }
+}
+
+/// A client which keeps its connection.
+enum KeptConnection {
+    H1(H1Client),
+    H2(H2Client),
+}
+
+impl KeptConnection {
+    async fn open(endpoint_type: ListenHttpEndpointType, port: u16) -> Self {
+        match endpoint_type {
+            ListenHttpEndpointType::Http1 => Self::H1(H1Client::connect(port).await),
+            _ => Self::H2(H2Client::connect(port).await),
+        }
+    }
+
+    /// The status of the answer.
+    async fn get(&mut self, headers: &[(&str, &str)]) -> u16 {
+        match self {
+            Self::H1(client) => {
+                let headers: String = headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
+
+                client.request("GET", "/", &headers, b"").await.status
+            }
+            Self::H2(client) => client.get_with_headers("/", headers).await.status,
+        }
+    }
+}
+
+/// Wrong keys are counted against the client of the request: the peer of the connection or,
+/// behind Cloudflare, the address of its `CF-Connecting-IP`. A client which is blocked for them
+/// is answered `429` through the connection it has, whatever key it comes with - and through
+/// Cloudflare, which is never blocked itself, the other clients are served.
+#[tokio::test]
+async fn a_client_which_guesses_keys_is_not_served_for_a_while() {
+    crate::cloudflare::the_ipv6_loopback_is_cloudflare_in_tests();
+
+    let upstream = Upstream::start().await;
+    let keys = set_of_keys("guesses", &["right-key"]);
+    let host = guarded_host(&upstream, &keys);
+
+    for (peer, client, endpoint_type) in [
+        ("203.0.113.11:5555", None, ListenHttpEndpointType::Http1),
+        ("203.0.113.12:5555", None, ListenHttpEndpointType::Http2),
+        (
+            "[::1]:5555",
+            Some("203.0.113.13"),
+            ListenHttpEndpointType::Http1,
+        ),
+        (
+            "[::1]:5555",
+            Some("203.0.113.14"),
+            ListenHttpEndpointType::Http2,
+        ),
+    ] {
+        let name = format!("{peer} {client:?} {}", endpoint_type.as_str());
+        let (port, _) = start_endpoint_for(
+            Some(peer.parse().unwrap()),
+            endpoint_type,
+            &host,
+            &SettingsCompiled::default(),
+        )
+        .await;
+
+        let with_key = |client: Option<&'static str>, key: &'static str| -> Vec<_> {
+            client
+                .map(|client| ("cf-connecting-ip", client))
+                .into_iter()
+                .chain([("x-api-key", key)])
+                .collect()
+        };
+
+        let mut kept = KeptConnection::open(endpoint_type, port).await;
+        let right_key = with_key(client, "right-key");
+        assert_eq!(kept.get(&right_key).await, 200, "{name}");
+
+        for guess in ["1", "2", "3", "4", "5"] {
+            let (status, _) = request(endpoint_type, port, "/", &with_key(client, guess)).await;
+            assert_eq!(status, 401, "{name}");
+        }
+
+        assert_eq!(kept.get(&right_key).await, 429, "{name}");
+
+        if client.is_some() {
+            let of_another_client = with_key(Some("203.0.113.15"), "right-key");
+            let (status, _) = request(endpoint_type, port, "/", &of_another_client).await;
+            assert_eq!(status, 200, "{name}");
+        }
+    }
+}
+
+/// A request without a key guesses nothing - a client was not told of the key, or a page asks for
+/// its pictures: a handful of them blocks nobody.
+#[tokio::test]
+async fn a_client_without_a_key_is_refused_and_not_blocked() {
+    let upstream = Upstream::start().await;
+    let keys = set_of_keys("without", &["right-key"]);
+    let host = guarded_host(&upstream, &keys);
+
+    for (peer, endpoint_type) in [
+        ("203.0.113.16:5555", ListenHttpEndpointType::Http1),
+        ("203.0.113.17:5555", ListenHttpEndpointType::Http2),
+    ] {
+        let (port, _) = start_endpoint_for(
+            Some(peer.parse().unwrap()),
+            endpoint_type,
+            &host,
+            &SettingsCompiled::default(),
+        )
+        .await;
+
+        for _ in 0..10 {
+            let (status, _) = request(endpoint_type, port, "/", &[]).await;
+            assert_eq!(status, 401);
+        }
+
+        let (status, _) = request(endpoint_type, port, "/", &[("x-api-key", "right-key")]).await;
+        assert_eq!(status, 200);
     }
 }

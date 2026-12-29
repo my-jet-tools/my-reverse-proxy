@@ -17,8 +17,10 @@
 //!       | encrypted_call http://127.0.0.1:8000 /api/private-keys/v1/set ~/.network-key
 //!
 //! The body goes encrypted with the key (my-http-utils' EncryptedBody: the sender's clock, then
-//! the JSON - fl-url's `encrypted`). An encrypted answer is opened with the same key. Exits with 0
-//! on a 2xx answer, 1 on any other or on a failure, and 2 on a wrong command line.
+//! the JSON - fl-url's `encrypted`). In a call of the proxy the JSON goes after a line which names
+//! the route, `POST /api/private-keys/v1/set`: the proxy refuses a body made for another route.
+//! An encrypted answer is opened with the same key. Exits with 0 on a 2xx answer, 1 on any other
+//! or on a failure, and 2 on a wrong command line.
 
 use std::io::Read;
 
@@ -26,6 +28,19 @@ use my_http_server::{HttpBodyEncryptionKey, AES128GCM_CONTENT_ENCODING};
 use my_http_utils::body::HttpRequestBody;
 
 const USAGE: &str = "Usage: encrypted_call <control port> <route> <key file> [<body file>]";
+
+/// What the routes of the encrypted API of the proxy start with: only a call of these names its
+/// route. Other services which take the same encryption, and are called with this tool too, do not
+/// know of the line.
+const ROUTES_OF_THE_PROXY: [&str; 7] = [
+    "/api/gateway-authorized-keys/",
+    "/api/gateway-connections/",
+    "/api/gateway-server/",
+    "/api/mcp/v1/admin-mode",
+    "/api/network-keys/",
+    "/api/private-keys/",
+    "/api/secure-settings/",
+];
 
 #[tokio::main]
 async fn main() {
@@ -85,15 +100,18 @@ async fn call(
     };
 
     let mut url = flurl::FlUrl::new(control_port.trim_end_matches('/'));
+    let mut path = String::new();
 
     for segment in route.split('/').filter(|segment| !segment.is_empty()) {
         url = url.append_path_segment(segment);
+        path.push('/');
+        path.push_str(segment);
     }
 
     let mut response = url
         .encrypted(&key)
         .post(HttpRequestBody::from_raw_data(
-            body,
+            name_the_route(&path, body),
             Some("application/json"),
         ))
         .await
@@ -126,6 +144,23 @@ async fn call(
     };
 
     Ok((status, String::from_utf8_lossy(&answer).into_owned()))
+}
+
+fn is_route_of_the_proxy(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    ROUTES_OF_THE_PROXY
+        .iter()
+        .any(|route| path.starts_with(route))
+}
+
+/// The body to encrypt for a call of `path`: after the line which names it, when it is a route of
+/// the proxy. An empty body stays empty: nothing of it is encrypted, and it is refused for that.
+fn name_the_route(path: &str, body: Vec<u8>) -> Vec<u8> {
+    if body.is_empty() || !is_route_of_the_proxy(path) {
+        return body;
+    }
+
+    [format!("POST {path}\n").as_bytes(), &body].concat()
 }
 
 #[cfg(test)]
@@ -190,8 +225,56 @@ mod tests {
         (port, kept)
     }
 
-    /// The call goes encrypted - the clock of the sender, then the JSON - and the answer is opened
-    /// with the same key.
+    #[test]
+    fn only_a_call_of_the_proxy_names_its_route() {
+        assert_eq!(
+            name_the_route("/api/private-keys/v1/list", b"{}".to_vec()),
+            b"POST /api/private-keys/v1/list\n{}"
+        );
+
+        // Another service with the same encryption.
+        assert_eq!(
+            name_the_route("/api/set-network-key", b"{}".to_vec()),
+            b"{}"
+        );
+
+        assert!(name_the_route("/api/secure-settings/v1/set", Vec::new()).is_empty());
+    }
+
+    /// A route of the encrypted API which is not in the list would be called without its name.
+    #[test]
+    fn every_encrypted_route_of_the_proxy_is_known() {
+        let controllers =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http_server/controllers");
+        let mut found = 0;
+
+        for folder in std::fs::read_dir(controllers).unwrap() {
+            let folder = folder.unwrap().path();
+            if !folder.is_dir() {
+                continue;
+            }
+
+            for file in std::fs::read_dir(folder).unwrap() {
+                // Not a folder of models.
+                let Ok(text) = std::fs::read_to_string(file.unwrap().path()) else {
+                    continue;
+                };
+                if !text.contains("EncryptedCall::open") {
+                    continue;
+                }
+
+                let route = text.split("route: \"").nth(1).unwrap();
+                let route = route.split('"').next().unwrap();
+                assert!(is_route_of_the_proxy(route), "{route}");
+                found += 1;
+            }
+        }
+
+        assert!(found > 20, "{found}");
+    }
+
+    /// The call goes encrypted - the clock of the sender, the line with the route, then the JSON -
+    /// and the answer is opened with the same key.
     #[tokio::test]
     async fn a_call_goes_encrypted_and_its_answer_is_opened() {
         let key_bytes = [0x5au8; 32];
@@ -236,6 +319,9 @@ mod tests {
         assert!(head.contains("content-encoding: aes128gcm"), "{head}");
 
         let opened = EncryptedBody::decrypt(&body, &key).unwrap();
-        assert_eq!(opened.body, br#"{"id": "london"}"#);
+        assert_eq!(
+            opened.body,
+            b"POST /api/private-keys/v1/delete\n{\"id\": \"london\"}"
+        );
     }
 }

@@ -104,7 +104,8 @@ pub async fn get_ssh_session(
     };
      */
 
-    let session = my_ssh::SSH_SESSIONS_POOL
+    let session = crate::app::APP_CTX
+        .ssh_sessions_pool
         .get_or_create(&ssh_credentials)
         .await;
 

@@ -120,6 +120,10 @@ fn is_h2_websocket_connect(parts: &Parts) -> bool {
     protocol.as_ref().eq_ignore_ascii_case(b"websocket")
 }
 
+fn is_h1_websocket_handshake(parts: &Parts) -> bool {
+    crate::h1_utils::hyper_request_opens_websocket(&parts.method, &parts.headers)
+}
+
 /// An MCP location publishes one upstream MCP server under one listen path, and
 /// the whole protocol lives on that single URL — the client's path only selects
 /// the location, it carries nothing the upstream can use. So every request is
@@ -174,8 +178,8 @@ fn apply_upstream_path(uri: &mut Uri, upstream_path: &str, location_id: &str) {
         Ok(path_and_query) => path_and_query,
         Err(err) => {
             println!(
-                "Location [{}]: upstream path '{}' is not a valid path: {:?}",
-                location_id, upstream_path, err
+                "Location [{location_id}]: the path of the upstream for '{}' is not a valid one: {err:?}",
+                uri.path()
             );
             return;
         }
@@ -188,8 +192,8 @@ fn apply_upstream_path(uri: &mut Uri, upstream_path: &str, location_id: &str) {
         Ok(rewritten) => *uri = rewritten,
         Err(err) => {
             println!(
-                "Location [{}]: can not apply upstream path '{}' to uri '{}': {:?}",
-                location_id, upstream_path, uri, err
+                "Location [{location_id}]: can not apply the path of the upstream to '{}': {err:?}",
+                uri.path()
             );
         }
     }
@@ -240,8 +244,7 @@ impl HttpRequestBuilder {
         // Where a side - the endpoint or the location - has keys, only what can be decrypted and
         // encrypted is passed on: a websocket's frames are neither.
         if self.sides(location).has_keys()
-            && (is_h2_websocket_connect(&self.parts)
-                || self.parts.headers.contains_key("sec-websocket-key"))
+            && (is_h2_websocket_connect(&self.parts) || is_h1_websocket_handshake(&self.parts))
         {
             return Err(ProxyPassError::EncryptedLocation(
                 crate::encrypted_location::EncryptedLocationRefusal::websocket_refused(),
@@ -316,7 +319,7 @@ impl HttpRequestBuilder {
         // A handshake is never streamed (see build_request), so it is always the
         // buffered body that gets replayed into the upgrade.
         if let BuiltBody::Buffered(buffered) = &body {
-            if parts.headers.get("sec-websocket-key").is_some() {
+            if is_h1_websocket_handshake(&parts) {
                 if crate::app::APP_CTX
                     .debug_flags
                     .is_location_debug(location.config.id)
@@ -420,7 +423,7 @@ impl HttpRequestBuilder {
                 ip.clone(),
                 format!(
                     "[{}]. h2->h2 ext-CONNECT WS handshake to upstream: {:?}",
-                    request.uri(),
+                    crate::types::LoggedUri(request.uri()),
                     crate::types::HeaderList::new(request.headers(), &[])
                 ),
             );
@@ -462,23 +465,9 @@ impl HttpRequestBuilder {
             .remove::<hyper::upgrade::OnUpgrade>()
             .ok_or(ProxyPassError::NoWebSocketUpgrade)?;
 
-        let path_and_query = if let Some(path_and_query) = self.parts.uri.path_and_query() {
-            path_and_query.as_str()
-        } else {
-            "/"
-        };
+        let uri = crate::types::origin_form_of(&self.parts.uri);
 
-        let uri: Uri = path_and_query.parse().unwrap();
-
-        let host_header = if let Some(host) = self.parts.uri.host() {
-            if let Some(port) = self.parts.uri.port() {
-                format!("{}:{}", host, port)
-            } else {
-                host.to_string()
-            }
-        } else if let Some(host) = self.parts.headers.get("host") {
-            host.to_str().unwrap().to_string()
-        } else {
+        let Some(host_header) = host_header_of(&self.parts) else {
             return Err(ProxyPassError::NoWebSocketUpgrade);
         };
 
@@ -531,7 +520,7 @@ impl HttpRequestBuilder {
                 ip.clone(),
                 format!(
                     "[{}]. h2->h1 WS handshake to upstream: {:?}",
-                    request.uri(),
+                    crate::types::LoggedUri(request.uri()),
                     crate::types::HeaderList::new(request.headers(), &[])
                 ),
             );
@@ -577,24 +566,10 @@ impl HttpRequestBuilder {
         )
         .await?;
 
-        let path_and_query = if let Some(path_and_query) = self.parts.uri.path_and_query() {
-            path_and_query.as_str()
-        } else {
-            "/"
-        };
-
-        let mut uri: Uri = path_and_query.parse().unwrap();
+        let mut uri = crate::types::origin_form_of(&self.parts.uri);
         rewrite_mcp_path(&mut uri, location);
 
-        let host_header = if let Some(host) = self.parts.headers.get("host") {
-            host.to_str().unwrap().to_string()
-        } else if let Some(host) = self.parts.uri.host() {
-            if let Some(port) = self.parts.uri.port() {
-                format!("{}:{}", host, port)
-            } else {
-                host.to_string()
-            }
-        } else {
+        let Some(host_header) = host_header_of(&self.parts) else {
             return Err(ProxyPassError::NoHostHeader);
         };
 
@@ -627,7 +602,7 @@ impl HttpRequestBuilder {
                 ip.clone(),
                 format!(
                     "[{}]. After Conversion Request: {:?}. ",
-                    request.uri(),
+                    crate::types::LoggedUri(request.uri()),
                     crate::types::HeaderList::new(request.headers(), &[])
                 ),
             );
@@ -735,7 +710,7 @@ impl HttpRequestBuilder {
         let stream_the_body = location.content_source.can_stream_request_body()
             && !compress
             && self.sides(location).pass_as_they_are()
-            && parts.headers.get("sec-websocket-key").is_none()
+            && !is_h1_websocket_handshake(&parts)
             && content_size != Some(0)
             && !hyper::body::Body::is_end_stream(&self.body);
 
@@ -759,7 +734,7 @@ impl HttpRequestBuilder {
                     ip.clone(),
                     format!(
                         "[{}]. Streaming request body upstream, announced size: {:?}. Headers: {:?}",
-                        parts.uri,
+                        crate::types::LoggedUri(&parts.uri),
                         content_size,
                         // What goes upstream: the headers of `request_with_header_only` are
                         // not among them any more.
@@ -847,7 +822,7 @@ impl HttpRequestBuilder {
                 ip.clone(),
                 format!(
                     "[{}]. After Conversion Request: {:?}.",
-                    parts.uri,
+                    crate::types::LoggedUri(&parts.uri),
                     crate::types::HeaderList::new(&parts.headers, &[])
                 ),
             );
@@ -863,6 +838,10 @@ impl HttpRequestBuilder {
         location: &ProxyPassLocation,
         identity: Option<&HttpProxyPassIdentity>,
     ) {
+        // What the request says of its connection goes before anything the proxy writes: its
+        // `Connection` names no header of the proxy.
+        take_away_connection_headers(&mut self.parts);
+
         // What the client sent to tell who it is goes first: a header the settings add under
         // such a name (`X-Real-IP: ${ENDPOINT_IP}`) is the proxy's own. So do the headers of
         // `request_with_header_only`, which are the proxy's alone.
@@ -871,6 +850,10 @@ impl HttpRequestBuilder {
             &mut self.parts,
             &proxy_pass.endpoint_info.request_with_header_only,
         );
+
+        if proxy_pass.endpoint_info.g_auth.is_some() {
+            take_away_google_sign_in(&mut self.parts);
+        }
 
         modify_headers(
             inner,
@@ -892,6 +875,21 @@ impl HttpRequestBuilder {
         apply_cf_ip_country(&mut self.parts, &self.client, &proxy_pass.endpoint_info);
         apply_forwarded_user(&mut self.parts, identity);
     }
+}
+
+/// The `Host` an http/1.1 upstream is told of an h2 request: the authority the endpoint was looked
+/// up by. A `Host` header with another name does not get here: such a request is refused.
+fn host_header_of(parts: &Parts) -> Option<HeaderValue> {
+    let Some(authority) = parts.uri.authority() else {
+        return parts.headers.get(HOST).cloned();
+    };
+
+    let host = match authority.port() {
+        Some(port) => format!("{}:{port}", authority.host()),
+        None => authority.host().to_string(),
+    };
+
+    HeaderValue::from_str(&host).ok()
 }
 
 /// `X-Forwarded-User` and `X-Forwarded-ClientCertId`: who the request is of, or nothing - never
@@ -932,6 +930,24 @@ fn apply_forwarded_user(parts: &mut Parts, identity: Option<&HttpProxyPassIdenti
     }
 }
 
+/// Takes away what the request says of the connection it came through (RFC 9110 §7.6.1), and an
+/// `Upgrade` which is not the one of a websocket - as `compile_head` of the h1 pipeline does.
+fn take_away_connection_headers(parts: &mut Parts) {
+    let opens_websocket = is_h1_websocket_handshake(parts);
+
+    crate::h1_utils::take_away_connection_headers(&mut parts.headers);
+    parts.headers.remove(UPGRADE);
+
+    if opens_websocket {
+        parts
+            .headers
+            .insert(UPGRADE, HeaderValue::from_static("websocket"));
+        parts
+            .headers
+            .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    }
+}
+
 /// Takes away every header the client sent which tells who it is and is not the proxy's to pass
 /// on - see [`crate::cloudflare::RequestClient::takes_away_header`].
 fn take_away_client_ip_headers(parts: &mut Parts, client: &crate::cloudflare::RequestClient) {
@@ -966,6 +982,30 @@ fn take_away_required_headers(
 
     for name in sent_by_the_client {
         parts.headers.remove(name);
+    }
+}
+
+/// Takes the Google sign-in out of the cookies of the client - see
+/// [`crate::google_auth::without_sign_in`]. The other cookies go on, in the headers they came in.
+fn take_away_google_sign_in(parts: &mut Parts) {
+    let hyper::header::Entry::Occupied(cookies) = parts.headers.entry(hyper::header::COOKIE) else {
+        return;
+    };
+
+    let (name, cookies) = cookies.remove_entry_mult();
+
+    let cookies: Vec<HeaderValue> = cookies
+        .filter_map(
+            |value| match crate::google_auth::without_sign_in(value.as_bytes()) {
+                None => Some(value),
+                Some(others) if others.is_empty() => None,
+                Some(others) => HeaderValue::from_bytes(&others).ok(),
+            },
+        )
+        .collect();
+
+    for value in cookies {
+        parts.headers.append(name.clone(), value);
     }
 }
 
@@ -1101,21 +1141,24 @@ fn modify_headers(
         if value.as_str().is_empty() {
             continue;
         }
-        parts.headers.insert(
-            HeaderName::from_bytes(header.as_bytes()).unwrap(),
-            value.as_str().parse().unwrap(),
-        );
+        let value = crate::h1_utils::header_value_of(value.as_str());
+
+        // Always one: settings with another do not load.
+        if let Ok(name) = HeaderName::from_bytes(header.as_bytes()) {
+            parts.headers.insert(name, value);
+        }
     }
 }
 
 impl HttpRequestReader for Parts {
+    /// An h2 client may send its cookies as several `Cookie` headers (RFC 9113 8.2.3), and
+    /// browsers do.
     fn get_cookie<'s>(&'s self, cookie_name: &str) -> Option<&'s str> {
-        let cookie_header = self.headers.get("cookie")?;
-
-        match cookie_header.to_str() {
-            Ok(str) => crate::utils::get_cookie(str, cookie_name),
-            Err(_) => None,
-        }
+        self.headers
+            .get_all(hyper::header::COOKIE)
+            .iter()
+            .filter_map(|cookies| std::str::from_utf8(cookies.as_bytes()).ok())
+            .find_map(|cookies| crate::utils::get_cookie(cookies, cookie_name))
     }
 
     fn get_path(&self) -> &str {
@@ -1132,8 +1175,14 @@ impl HttpRequestReader for Parts {
         path_and_query.query()
     }
 
+    /// With its port, as the client named it: an h2 request has it in `:authority`, an http/1.1 one
+    /// in `Host`.
     fn get_host(&self) -> Option<&str> {
-        self.uri.host()
+        let Some(authority) = self.uri.authority() else {
+            return self.headers.get(hyper::header::HOST)?.to_str().ok();
+        };
+
+        authority.as_str().rsplit('@').next()
     }
 }
 

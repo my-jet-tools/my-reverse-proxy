@@ -7,9 +7,20 @@ pub const CLAUDE_REDIRECT_URI: &str = "https://claude.ai/api/mcp/auth_callback";
 /// client on an RFC 8252 loopback redirect whose port changes every session, so
 /// loopback is matched with the port ignored — which that RFC requires for the
 /// IP-literal form and which Claude Code needs for `localhost` too.
+///
+/// It goes into the `Location` of the answer as it came, with the code after it: what no uri has -
+/// a line break, a space, anything but visible ASCII - is refused, and so is a fragment (RFC 6749,
+/// 3.1.2).
 pub fn is_allowed_redirect_uri(redirect_uri: &str) -> bool {
     if redirect_uri == CLAUDE_REDIRECT_URI {
         return true;
+    }
+
+    if !redirect_uri
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && byte != b'#')
+    {
+        return false;
     }
 
     is_loopback_redirect(redirect_uri)
@@ -77,5 +88,22 @@ mod tests {
         assert!(!is_allowed_redirect_uri("http://localhost@evil.example/x"));
         assert!(!is_allowed_redirect_uri("http://127.0.0.1:notaport/x"));
         assert!(!is_allowed_redirect_uri(""));
+    }
+
+    #[test]
+    fn refuses_what_no_uri_has() {
+        for end in [
+            "\r\nX-Another: header",
+            "\nx",
+            "\0",
+            "\t",
+            " x",
+            "\u{7f}",
+            "é",
+            "#x",
+        ] {
+            let redirect_uri = format!("http://localhost:3118/callback{end}");
+            assert!(!is_allowed_redirect_uri(&redirect_uri), "{end:?}");
+        }
     }
 }

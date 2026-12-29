@@ -1175,7 +1175,7 @@ fn serve(port: u16) {
 }
 
 /// The accept loop is started by a spawned task: the port may not be listening yet.
-async fn connect_to(port: u16) -> TcpStream {
+pub(super) async fn connect_to(port: u16) -> TcpStream {
     for _ in 0..100 {
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
             return stream;
@@ -1190,7 +1190,8 @@ async fn connect_to(port: u16) -> TcpStream {
 /// A finished TLS handshake with `localhost` as the server name and `alpn` as the one protocol
 /// offered.
 async fn tls_connect(port: u16, alpn: &[u8]) -> TlsStream<TcpStream> {
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = crate::ssl::client_config_builder(rustls::DEFAULT_VERSIONS)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_no_client_auth();
@@ -1213,7 +1214,8 @@ async fn tls_connect_with(
     port: u16,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> std::io::Result<TlsStream<TcpStream>> {
-    let mut config = rustls::ClientConfig::builder_with_protocol_versions(versions)
+    let mut config = crate::ssl::client_config_builder(versions)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_no_client_auth();

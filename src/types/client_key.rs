@@ -1,0 +1,67 @@
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
+/// A client, as the tables which count by address know it: its IPv4 address, or the /64 network
+/// of its IPv6 one - what one subscriber gets, and could otherwise walk through for a new count
+/// with every request.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum ClientKey {
+    V4([u8; 4]),
+    /// The /64 network.
+    V6([u8; 8]),
+}
+
+impl ClientKey {
+    pub fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Self::V4(ip.octets()),
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(ip) => Self::V4(ip.octets()),
+                None => {
+                    let octets = ip.octets();
+                    let mut network = [0u8; 8];
+                    network.copy_from_slice(&octets[..8]);
+                    Self::V6(network)
+                }
+            },
+        }
+    }
+}
+
+impl fmt::Display for ClientKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4(octets) => write!(f, "{}", Ipv4Addr::from(*octets)),
+            Self::V6(network) => {
+                let mut octets = [0u8; 16];
+                octets[..8].copy_from_slice(network);
+                write!(f, "{}/64", Ipv6Addr::from(octets))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(ip: &str) -> ClientKey {
+        ClientKey::of(ip.parse().unwrap())
+    }
+
+    #[test]
+    fn an_ipv6_client_is_its_64_network() {
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::ffff"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn an_ipv4_client_is_its_address_mapped_into_ipv6_too() {
+        assert_eq!(key("192.0.2.7"), key("::ffff:192.0.2.7"));
+        assert_ne!(key("192.0.2.7"), key("192.0.2.8"));
+        assert_eq!(key("::ffff:192.0.2.7").to_string(), "192.0.2.7");
+    }
+}

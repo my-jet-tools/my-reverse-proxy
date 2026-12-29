@@ -3,6 +3,7 @@ use serde::*;
 use super::ModifyHttpHeadersSettings;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointTemplateSettings {
     pub ssl_certificate: Option<String>,
     pub client_certificate_ca: Option<String>,

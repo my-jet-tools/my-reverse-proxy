@@ -12,7 +12,6 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
-use rand_core::{OsRng, RngCore};
 use rust_extensions::remote_endpoint::RemoteEndpointOwned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,7 +22,7 @@ use tokio::{
 use super::{
     client::{TcpGatewayClient, TcpGatewayClientParams},
     forwarded_connection::TcpGatewayProxyForwardStream,
-    server::{is_ip_allowed, GatewayServerKeys, TcpGatewayServer},
+    server::{is_ip_allowed, GatewayServerKeys, TcpGatewayServer, TcpGatewayServerParams},
     session::CompressionLevel,
     *,
 };
@@ -33,6 +32,11 @@ use crate::{
     tcp_utils::{copy_streams, ConnectionPumps, LoopBuffer},
     types::{HttpTimeouts, WhiteListedIpList},
 };
+
+mod certificates;
+mod full_access;
+mod server_identity;
+mod shutdown;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1227,12 +1231,7 @@ async fn a_server_does_not_start_on_a_taken_port() {
     let key = signing_key();
     let (_first, port) = start_server(&key, None).await;
 
-    let second = TcpGatewayServer::new(
-        format!("127.0.0.1:{port}"),
-        vec![key.verifying_key()],
-        None,
-        false,
-    );
+    let second = TcpGatewayServer::new(server_params(&key, port));
 
     let Err(err) = second else {
         panic!("a second server started on the port of the first");
@@ -3478,6 +3477,7 @@ async fn a_client_pings_as_soon_as_it_is_connected() {
     let outcome = handshake::perform_server_handshake(
         &mut stream,
         &[handshake::AuthorizedClientKey::unbound(key.verifying_key())],
+        None,
         peer.ip(),
     )
     .await
@@ -3696,15 +3696,13 @@ async fn a_key_the_secure_store_authorizes_is_let_in_without_a_restart() {
     secure.initialize(&path, &files_key, None).await.unwrap();
 
     let port = free_port().await;
-    let server = TcpGatewayServer::new(
-        format!("127.0.0.1:{port}"),
-        GatewayServerKeys::new(Vec::new(), secure.gateway_authorized_keys.clone()),
-        None,
-        false,
-    )
+    let key = signing_key();
+    let server = TcpGatewayServer::new(TcpGatewayServerParams {
+        authorized_keys: GatewayServerKeys::new(Vec::new(), secure.gateway_authorized_keys.clone()),
+        ..server_params(&key, port)
+    })
     .unwrap();
 
-    let key = signing_key();
     let _client = start_client("from-store", &key, port, false);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(server.get_gateway_connection("from-store").is_none());
@@ -4300,15 +4298,24 @@ async fn start_server(key: &SigningKey, allowed_ip: Option<&[&str]>) -> (TcpGate
     });
 
     // It listens once it is constructed: a client may connect at once.
-    let server = TcpGatewayServer::new(
-        format!("127.0.0.1:{port}"),
-        vec![key.verifying_key()],
+    let server = TcpGatewayServer::new(TcpGatewayServerParams {
         allowed_ip,
-        false,
-    )
+        ..server_params(key, port)
+    })
     .expect("the gateway server starts");
 
     (server, port)
+}
+
+/// A server at `port` which lets in whoever signs with `key`.
+fn server_params(key: &SigningKey, port: u16) -> TcpGatewayServerParams {
+    TcpGatewayServerParams {
+        listen: format!("127.0.0.1:{port}"),
+        authorized_keys: vec![key.verifying_key()].into(),
+        signing_key: None,
+        allowed_ip: None,
+        debug: false,
+    }
 }
 
 /// The first level of the table - LZ4 - or no compression.
@@ -4327,15 +4334,24 @@ fn start_client_at(
     compression: CompressionLevel,
 ) -> TcpGatewayClient {
     TcpGatewayClient::new(TcpGatewayClientParams {
+        compression,
+        ..client_params(name, key, port)
+    })
+}
+
+/// A client of the gateway server at `port`, with no compression.
+fn client_params(name: &str, key: &SigningKey, port: u16) -> TcpGatewayClientParams {
+    TcpGatewayClientParams {
         id: name.to_string(),
         remote_endpoint: format!("127.0.0.1:{port}"),
         signing_key: key.clone().into(),
-        compression,
+        server_public_key: None,
+        compression: CompressionLevel::OFF,
         allow_incoming_forward_connections: true,
         connect_timeout: CONNECT_TIMEOUT,
         debug: false,
         sync_ssl_certificates: Vec::new(),
-    })
+    }
 }
 
 /// A gateway client driven by hand: the frames it sends and the frames it gets, one by one.
@@ -4350,11 +4366,11 @@ impl RawClient {
     /// Connected and past the handshake, registered on `server` as `name`.
     async fn connect(server: &TcpGatewayServer, port: u16, key: &SigningKey, name: &str) -> Self {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let session_keys =
-            handshake::perform_client_handshake(&mut stream, key, name, CompressionLevel::OFF)
+        let outcome =
+            handshake::perform_client_handshake(&mut stream, key, name, CompressionLevel::OFF, None)
                 .await
                 .unwrap();
-        let (sealer, opener) = session_keys.into_client_ends();
+        let (sealer, opener) = outcome.session_keys.into_client_ends();
         wait_until(|| server.get_gateway_connection(name).is_some()).await;
 
         Self {
@@ -4406,7 +4422,7 @@ impl RawClient {
 
 fn signing_key() -> SigningKey {
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    getrandom::fill(&mut seed).unwrap();
     SigningKey::from_bytes(&seed)
 }
 
@@ -5616,7 +5632,7 @@ async fn a_file_of_a_folder_behind_the_gateway_is_served_by_either_end() {
             .unwrap();
         assert_eq!(file.status_code, 200);
         assert_eq!(file.content_type.unwrap().as_str(), "text/css; charset=utf-8");
-        assert_eq!(file.body, b"body {}");
+        assert_eq!(file.body.read_whole().await, b"body {}");
 
         // The default file is the answer to the root.
         let file = get_file_from_gateway_connection(&side, folder, Some("index.html"), &root)
@@ -5624,7 +5640,7 @@ async fn a_file_of_a_folder_behind_the_gateway_is_served_by_either_end() {
             .unwrap();
         assert_eq!(file.status_code, 200);
         assert_eq!(file.content_type.unwrap().as_str(), "text/html; charset=utf-8");
-        assert_eq!(file.body, b"<h1>index</h1>");
+        assert_eq!(file.body.read_whole().await, b"<h1>index</h1>");
 
         // Without one the root is no file: it is not asked for.
         let file = get_file_from_gateway_connection(&side, folder, None, &root)

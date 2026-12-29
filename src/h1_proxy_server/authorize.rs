@@ -1,5 +1,5 @@
 use crate::{
-    configurations::*, google_auth::GoogleAuthError, h1_utils::*,
+    configurations::*, google_auth::SignInOutcome, h1_utils::*,
     http_proxy_pass::HttpProxyPassIdentity, network_stream::*,
 };
 
@@ -59,10 +59,10 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
         if location.api_keys_auth.is_some() {
             let values = find_api_key_values(http_headers, self.loop_buffer.get_data());
 
-            if !location.api_keys_auth_accepts(values.into_iter().flatten()) {
-                crate::api_keys::register_rejection(
-                    http_connection_info.connection_ip.get_ip_addr(),
-                );
+            if !location.api_keys_auth_accepts(
+                values.into_iter().flatten(),
+                &http_connection_info.connection_ip,
+            ) {
                 return Err(ProxyServerError::NotAuthorized);
             }
         }
@@ -74,53 +74,23 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
                         http_headers,
                         payload: self.loop_buffer.get_data(),
                     };
-                    let result = crate::google_auth::handle_google_auth(
+
+                    let outcome = crate::google_auth::handle_google_auth(
                         &headers_reader,
                         google_auth_settings,
-                        endpoint_info.debug,
+                        endpoint_info,
                     )
                     .await;
 
-                    match result {
-                        Ok(ok_result) => match ok_result {
-                            crate::google_auth::GoogleAuthOkResult::Passed(email) => {
-                                return Ok(Some(HttpProxyPassIdentity::GoogleUser(email)));
-                            }
-                            crate::google_auth::GoogleAuthOkResult::SetToken(email) => {
-                                let body = crate::google_auth::generate_authenticated_user(
-                                    &headers_reader,
-                                    email.as_str(),
-                                );
-                                let token = crate::google_auth::token::generate(email.as_str());
-                                let cookie_value = format!(
-                                    "{}={}; SameSite=None; Secure;",
-                                    crate::consts::AUTHORIZED_COOKIE_NAME,
-                                    token
-                                );
-                                return Err(ProxyServerError::HttpResponse(
-                                    Http1ResponseBuilder::new_as_html()
-                                        .add_header("Set-Cookie", cookie_value.as_str())
-                                        .build_with_body(body.as_bytes()),
-                                ));
-                            }
-                            crate::google_auth::GoogleAuthOkResult::ShowLoginPage(
-                                google_auth_credentials,
-                            ) => {
-                                let body = crate::google_auth::generate_login_page(
-                                    &headers_reader,
-                                    &google_auth_credentials,
-                                );
-                                return Err(ProxyServerError::HttpResponse(
-                                    Http1ResponseBuilder::new_as_html()
-                                        .build_with_body(body.as_bytes()),
-                                ));
-                            }
-                        },
-                        Err(err) => {
-                            let err = from_google_auth_error(err, &headers_reader);
-                            return Err(err);
+                    return match outcome {
+                        SignInOutcome::SignedIn(email) => {
+                            Ok(Some(HttpProxyPassIdentity::GoogleUser(email)))
                         }
-                    }
+                        SignInOutcome::NotAllowed => Err(ProxyServerError::NotAuthorized),
+                        SignInOutcome::Page(page) => {
+                            Err(ProxyServerError::HttpResponse(page.h1_response()))
+                        }
+                    };
                 }
                 AuthorizationRequired::ClientCertificate => {
                     return Ok(cert_identity);
@@ -129,44 +99,5 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
         }
 
         Ok(cert_identity)
-    }
-}
-
-fn from_google_auth_error(
-    value: GoogleAuthError,
-    headers_reader: &impl crate::types::HttpRequestReader,
-) -> ProxyServerError {
-    match value {
-        crate::google_auth::GoogleAuthError::ShowLogoutPage => {
-            let body = crate::google_auth::generate_logout_page(
-                headers_reader,
-                "You have successfully logged out!",
-            );
-            ProxyServerError::HttpResponse(
-                Http1ResponseBuilder::new_as_html().build_with_body(body.as_bytes()),
-            )
-        }
-        crate::google_auth::GoogleAuthError::EmailDomainIsNotAuthorized => {
-            ProxyServerError::NotAuthorized
-        }
-        crate::google_auth::GoogleAuthError::ShowEmailDomainIsNotAuthorizedPage => {
-            let body = crate::google_auth::generate_logout_page(
-                headers_reader,
-                "Unauthorized email domain",
-            );
-            ProxyServerError::HttpResponse(
-                Http1ResponseBuilder::new_as_html().build_with_body(body.as_bytes()),
-            )
-        }
-        crate::google_auth::GoogleAuthError::ShowUserAuthenticatedPage(email) => {
-            let body =
-                crate::google_auth::generate_authenticated_user(headers_reader, email.as_str());
-            ProxyServerError::HttpResponse(
-                Http1ResponseBuilder::new_as_html().build_with_body(body.as_bytes()),
-            )
-        }
-        crate::google_auth::GoogleAuthError::ShowError(err) => ProxyServerError::HttpResponse(
-            Http1ResponseBuilder::new_as_html().build_with_body(err.as_bytes()),
-        ),
     }
 }

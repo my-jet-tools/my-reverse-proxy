@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use my_http_server::WebContentType;
-use my_ssh::{SshCredentials, SshSessionError};
+use my_ssh::SshCredentials;
 
 use crate::http_proxy_pass::ProxyPassError;
 
@@ -39,22 +39,18 @@ impl PathOverSshContentSource {
             return Ok(RequestExecutorResult::not_found());
         };
 
-        // The session, the opening of the file and the reading of it get `execute_timeout`
-        // each. my-ssh limits the last two itself. The session it waits for without a limit -
-        // a host which takes the connection and then says nothing is waited for for good - so
-        // it is the limit of the whole fetch which ends that wait: a request is answered, and
-        // the connection of its client let go, whatever the host does.
-        let fetch_timeout = 3 * self.execute_timeout;
-
-        let result = tokio::time::timeout(fetch_timeout, self.fetch(&file_path))
-            .await
-            .unwrap_or(Err(SshSessionError::Timeout));
+        let result = crate::scripts::ssh::open_remote_regular_file(
+            &self.ssh_credentials,
+            &file_path,
+            self.execute_timeout,
+        )
+        .await;
 
         match result {
-            Ok(Some(content)) => Ok(RequestExecutorResult {
+            Ok(Some(body)) => Ok(RequestExecutorResult {
                 status_code: 200,
                 content_type: WebContentType::detect_by_extension(&file_path),
-                body: content,
+                body,
             }),
             // A directory, or anything else which is there and is not a file: what a local
             // folder answers 404 to.
@@ -79,22 +75,6 @@ impl PathOverSshContentSource {
         }
     }
 
-    /// `None`: the path is there and is not a file.
-    async fn fetch(&self, file_path: &str) -> Result<Option<Vec<u8>>, SshSessionError> {
-        // Taken from the pool for every request: the pool replaces a session which died, and
-        // one held here would stay dead.
-        let ssh_session = crate::scripts::ssh::get_ssh_session(&self.ssh_credentials)
-            .await
-            .map_err(SshSessionError::Other)?;
-
-        crate::scripts::ssh::download_remote_regular_file(
-            &ssh_session,
-            file_path,
-            self.execute_timeout,
-        )
-        .await
-    }
-
     fn remote_file_path(&self, path: &FileRequestPath<'_>) -> Option<String> {
         path.in_folder(&self.files_path, self.default_file.as_deref())
     }
@@ -102,6 +82,8 @@ impl PathOverSshContentSource {
 
 #[cfg(test)]
 mod tests {
+    use my_ssh::SshSessionError;
+
     use super::*;
 
     fn source(files_path: &str, default_file: Option<&str>) -> PathOverSshContentSource {
@@ -183,10 +165,8 @@ mod tests {
             let source = &source;
             async move {
                 let path = FileRequestPath::parse(&path).unwrap();
-                source
-                    .get_file(&path)
-                    .await
-                    .map(|file| (file.status_code, file.body))
+                let file = source.get_file(&path).await?;
+                Ok::<_, ProxyPassError>((file.status_code, file.body.read_whole().await))
             }
         };
 
@@ -243,13 +223,15 @@ mod tests {
             }
         });
 
+        let ssh_credentials = Arc::new(SshCredentials::UserNameAndPassword {
+            ssh_remote_host: "127.0.0.1".to_string(),
+            ssh_remote_port: port,
+            ssh_user_name: "user".to_string(),
+            password: "password".to_string(),
+        });
+
         let source = PathOverSshContentSource::new(
-            Arc::new(SshCredentials::UserNameAndPassword {
-                ssh_remote_host: "127.0.0.1".to_string(),
-                ssh_remote_port: port,
-                ssh_user_name: "user".to_string(),
-                password: "password".to_string(),
-            }),
+            ssh_credentials.clone(),
             "~/web_content".to_string(),
             Some("index.html".to_string()),
             EXECUTE_TIMEOUT,
@@ -271,6 +253,11 @@ mod tests {
             result.map(|file| file.status_code)
         );
         assert!(asked.elapsed() >= 3 * EXECUTE_TIMEOUT);
+
+        // The next request does not wait for the same session.
+        assert!(!crate::app::APP_CTX
+            .ssh_sessions_pool
+            .is_kept(&ssh_credentials));
 
         silent_host.abort();
     }

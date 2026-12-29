@@ -17,7 +17,7 @@ use crate::h1_utils::HttpContentLength;
 use crate::network_stream::*;
 use crate::types::{BufferedBodyShare, BUFFERED_REQUEST_BODIES};
 
-use super::super::{H1Reader, H1Writer};
+use super::super::{AnswerFraming, H1Reader, H1Writer};
 use super::{Dechunker, ResponseEvent};
 
 /// What an h1 client which sent `Expect: 100-continue` waits for before it sends the body: the
@@ -50,7 +50,8 @@ pub(super) struct WholeBodySink {
 }
 
 impl WholeBodySink {
-    fn new(
+    /// `held`: among the bodies held together, for one which may be large.
+    pub(super) fn new(
         content_length: HttpContentLength,
         max_body: usize,
         held: Option<(BufferedBodyShare, usize)>,
@@ -85,7 +86,12 @@ impl WholeBodySink {
     }
 
     /// An answer: held for the moment it is encrypted.
-    pub(super) fn for_answer(content_length: HttpContentLength, max_body: usize) -> Self {
+    pub(super) fn for_answer(framing: AnswerFraming, max_body: usize) -> Self {
+        let content_length = match framing {
+            AnswerFraming::Framed(content_length) => content_length,
+            AnswerFraming::NoBody | AnswerFraming::UntilClose => HttpContentLength::None,
+        };
+
         Self::new(content_length, max_body, None)
     }
 
@@ -328,22 +334,16 @@ pub(super) fn expects_continue(head: &[u8]) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
 }
 
-/// Whether the answer whose compiled head is `head` - its body framed as `content_length` - has to
-/// be taken whole, for `plan` to decrypt or encrypt it.
+/// Whether the answer whose compiled head is `head` - its body framed as `framing` - has to be taken
+/// whole, for `plan` to decrypt or encrypt it.
 pub(super) fn answer_is_taken_whole(
     plan: &AnswerPlan,
     head: &[u8],
-    content_length: HttpContentLength,
+    framing: AnswerFraming,
 ) -> bool {
-    let has_body = match content_length {
-        HttpContentLength::None | HttpContentLength::Known(0) => false,
-        HttpContentLength::Known(_) | HttpContentLength::Chunked => true,
-    } && encrypted_location::h1_status_of(head)
-        .is_some_and(|status| encrypted_location::answer_has_body(false, status));
-
     plan.takes_answer_whole(
         encrypted_location::h1_header_values(head, "content-encoding").as_deref(),
-        has_body,
+        framing.has_body(),
     )
 }
 
@@ -351,24 +351,30 @@ pub(super) fn answer_is_taken_whole(
 mod tests {
     use super::*;
 
+    const FIVE_BYTES: AnswerFraming = AnswerFraming::Framed(HttpContentLength::Known(5));
+    const TEN_BYTES: AnswerFraming = AnswerFraming::Framed(HttpContentLength::Known(10));
+    const CHUNKED: AnswerFraming = AnswerFraming::Framed(HttpContentLength::Chunked);
+
     async fn write(sink: &mut WholeBodySink, payload: &[u8]) -> Result<(), NetworkError> {
         sink.write_http_payload(0, payload, Duration::from_secs(1))
             .await
     }
 
     #[tokio::test]
-    async fn a_known_length_body_is_taken_as_it_comes() {
-        let mut sink = WholeBodySink::for_answer(HttpContentLength::Known(10), 64);
+    async fn a_body_which_is_not_chunked_is_taken_as_it_comes() {
+        for framing in [TEN_BYTES, AnswerFraming::UntilClose] {
+            let mut sink = WholeBodySink::for_answer(framing, 64);
 
-        write(&mut sink, b"01234").await.unwrap();
-        write(&mut sink, b"56789").await.unwrap();
+            write(&mut sink, b"01234").await.unwrap();
+            write(&mut sink, b"56789").await.unwrap();
 
-        assert_eq!(sink.into_body().unwrap(), b"0123456789");
+            assert_eq!(sink.into_body().unwrap(), b"0123456789", "{framing:?}");
+        }
     }
 
     #[tokio::test]
     async fn a_chunked_body_is_taken_without_its_framing() {
-        let mut sink = WholeBodySink::for_answer(HttpContentLength::Chunked, 64);
+        let mut sink = WholeBodySink::for_answer(CHUNKED, 64);
 
         write(&mut sink, b"5\r\nhel").await.unwrap();
         write(&mut sink, b"lo\r\n6\r\n world\r\n0\r").await.unwrap();
@@ -379,20 +385,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_chunked_body_without_its_last_chunk_is_broken() {
-        let mut sink = WholeBodySink::for_answer(HttpContentLength::Chunked, 64);
+        let mut sink = WholeBodySink::for_answer(CHUNKED, 64);
 
         write(&mut sink, b"5\r\nhello\r\n").await.unwrap();
 
         assert_eq!(sink.into_body(), Err(WholeBodyRefusal::BadFraming));
 
-        let mut sink = WholeBodySink::for_answer(HttpContentLength::Chunked, 64);
+        let mut sink = WholeBodySink::for_answer(CHUNKED, 64);
         assert!(write(&mut sink, b"zz\r\n").await.is_err());
         assert_eq!(sink.refusal(), Some(WholeBodyRefusal::BadFraming));
     }
 
     #[tokio::test]
     async fn a_body_over_the_limit_stops_the_transfer() {
-        let mut sink = WholeBodySink::for_answer(HttpContentLength::Known(10), 8);
+        let mut sink = WholeBodySink::for_answer(TEN_BYTES, 8);
 
         write(&mut sink, b"0123").await.unwrap();
         assert!(write(&mut sink, b"45678").await.is_err());
@@ -420,7 +426,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_taken_whole_when_it_has_a_body_to_change() {
-        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let ok = b"HTTP/1.1 200 OK\r\n\r\n";
         let encrypted = b"HTTP/1.1 200 OK\r\nContent-Encoding: aes128gcm\r\n\r\n";
 
         let for_the_client = AnswerPlan {
@@ -432,49 +438,37 @@ mod tests {
             client_key: None,
         };
 
-        assert!(answer_is_taken_whole(
-            &for_the_client,
-            ok,
-            HttpContentLength::Known(5)
-        ));
-        assert!(answer_is_taken_whole(
-            &for_the_client,
-            ok,
-            HttpContentLength::Chunked
-        ));
-        assert!(!answer_is_taken_whole(
-            &for_the_client,
-            ok,
-            HttpContentLength::Known(0)
-        ));
-        assert!(!answer_is_taken_whole(
-            &for_the_client,
-            ok,
-            HttpContentLength::None
-        ));
-        assert!(!answer_is_taken_whole(
-            &for_the_client,
-            b"HTTP/1.1 304 Not Modified\r\n\r\n",
-            HttpContentLength::Known(5)
-        ));
+        for framing in [FIVE_BYTES, CHUNKED, AnswerFraming::UntilClose] {
+            assert!(
+                answer_is_taken_whole(&for_the_client, ok, framing),
+                "{framing:?}"
+            );
+        }
+
+        for framing in [
+            AnswerFraming::Framed(HttpContentLength::Known(0)),
+            AnswerFraming::NoBody,
+        ] {
+            assert!(
+                !answer_is_taken_whole(&for_the_client, ok, framing),
+                "{framing:?}"
+            );
+        }
+
         // Encrypted by the upstream itself: not encrypted again.
         assert!(!answer_is_taken_whole(
             &for_the_client,
             encrypted,
-            HttpContentLength::Known(5)
+            FIVE_BYTES
         ));
 
         // The upstream side opens an encrypted answer, and leaves a plain one as it is.
         assert!(answer_is_taken_whole(
             &from_the_upstream,
             encrypted,
-            HttpContentLength::Known(5)
+            FIVE_BYTES
         ));
-        assert!(!answer_is_taken_whole(
-            &from_the_upstream,
-            ok,
-            HttpContentLength::Known(5)
-        ));
+        assert!(!answer_is_taken_whole(&from_the_upstream, ok, FIVE_BYTES));
     }
 
     #[test]

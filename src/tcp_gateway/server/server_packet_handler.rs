@@ -142,6 +142,7 @@ fn spawn_reply_sync_ssl_certificates(
         }
 
         let gateway_name = gateway_connection.get_gateway_id();
+        let settings = crate::app::APP_CTX.applied_settings.load_full();
 
         let mut sent_certs = 0usize;
         let mut sent_not_found = 0usize;
@@ -149,13 +150,11 @@ fn spawn_reply_sync_ssl_certificates(
             let holder = if cert_id.as_str() == crate::self_signed_cert::SELF_SIGNED_CERT_NAME {
                 None
             } else {
-                crate::app::APP_CTX
-                    .ssl_certificates_cache
-                    .read(|c| {
-                        c.ssl_certs
-                            .get(crate::configurations::SslCertificateIdRef::new(cert_id))
-                    })
-                    .await
+                crate::scripts::get_or_load_ssl_certificate(
+                    settings.as_deref(),
+                    crate::configurations::SslCertificateIdRef::new(cert_id),
+                )
+                .await
             };
 
             let pkt = match &holder {

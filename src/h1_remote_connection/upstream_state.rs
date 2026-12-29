@@ -47,11 +47,14 @@ fn remote_host_key(protocol: &str, model: &ProxyPassToModel) -> String {
     match &model.remote_host {
         // The server name is a part of the key: a connection opened for one name is not
         // handed to a location which asks the same address for another.
+        // Neither is a connection of a location of the settings handed to a request which names
+        // that upstream itself: it may be one to the control port.
         MyReverseProxyRemoteEndpoint::Direct { remote_host } => format!(
-            "{protocol}|{:?}|{}|{}",
+            "{protocol}|{:?}|{}|{}|{}",
             remote_host.get_scheme(),
             remote_host.get_host_port().as_str(),
-            model.server_name.as_deref().unwrap_or_default()
+            model.server_name.as_deref().unwrap_or_default(),
+            model.may_be_control_port
         ),
         MyReverseProxyRemoteEndpoint::OverSsh {
             ssh_credentials,
@@ -89,6 +92,7 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(1),
             connect_timeout: std::time::Duration::from_secs(1),
             pool_tuning: crate::configurations::PoolTuning::default(),
+            may_be_control_port: true,
         }
     }
 

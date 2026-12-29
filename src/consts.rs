@@ -52,6 +52,11 @@ pub const DEFAULT_MAX_BUFFERED_REQUEST_BODIES_TOTAL: usize = 512 * 1024 * 1024;
 //
 // Requests one connection serves before it is closed: nginx's `keepalive_requests`.
 pub const DEFAULT_MAX_REQUESTS_PER_CONNECTION: u32 = 1000;
+// The body of a request which is answered without it - `401`, `400`, a file - is read to its end,
+// for the next request comes behind it: so much of it, and for so long (nginx's `lingering_time`).
+// Past that the connection is closed.
+pub const MAX_DISCARDED_BODY: usize = 16 * 1024 * 1024;
+pub const DISCARDED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 // The head of an http/1.1 request. nginx allows about 32 KB; cookies of some apps are large.
 pub const DEFAULT_MAX_REQUEST_HEAD_SIZE: usize = 64 * 1024;
 // Requests open at once on one h2 connection: nginx's `http2_max_concurrent_streams`.

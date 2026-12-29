@@ -3,6 +3,8 @@ use serde::*;
 
 use crate::settings::SettingsModel;
 
+use super::admin_read_is_open_for;
+
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
 pub struct GetDynamicSettingsInputData {}
 
@@ -28,17 +30,20 @@ pub struct GetDynamicSettingsHandler;
 
 impl ToolDefinition for GetDynamicSettingsHandler {
     const FUNC_NAME: &'static str = "get_dynamic_settings";
-    const DESCRIPTION: &'static str = "Read the raw YAML of the dynamic settings file — the single settings file pointed to by `dynamic_configurations_file` that is editable over MCP. It is merged into the running configuration exactly like an `include:` file. Returns its resolved path and current content (empty if it does not exist yet). ALWAYS call this BEFORE set_dynamic_settings: edit the content this returns and write it back, instead of composing a new file from scratch — set_dynamic_settings is a full-file replace, so anything not present in what you send is lost. After writing, call reload_settings to apply (it works in admin mode only).";
+    const DESCRIPTION: &'static str = "Read the raw YAML of the dynamic settings file — the single settings file pointed to by `dynamic_configurations_file` that is editable over MCP. It is merged into the running configuration exactly like an `include:` file. Returns its resolved path and current content (empty if it does not exist yet). ALWAYS call this BEFORE set_dynamic_settings: edit the content this returns and write it back, instead of composing a new file from scratch — set_dynamic_settings is a full-file replace, so anything not present in what you send is lost. After writing, call reload_settings to apply. The content is given as it is, the secrets in it too, so it is what admin mode guards: it works in admin mode, or for a session from an address of the admin-read-mode-ip-whitelist (get_settings shows the hosts and the ids of the settings without either). When it is refused, ask the operator, do not retry.";
 }
 
 #[async_trait::async_trait]
-impl McpToolCall<GetDynamicSettingsInputData, GetDynamicSettingsResponse>
+impl McpToolCallEx<GetDynamicSettingsInputData, GetDynamicSettingsResponse>
     for GetDynamicSettingsHandler
 {
     async fn execute_tool_call(
         &self,
         _model: GetDynamicSettingsInputData,
+        ctx: &ToolCallContext,
     ) -> Result<GetDynamicSettingsResponse, String> {
+        admin_read_is_open_for(ctx)?;
+
         let path = resolve_dynamic_configurations_file_path().await?;
 
         let (exists, content) = match tokio::fs::read(path.as_str()).await {

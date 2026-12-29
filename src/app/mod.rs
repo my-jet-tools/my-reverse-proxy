@@ -24,6 +24,9 @@ pub use spawn::*;
 mod rps_accumulator;
 pub use rps_accumulator::*;
 
+mod metric_domains;
+pub use metric_domains::*;
+
 mod ip_blocklist;
 pub use ip_blocklist::*;
 
@@ -44,6 +47,9 @@ pub use gateway_clients::*;
 
 mod gateway_server_slot;
 pub use gateway_server_slot::*;
+
+mod gateway_callers;
+pub use gateway_callers::*;
 
 mod mcp_admin_mode;
 pub use mcp_admin_mode::*;

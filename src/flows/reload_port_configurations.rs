@@ -25,8 +25,9 @@ pub async fn reload_unix_configurations(host_to_refresh: &String) -> Result<Stri
 /// Puts one port together anew from the settings files: the hosts of the files on it - the ones
 /// it had and the ones it has now - are reloaded, with their names; the dynamic hosts and names
 /// on it are put next to them. The settings applied are updated with what is reloaded, and what
-/// the urls of `real_time_configurations` gave is put next to them anew. The keys of `api_keys:`
-/// are taken from the files as they are now.
+/// the urls of `real_time_configurations` gave is put next to them anew. What the hosts name by an
+/// id - the lists, the logins, the certificates, the templates, the keys - is taken from the files
+/// as they are now.
 ///
 /// A host of the files which does not compile fails the reload, as it always has; a dynamic one
 /// is left out with its error - what the url gives can not keep the hosts of the files from

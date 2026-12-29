@@ -28,15 +28,13 @@ use crate::h1_utils::{Http1Headers, Http1HeadersBuilder, HttpContentLength};
 use crate::http_proxy_pass::content_source::{HttpProxyPassContentSource, HttpResponse};
 use crate::http_proxy_pass::ProxyPassError;
 
-use super::ResponseEvent;
+use super::super::transfer_body::{as_chunk, LAST_CHUNK};
+use super::{RequestBodyEvent, ResponseEvent};
 
 /// What an h1 client which sent `Expect: 100-continue` waits for before it sends the body. An h2
 /// upstream can not be asked for it - the h2 client does not pass interim responses on - so the
 /// proxy answers it itself, as soon as it takes the request.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-
-/// The last chunk of a chunked body, with no trailers.
-const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 
 /// Everything one request's h2 worker needs. Built by the reader in place of an
 /// [`super::UpstreamRequest`].
@@ -56,7 +54,7 @@ pub struct H2UpstreamRequest {
     /// What is done to the answer where the keys of the endpoint and of the location are not the
     /// same. `None`: it goes as it comes.
     pub answer: Option<crate::encrypted_location::AnswerPlan>,
-    pub body_rx: mpsc::Receiver<Vec<u8>>,
+    pub body_rx: mpsc::Receiver<RequestBodyEvent>,
     pub response_tx: mpsc::Sender<ResponseEvent>,
 }
 
@@ -528,22 +526,11 @@ fn h1_response_head(status: http::StatusCode, headers: &http::HeaderMap, chunked
     head
 }
 
-/// One piece of a chunked body: the size line, the data and the line end.
-fn as_chunk(data: &[u8]) -> Vec<u8> {
-    let size_line = format!("{:x}\r\n", data.len());
-
-    let mut chunk = Vec::with_capacity(size_line.len() + data.len() + 2);
-    chunk.extend_from_slice(size_line.as_bytes());
-    chunk.extend_from_slice(data);
-    chunk.extend_from_slice(crate::consts::HTTP_CR_LF);
-
-    chunk
-}
-
 /// The request body as the h2 client takes it: what the reader takes off the client, frame by
 /// frame as it comes - a chunked body without its framing. Nothing is gathered.
 struct RequestBody {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<RequestBodyEvent>,
+    ended: bool,
     dechunker: Option<Dechunker>,
     /// The data of a chunked piece which is not given out yet - one piece can carry several
     /// chunks.
@@ -554,12 +541,13 @@ struct RequestBody {
 
 impl RequestBody {
     fn new(
-        rx: mpsc::Receiver<Vec<u8>>,
+        rx: mpsc::Receiver<RequestBodyEvent>,
         dechunker: Option<Dechunker>,
         taken: Arc<AtomicU64>,
     ) -> Self {
         Self {
             rx,
+            ended: false,
             dechunker,
             pending: VecDeque::new(),
             taken,
@@ -582,19 +570,22 @@ impl hyper::body::Body for RequestBody {
                 return Poll::Ready(Some(Ok(Frame::data(data))));
             }
 
+            if this.ended {
+                return Poll::Ready(None);
+            }
+
             let piece = match this.rx.poll_recv(cx) {
-                Poll::Ready(Some(piece)) => piece,
-                // The reader closes the channel when the body is over - or when it could not
-                // read it to its end. A known length is checked by the h2 client itself; a
-                // chunked body is complete only with its last chunk, and one which is not must
-                // not reach the upstream as if it were.
+                Poll::Ready(Some(RequestBodyEvent::Chunk(piece))) => piece,
+                Poll::Ready(Some(RequestBodyEvent::End)) => {
+                    this.ended = true;
+                    continue;
+                }
+                // The reader could not read the body to its end: it must not reach the upstream
+                // as if it were a whole one.
                 Poll::Ready(None) => {
-                    return match &this.dechunker {
-                        Some(dechunker) if !dechunker.is_done() => Poll::Ready(Some(Err(
-                            "the chunked request body ended before its last chunk".to_string(),
-                        ))),
-                        _ => Poll::Ready(None),
-                    };
+                    return Poll::Ready(Some(Err(
+                        "the client did not send the whole request body".to_string(),
+                    )));
                 }
                 Poll::Pending => return Poll::Pending,
             };

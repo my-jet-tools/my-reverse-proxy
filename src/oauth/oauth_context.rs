@@ -27,7 +27,8 @@ pub struct OAuthContext {
 }
 
 impl OAuthContext {
-    pub fn new(settings: &OAuthSettings, signing_key: Vec<u8>) -> Self {
+    /// `oauth_id`: the name of the block in the settings.
+    pub fn new(oauth_id: &str, settings: &OAuthSettings, signing_key: Vec<u8>) -> Self {
         Self {
             public_url: settings
                 .public_url
@@ -39,14 +40,15 @@ impl OAuthContext {
             refresh_token_ttl_sec: settings
                 .refresh_token_ttl_sec
                 .unwrap_or(DEFAULT_REFRESH_TOKEN_TTL_SEC),
-            signer: TokenSigner::new(signing_key),
+            signer: TokenSigner::new(oauth_id, signing_key),
             codes: AuthCodes::new(),
             settings: settings.clone(),
         }
     }
 
-    pub fn settings_are_the_same(&self, other: &OAuthSettings) -> bool {
-        &self.settings == other
+    /// Whether a context made of `settings` and `signing_key` would be this one.
+    pub fn is_made_of(&self, settings: &OAuthSettings, signing_key: &[u8]) -> bool {
+        &self.settings == settings && self.signer.has_key(signing_key)
     }
 
     /// The issuer for this request: the configured `public_url` when there is
@@ -94,7 +96,7 @@ impl OAuthContext {
 
     /// Mints the pair returned from the token endpoint. A refresh token is only
     /// issued when `offline_access` was granted, which is what Claude asks for.
-    pub fn mint_tokens(&self, scope: &str, audience: Option<&str>) -> Result<MintedTokens, String> {
+    pub fn mint_tokens(&self, scope: &str, audience: &str) -> Result<MintedTokens, String> {
         let access_token = self.signer.mint(
             TokenKind::Access,
             scope,
@@ -137,6 +139,9 @@ fn scope_includes(scope: &str, wanted: &str) -> bool {
 mod tests {
     use super::*;
 
+    const KEY: &[u8] = b"a-test-signing-key";
+    const ENDPOINT: &str = "https://mcp-home.jetdev.eu";
+
     pub(super) fn settings() -> OAuthSettings {
         OAuthSettings {
             client_id: "claude".to_string(),
@@ -151,7 +156,7 @@ mod tests {
     }
 
     fn context() -> OAuthContext {
-        OAuthContext::new(&settings(), b"a-test-signing-key".to_vec())
+        OAuthContext::new("claude", &settings(), KEY.to_vec())
     }
 
     #[test]
@@ -167,6 +172,7 @@ mod tests {
     #[test]
     fn a_configured_public_url_wins_and_loses_its_trailing_slash() {
         let context = OAuthContext::new(
+            "claude",
             &OAuthSettings {
                 public_url: Some("https://public.example/".to_string()),
                 ..settings()
@@ -211,12 +217,12 @@ mod tests {
         let context = context();
 
         assert!(context
-            .mint_tokens("mcp", None)
+            .mint_tokens("mcp", ENDPOINT)
             .unwrap()
             .refresh_token
             .is_none());
         assert!(context
-            .mint_tokens("mcp offline_access", None)
+            .mint_tokens("mcp offline_access", ENDPOINT)
             .unwrap()
             .refresh_token
             .is_some());
@@ -225,6 +231,7 @@ mod tests {
     #[test]
     fn token_lifetimes_can_be_configured() {
         let context = OAuthContext::new(
+            "claude",
             &OAuthSettings {
                 access_token_ttl_sec: Some(120),
                 ..settings()
@@ -232,17 +239,25 @@ mod tests {
             b"key".to_vec(),
         );
 
-        assert_eq!(context.mint_tokens("mcp", None).unwrap().expires_in, 120);
+        assert_eq!(
+            context.mint_tokens("mcp", ENDPOINT).unwrap().expires_in,
+            120
+        );
     }
 
     #[test]
     fn a_reload_that_changes_nothing_is_recognised() {
         let context = context();
 
-        assert!(context.settings_are_the_same(&settings()));
-        assert!(!context.settings_are_the_same(&OAuthSettings {
+        assert!(context.is_made_of(&settings(), KEY));
+
+        let rotated = OAuthSettings {
             client_secret: "rotated".into(),
             ..settings()
-        }));
+        };
+        assert!(!context.is_made_of(&rotated, KEY));
+
+        // The file of the key was deleted, and another key is in it now.
+        assert!(!context.is_made_of(&settings(), b"another-key"));
     }
 }

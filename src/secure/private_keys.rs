@@ -2,7 +2,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
-use rand_core::RngCore;
 use ssh_key::{private::Ed25519Keypair, PrivateKey};
 use zeroize::Zeroizing;
 
@@ -98,7 +97,7 @@ pub fn openssh_public_key(key: &SigningKey) -> String {
 /// A new Ed25519 key, out of the random source of the operating system.
 pub fn generate_signing_key() -> SigningKey {
     let mut seed = Zeroizing::new([0u8; 32]);
-    rand_core::OsRng.fill_bytes(&mut *seed);
+    getrandom::fill(&mut *seed).expect("the system gives random bytes");
     SigningKey::from_bytes(&seed)
 }
 
@@ -129,7 +128,7 @@ pub fn openssh_private_key_for_tests(seed: u8, passphrase: Option<&str>) -> Stri
 
     PrivateKey::from_openssh(openssh_private_key(&signing, "test").as_str())
         .unwrap()
-        .encrypt(&mut rand_core::OsRng, passphrase.as_bytes())
+        .encrypt(&mut getrandom::SysRng, passphrase.as_bytes())
         .unwrap()
         .to_openssh(ssh_key::LineEnding::LF)
         .unwrap()

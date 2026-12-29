@@ -2,8 +2,7 @@ use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResu
 use serde::Deserialize;
 
 use super::{
-    key_of_encrypted_request, parse_call, store_refusal, EncryptedJsonHttpInput,
-    NetworkKeyHttpModel,
+    parse_call, store_refusal, EncryptedCall, EncryptedJsonHttpInput, NetworkKeyHttpModel,
 };
 
 #[http_route(
@@ -29,10 +28,9 @@ async fn handle_request(
     input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, content, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
-    let call: SetNetworkKeyCall =
-        parse_call(&input_data.body, "{\"id\": \"...\", \"key\": \"...\"}")?;
+    let call: SetNetworkKeyCall = parse_call(content, "{\"id\": \"...\", \"key\": \"...\"}")?;
 
     let id = crate::secure::check_network_key_id(&call.id)
         .map_err(HttpFailResult::as_validation_error)?;

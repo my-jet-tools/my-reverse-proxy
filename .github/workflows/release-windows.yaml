@@ -1,6 +1,10 @@
 # The Windows build of a release, next to the Linux one in release.yaml. It is a file of its own
 # because build.rs (ci-utils CiGenerator) rewrites release.yaml from a fixed template on every
 # build: a job added there would be reverted by the next `cargo build`.
+#
+# The build runs the code of every dependency (their build scripts), so it is given no token: neither
+# in its environment nor in the git config of the checkout. The actions are named by commit: a tag can
+# be moved onto another one.
 name: Release Windows
 on:
   push:
@@ -15,8 +19,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6.0.2
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
 
@@ -27,7 +33,6 @@ jobs:
 
       - name: Build
         env:
-          GIT_HUB_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
           # aws-lc-sys assembles with NASM on x86_64 Windows. When NASM is not on PATH, this makes it
           # link the NASM objects it ships instead.
           AWS_LC_SYS_PREBUILT_NASM: "1"

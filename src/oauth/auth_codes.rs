@@ -7,7 +7,8 @@ pub struct IssuedAuthCode {
     pub redirect_uri: String,
     pub code_challenge: String,
     pub scope: String,
-    pub resource: Option<String>,
+    /// What the tokens the code is exchanged for will open.
+    pub resource: String,
 }
 
 /// The one piece of OAuth state that lives only in memory.
@@ -60,17 +61,14 @@ mod tests {
                 redirect_uri: "https://claude.ai/api/mcp/auth_callback".to_string(),
                 code_challenge: "challenge".to_string(),
                 scope: "mcp offline_access".to_string(),
-                resource: Some("https://mcp-home.jetdev.eu/mt-risks".to_string()),
+                resource: "https://mcp-home.jetdev.eu/mt-risks".to_string(),
             },
         );
 
         let redeemed = codes.redeem("the-code").unwrap();
 
         assert_eq!(redeemed.scope, "mcp offline_access");
-        assert_eq!(
-            redeemed.resource.as_deref(),
-            Some("https://mcp-home.jetdev.eu/mt-risks")
-        );
+        assert_eq!(redeemed.resource, "https://mcp-home.jetdev.eu/mt-risks");
         assert!(codes.redeem("the-code").is_none());
     }
 }

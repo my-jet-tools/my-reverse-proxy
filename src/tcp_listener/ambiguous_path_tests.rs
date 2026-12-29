@@ -263,6 +263,141 @@ async fn http2_a_guarded_location_is_picked_by_the_decoded_path() {
     assert_eq!(response.body, b"/%6fther/x");
 }
 
+/// Each is `/api/admin/x`, which is guarded, to an upstream which takes `\` for a separator or takes
+/// path parameters off - and a path of the location `/`, or `/api/`, as it is written.
+const READ_AS_THE_GUARDED_ONE: [&str; 8] = [
+    "/api;x/admin/x",
+    "/api%3Bx/admin/x",
+    "/api/admin;x=1/x",
+    "/api/admin\\x",
+    "/api/admin%5Cx",
+    "/api\\admin/x",
+    "/api\\admin;y\\x",
+    "/;x/api/admin/x",
+];
+
+/// These have a `;` or a `\` too, and are of one location however they are read.
+const READ_AS_ONE_LOCATION: [&str; 5] = [
+    "/api/users/CORP%5Cjohn",
+    "/api/users\\john",
+    "/api/orders;year=2026/total;brief",
+    "/other;a=b/c",
+    "/;a=b",
+];
+
+/// `/api/admin/` is guarded, `/api/` and `/` are not.
+async fn start_endpoint_with_a_guard_inside(
+    endpoint_type: ListenHttpEndpointType,
+    upstream_port: u16,
+) -> u16 {
+    crate::app::APP_CTX
+        .api_keys
+        .add_for_tests(KEYS_ID, &[SECRET]);
+
+    let location = |path: &str| {
+        format!(
+            "- path: {path}\n  type: http\n  proxy_pass_to: 'http://127.0.0.1:{upstream_port}'\n"
+        )
+    };
+
+    start_endpoint_with_locations(
+        endpoint_type,
+        &format!(
+            "{}  api_keys_auth: '{KEYS_ID}'\n{}{}",
+            location("/api/admin/"),
+            location("/api/"),
+            location("/")
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn http_a_path_an_upstream_reads_as_one_of_another_location_is_refused() {
+    let upstream = Upstream::start().await;
+    let port =
+        start_endpoint_with_a_guard_inside(ListenHttpEndpointType::Http1, upstream.port).await;
+
+    let mut client = H1Client::connect(port).await;
+
+    for target in READ_AS_THE_GUARDED_ONE {
+        let response = client.get(target, None).await;
+        assert_eq!(response.status, 400, "{target}");
+        assert_eq!(upstream.requests(), [""; 0], "{target}");
+    }
+
+    for target in READ_AS_ONE_LOCATION {
+        let response = client.get(target, None).await;
+        assert_eq!(response.status, 200, "{target}");
+        assert_eq!(response.body, target.as_bytes(), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn http2_a_path_an_upstream_reads_as_one_of_another_location_is_refused() {
+    let upstream = Upstream::start().await;
+    let port =
+        start_endpoint_with_a_guard_inside(ListenHttpEndpointType::Http2, upstream.port).await;
+
+    let mut client = H2Client::connect(port).await;
+
+    for target in READ_AS_THE_GUARDED_ONE {
+        let response = client.get(target, None).await;
+        assert_eq!(response.status, 400, "{target}");
+        assert_eq!(upstream.requests(), [""; 0], "{target}");
+    }
+
+    for target in READ_AS_ONE_LOCATION {
+        let response = client.get(target, None).await;
+        assert_eq!(response.status, 200, "{target}");
+        assert_eq!(response.body, target.as_bytes(), "{target}");
+    }
+}
+
+/// The target of a request has no fragment: the upstream would get what is after the `#`, which no
+/// location was picked by. An h2 client has no way to send one: hyper takes it off.
+#[tokio::test]
+async fn http_a_target_with_a_fragment_is_refused() {
+    let upstream = Upstream::start().await;
+    let port = start_endpoint(ListenHttpEndpointType::Http1, upstream.port).await;
+
+    let mut client = H1Client::connect(port).await;
+
+    for target in ["/open#/../secure/x", "/open#", "/open?x=1#y"] {
+        let response = client.get(target, None).await;
+        assert_eq!(response.status, 400, "{target}");
+        assert_eq!(upstream.requests(), [""; 0], "{target}");
+    }
+
+    let response = client.get("/open/a%23b", None).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"/open/a%23b");
+}
+
+/// In h2 the path is a field of its own, and a client may put a query string alone into it. It is no
+/// path of a request: there is nothing to pick a location by.
+#[tokio::test]
+async fn http2_a_query_string_alone_is_not_a_path() {
+    let upstream = Upstream::start().await;
+    let port = start_endpoint(ListenHttpEndpointType::Http2, upstream.port).await;
+
+    let mut client = H2Client::connect(port).await;
+
+    let uri = hyper::Uri::builder()
+        .scheme("http")
+        .authority(format!("localhost:{port}"))
+        .path_and_query("?a=b")
+        .build()
+        .unwrap();
+
+    assert_eq!(client.get_uri(uri, &[]).await.status, 400);
+    assert_eq!(upstream.requests(), [""; 0]);
+
+    let response = client.get("/open/x?a=b", None).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"/open/x?a=b");
+}
+
 /// An HTTP/1.1 upstream which answers every request with its own target and keeps the request
 /// lines it got.
 pub(super) struct Upstream {
@@ -369,6 +504,22 @@ pub(super) async fn start_endpoint_with_settings(
     endpoint: &str,
     locations: &str,
 ) -> u16 {
+    start_endpoint_of(
+        &SettingsCompiled::default(),
+        endpoint_type,
+        endpoint,
+        locations,
+    )
+    .await
+}
+
+/// [`start_endpoint_with_settings`], where the endpoint can name what `settings` declare.
+pub(super) async fn start_endpoint_of(
+    settings: &SettingsCompiled,
+    endpoint_type: ListenHttpEndpointType,
+    endpoint: &str,
+    locations: &str,
+) -> u16 {
     // A port no other test of the run was handed: the proxy never meets a configuration another
     // test published for its port (src/test_ports.rs).
     let listener = TcpListener::bind(("127.0.0.1", crate::test_ports::free_port().await))
@@ -386,7 +537,7 @@ pub(super) async fn start_endpoint_with_settings(
         EndpointHttpHostString::new(format!("localhost:{}", listening_addr.port())).unwrap();
 
     let endpoint_info = crate::scripts::compile_http_configuration(
-        &SettingsCompiled::default(),
+        settings,
         host_endpoint,
         &host_settings,
         endpoint_type,
@@ -449,7 +600,7 @@ impl H1Client {
     }
 
     /// `headers`: more header lines, each one with its `\r\n`.
-    async fn request(
+    pub(super) async fn request(
         &mut self,
         method: &str,
         target: &str,
@@ -545,6 +696,16 @@ impl H2Client {
 
     /// `api_key`: what the request carries in `X-Api-Key`.
     pub(super) async fn get(&mut self, target: &str, api_key: Option<&str>) -> Response {
+        let headers: Vec<_> = api_key.map(|key| ("x-api-key", key)).into_iter().collect();
+
+        self.get_with_headers(target, &headers).await
+    }
+
+    pub(super) async fn get_with_headers(
+        &mut self,
+        target: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
         let uri: hyper::Uri = format!("http://localhost:{}{target}", self.port)
             .parse()
             .unwrap_or_else(|err| panic!("{target}: {err}"));
@@ -552,9 +713,14 @@ impl H2Client {
         // Nothing on the way to the wire may have rewritten the path.
         assert_eq!(uri.path_and_query().unwrap().as_str(), target);
 
+        self.get_uri(uri, headers).await
+    }
+
+    /// `uri`: with its scheme and its authority.
+    async fn get_uri(&mut self, uri: hyper::Uri, headers: &[(&str, &str)]) -> Response {
         let mut request = hyper::Request::builder().method("GET").uri(uri);
-        if let Some(api_key) = api_key {
-            request = request.header("x-api-key", api_key);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
 
         let response = tokio::time::timeout(

@@ -1,7 +1,7 @@
 use my_http_server::{macros::http_route, HttpContext, HttpFailResult, HttpOkResult, HttpOutput};
 use serde::Serialize;
 
-use super::{key_of_encrypted_request, EncryptedJsonHttpInput, PrivateKeyHttpModel};
+use super::{EncryptedCall, EncryptedJsonHttpInput, PrivateKeyHttpModel};
 
 #[http_route(
     method: "POST",
@@ -20,10 +20,10 @@ pub struct ListPrivateKeysAction;
 
 async fn handle_request(
     _action: &ListPrivateKeysAction,
-    _input_data: EncryptedJsonHttpInput,
+    input_data: EncryptedJsonHttpInput,
     ctx: &HttpContext,
 ) -> Result<HttpOkResult, HttpFailResult> {
-    let key = key_of_encrypted_request(ctx)?;
+    let EncryptedCall { key, .. } = EncryptedCall::open(ctx, &input_data.body)?;
 
     let private_keys = crate::app::APP_CTX
         .secure

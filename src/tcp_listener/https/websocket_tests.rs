@@ -292,7 +292,8 @@ async fn connect_with_h2_extended_connect(port: u16) -> WebSocketStream<TokioIo<
 /// The endpoint offers `h2`, `http/1.1` and `http/1.0`; the one protocol the
 /// client offers is what gets negotiated, and that picks the path under test.
 async fn connect_tls(port: u16, alpn: &[u8]) -> TlsStream<TcpStream> {
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = crate::ssl::client_config_builder(rustls::DEFAULT_VERSIONS)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
         .with_no_client_auth();

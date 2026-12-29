@@ -6,3 +6,6 @@ pub use http_client_pool_inner::*;
 
 mod http_client_pool_item;
 pub use http_client_pool_item::*;
+
+#[cfg(test)]
+mod tests;

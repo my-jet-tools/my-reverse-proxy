@@ -5,7 +5,7 @@ use crate::h1_remote_connection::{OwnedUpstream, Upstream, UpstreamInner};
 use crate::network_stream::*;
 use crate::tcp_utils::{copy_streams, LoopBuffer, WsDirection, WsTrafficRecorder};
 
-use super::super::{H1HeadersKind, H1Reader, H1Writer, HttpConnectionInfo};
+use super::super::{AnswerFraming, H1HeadersKind, H1Reader, H1Writer, HttpConnectionInfo};
 
 /// Everything needed to upgrade one request into a bidirectional tunnel. Built
 /// by the reader when the request head asked for an upgrade; carried to the
@@ -39,7 +39,14 @@ pub async fn run_ws_tunnel<
 
     let owned = match Upstream::connect_owned(&ctx.proxy_pass_to).await {
         Ok(o) => o,
-        Err(_) => {
+        Err(err) => {
+            if matches!(err, NetworkError::ControlPortIsNotAllowed) {
+                let page = crate::error_templates::PROXY_TO_HOST_NOT_ALLOWED.as_slice();
+                let _ = client_write
+                    .write_all_with_timeout(page, ctx.write_timeout)
+                    .await;
+            }
+
             client_write.shutdown_socket().await;
             return;
         }
@@ -67,8 +74,12 @@ pub async fn run_ws_tunnel<
     };
 
     // Capture the response framing before compile_headers consumes the headers —
-    // needed to relay the body on a refused upgrade.
-    let response_content_length = resp_headers.content_length;
+    // needed to relay the body on a refused upgrade. A handshake is a `GET`.
+    let Ok(framing) = AnswerFraming::of(false, &resp_headers, resp_reader.loop_buffer.get_data())
+    else {
+        client_write.shutdown_socket().await;
+        return;
+    };
 
     let response_is_upgrade = match resp_reader.compile_headers(
         resp_headers,
@@ -98,12 +109,13 @@ pub async fn run_ws_tunnel<
     if !response_is_upgrade {
         // Upgrade refused: this is a normal HTTP response, not a tunnel. Relay the
         // body to the client (mirroring the request path) before closing, so the
-        // client gets a complete response instead of head + abrupt FIN.
+        // client gets a complete response instead of head + abrupt FIN. A body which
+        // ends with the connection of the upstream ends with the one of the client.
         let mut sink = ClientWriteSink {
             write: client_write,
         };
         let _ = resp_reader
-            .transfer_body(0, &mut sink, response_content_length)
+            .transfer_answer_body(0, &mut sink, framing)
             .await;
         sink.write.shutdown_socket().await;
         return;

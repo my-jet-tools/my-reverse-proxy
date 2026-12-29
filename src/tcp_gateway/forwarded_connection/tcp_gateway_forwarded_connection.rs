@@ -2,7 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::sync::Semaphore;
 
-use crate::{network_stream::*, tcp_gateway::*};
+use crate::{
+    app::{GatewayCaller, APP_CTX},
+    network_stream::*,
+    tcp_gateway::*,
+};
 
 pub struct TcpGatewayForwardConnection {
     inner: Arc<TcpConnectionInner>,
@@ -13,6 +17,8 @@ pub struct TcpGatewayForwardConnection {
     send_window: Semaphore,
     /// This side's window for what the initiator sends to the target.
     receive_window: Arc<ReceiveWindow>,
+    /// The target is the control port of this proxy: it knows the connection by this.
+    control_port_caller: Option<Arc<GatewayCaller>>,
 }
 
 impl TcpGatewayForwardConnection {
@@ -50,6 +56,15 @@ impl TcpGatewayForwardConnection {
             connection_id
         );
 
+        // Before the peer hears of the connection: there is no request on it yet.
+        let control_port_caller = match &tcp_stream {
+            MyNetworkStream::Tcp(stream) => {
+                APP_CTX.gateway_callers.note(stream, &APP_CTX.control_port)
+            }
+            #[cfg(unix)]
+            MyNetworkStream::UnixSocket(_) => None,
+        };
+
         let (read, write) = tcp_stream.into_split();
 
         let receive_window = gateway_connection.new_receive_window(connection_id);
@@ -62,6 +77,7 @@ impl TcpGatewayForwardConnection {
             remote_endpoint,
             send_window,
             receive_window,
+            control_port_caller: control_port_caller.map(Arc::new),
         };
 
         Ok((result, read))
@@ -134,16 +150,22 @@ impl TcpGatewayForwardConnection {
     }
 
     pub fn start(&self, read: MyOwnedReadHalf, gateway_connection: Arc<TcpGatewayConnection>) {
-        crate::app::spawn_named(
-            "tcp_gateway_forwarded_read_loop",
-            read_loop(
-                read,
-                gateway_connection,
-                self.inner.clone(),
-                self.connection_id,
-                self.remote_endpoint.clone(),
-            ),
+        let read_loop = read_loop(
+            read,
+            gateway_connection,
+            self.inner.clone(),
+            self.connection_id,
+            self.remote_endpoint.clone(),
         );
+
+        // With the socket, not with the connection: what the peer sent last is still on its way to
+        // the target when the peer closes.
+        let control_port_caller = self.control_port_caller.clone();
+
+        crate::app::spawn_named("tcp_gateway_forwarded_read_loop", async move {
+            read_loop.await;
+            drop(control_port_caller);
+        });
     }
 }
 

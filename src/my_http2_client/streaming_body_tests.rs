@@ -55,7 +55,7 @@ fn body_by_hand(capacity: usize) -> (BodyPublisher, HandFedBody) {
 }
 
 pub struct TestConnector {
-    host_port: String,
+    pub host_port: String,
 }
 
 #[async_trait::async_trait]

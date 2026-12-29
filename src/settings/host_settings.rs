@@ -3,6 +3,7 @@ use serde::*;
 use super::*;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct HostSettings {
     /// More names of this host: a request for one is served by this configuration, under the
     /// name. A name is on the port of this host - `www.example.com`, or `www.example.com:443`

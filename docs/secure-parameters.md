@@ -101,7 +101,8 @@ curl -X POST --unix-socket /var/run/my-reverse-proxy/control.sock http://localho
     with `POST /api/private-keys/v1/set`, generated with `.../generate` (an id which has a key is
     refused), given out with `.../download` - the only answer which carries a private key - removed
     with `.../delete`, listed (public halves only) with `.../list`; a client names one with
-    `private_key: <id>` and takes it at every connect;
+    `private_key: <id>` and takes it at every connect. `private_key: <id>` of `gateway_server` names
+    the key of the server the same way, taken at every handshake;
   - connections to gateways - built: what an entry of `gateway_clients` says, with the handshake
     signed by a private key of the store, by their ids. See "Gateways" below;
   - the public keys the gateway server lets in - built: by their ids, besides the
@@ -146,20 +147,29 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   opens the control port.
 - An action refuses with `415` a body which did not come encrypted, and answers with the key that
   decrypted the request (`HttpResultBuilder::encode(&info.key)`).
+- The path of a request is outside its encryption, so the sender writes it inside too: the first line
+  of the encrypted body is `POST <path>`, and the JSON (or the YAML) goes after it -
+  `POST /api/private-keys/v1/delete\n{"id": "london"}`. A body which names another route than the one
+  it came to is refused with `400` (`EncryptedCall::open`), so nobody on the way turns one call into
+  another. A client which does not know of the line is served: its body is taken as it is. Only the
+  calls which change something and say nothing of it need the line - `gateway-server/v1/delete`, `{}`
+  for `secure-settings/v1/set`, `mcp/v1/admin-mode` without `minutes`: `{}` is the body of every list
+  as well.
 - The operator encrypts the calls with a tool kept in this repository (like `gateway_keygen`). The
   tool reads the key from a local file, so the key never appears in a chat, and sends the body with
-  FlUrl's `encrypted(&key)`.
+  FlUrl's `encrypted(&key)`. It writes the line with the route in the calls of the proxy; the other
+  services with the same encryption, which it calls too, get the body as it is.
 
 ## Gateways
 
 | Route (encrypted, `POST`) | Body | Answer |
 |---|---|---|
-| `/api/gateway-server/v1/set` | `{port, allowed_ip?, debug?}` | the server as kept; `409` when the port can not be had, or the settings have a gateway server |
-| `/api/gateway-server/v1/delete` | `{}` | `{deleted}` |
-| `/api/gateway-server/v1/get` | `{}` | `{secure_store, running: {source, listen, clients}}` |
+| `/api/gateway-server/v1/set` | `{port, private_key?, allowed_ip?, debug?}` | the server as kept; `409` when the port can not be had, or the settings have a gateway server |
+| `/api/gateway-server/v1/delete` | `{}` after the line with the route | `{deleted}` |
+| `/api/gateway-server/v1/get` | `{}` | `{secure_store, running: {source, listen, public_key, clients}}` |
 | `/api/private-keys/v1/generate` | `{id}` | `{id, public_key}`; `409` when the id has a key |
 | `/api/private-keys/v1/download` | `{id}` | `{id, private_key, public_key}`: the key in OpenSSH form; `404` when there is none |
-| `/api/gateway-connections/v1/set` | `{id, remote_host, private_key, compress?, connect_timeout?, allow_incoming_forward_connections?, sync_ssl_certificates?, debug?}` | the connection as kept |
+| `/api/gateway-connections/v1/set` | `{id, remote_host, private_key, server_public_key?, compress?, connect_timeout?, allow_incoming_forward_connections?, sync_ssl_certificates?, debug?}` | the connection as kept |
 | `/api/gateway-connections/v1/delete` | `{id}` | `{id, deleted}` |
 | `/api/gateway-connections/v1/list` | `{}` | `{gateway_connections: [{..., connected}]}` |
 | `/api/gateway-authorized-keys/v1/set` | `{id, public_key, ip_white_list}` | `{id, public_key, ip_white_list}` |
@@ -172,6 +182,10 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   the new one listens before the one before stops, and a port which can not be had leaves the one
   before untouched; on the same port the one before stops first. While the settings have a
   `gateway_server`, the store's is refused.
+- `private_key` of the server is the id of a private key of the store, which has to be there when the
+  server is set: the server proves to every client that it holds it, and `server_public_key` of a
+  connection is its public half - the client connects to that server and to no other one. The key
+  deleted later, the server goes on without one, and the clients which check it do not connect.
 - A connection of the store is a gateway client like one of the settings: started when it is set
   and after every initialize, replaced when it is set again (its gateway connection closed and
   opened anew), stopped when it is removed. The private key it names has to be in the store. The id
@@ -241,35 +255,40 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 
 ## MCP admin mode
 
-- `POST /api/mcp/v1/admin-mode`, encrypted, `{"minutes": N}`: open for N minutes from now, 60 at
-  most, in place of the time and the address it had; 0 closes it, from any address; `{}` is 10.
-  Answer `{open, seconds_left, ip, country}`. It is closed after every start, and no MCP tool
-  opens it.
+- `POST /api/mcp/v1/admin-mode`, encrypted, `{"minutes": N, "ip": "..."}`: open for N minutes from
+  now, 60 at most, in place of the time and the address it had; 0 closes it, from any address;
+  without `minutes` - 10, when the call names its route. Answer `{open, seconds_left, ip, country}`.
+  It is closed after every start, and no MCP tool opens it.
 - `POST /api/mcp/v1/admin-mode/get`, encrypted, `{}`: changes nothing; answer `{open, seconds_left,
   ip, country, your_ip, your_country, open_for_you}` - the address the admin commands of MCP are
   taken from, and the address of this call as the proxy sees it.
-- It is open for the address of the call which opened it: the first entry of its `X-Forwarded-For`
+- It is open for the address `ip` of the call, which is inside the encryption. Without `ip`, for the
+  address the call came from: the first entry of its `X-Forwarded-For`
   when it is an address, from any peer - the call is encrypted, its sender holds a network key - the
-  peer address otherwise. An MCP request, signed by nothing, comes from the first entry of
+  peer address otherwise. The header is outside the encryption: over a way somebody else may stand
+  on, give `ip`. An MCP request, signed by nothing, comes from the first entry of
   `X-Forwarded-For` only when it comes from this host - the loopback or the unix socket, one as the
   other, over which the proxy relays it after its own rules and writes the header itself:
   `<client>`, or `<client>, <Cloudflare server>` - from its peer address otherwise. The unix socket
   and the loopback with no address in the header are `this host`. A middleware in front of MCP writes down where the
   requests of each MCP session come from (`McpSessionCallers`), and a tool which needs admin mode
   runs only for a session which has come from that address alone.
-- While it is open, the MCP tools which change the proxy work: `reload_settings`,
+- While it is open, the MCP tools which change the proxy work: `set_dynamic_settings`,
+  `reload_settings`, `init_ssl_certificate`, `init_client_certificate_ca`,
   `generate_private_key`, `set_gateway_connection`, `delete_gateway_connection`,
   `set_gateway_authorized_key`, `delete_gateway_authorized_key`, `set_secure_settings`,
   `set_admin_read_mode_ip_whitelist`. Closed, they answer that it is closed and how it is opened.
 - The admin-read-mode-ip-whitelist (`admin_read_mode_ip_whitelist`, tag 8: IPv4 addresses, ranges,
   subnets, never `*`): the addresses from which a session reads everything admin mode guards, with
   no admin mode, and writes nothing - the tools which read what admin mode guards
-  (`get_secure_settings`, `get_admin_read_mode_ip_whitelist`, and the hosts of the secure settings
-  in `get_settings` / `get_applied_settings`) take admin mode or that list
+  (`get_dynamic_settings`, `get_secure_settings`, `get_admin_read_mode_ip_whitelist`, and the hosts
+  of the secure settings in `get_settings` / `get_applied_settings`) take admin mode or that list
   (`admin_read_is_open_for`); set with `set_admin_read_mode_ip_whitelist` in admin mode only. A
   session of this host or of several addresses is never in it.
 - Reading anything else is never gated - `get_mcp_admin_mode`, `get_public_key`,
   `get_gateway_connections`, `get_gateway_authorized_keys`. No MCP tool gives a private key.
+- It is of `/mcp`: the admin ui and the plain routes of `/api` - reloads, uploads of certificates -
+  are the operator's, and work without it.
 
 ## Until initialize
 
