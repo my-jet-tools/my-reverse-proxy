@@ -72,7 +72,7 @@ pub fn bearer_token(authorization: Option<&str>) -> Option<&str> {
 /// minted for a specific path covers that path and what sits below it, and
 /// nothing else. This is what stops a token handed out for one MCP server on the
 /// host from being replayed against another.
-fn audience_allows(audience: &str, base_url: &str, resource_path: &str) -> bool {
+pub fn audience_allows(audience: &str, base_url: &str, resource_path: &str) -> bool {
     let Some(audience_path) = path_on_endpoint(base_url, audience.trim_end_matches('/')) else {
         return false;
     };
@@ -103,7 +103,22 @@ fn audience_allows(audience: &str, base_url: &str, resource_path: &str) -> bool 
 fn challenge(request: &BearerGateRequest, error_description: Option<&str>) -> OAuthHttpResponse {
     let metadata_url = build_resource_metadata_url(request.base_url, request.resource_path);
 
+    bearer_challenge(&metadata_url, None, error_description)
+}
+
+/// The 401 a client starts its sign-in from. `scope`: what it has to ask for.
+/// `error_description`: why the token it came with is no good; `None` - it came with
+/// none.
+pub fn bearer_challenge(
+    metadata_url: &str,
+    scope: Option<&str>,
+    error_description: Option<&str>,
+) -> OAuthHttpResponse {
     let mut header_value = format!("Bearer resource_metadata=\"{}\"", metadata_url);
+
+    if let Some(scope) = scope {
+        header_value.push_str(&format!(", scope=\"{scope}\""));
+    }
 
     let body = match error_description {
         Some(description) => {

@@ -28,6 +28,23 @@ impl ClientKey {
             },
         }
     }
+
+    /// The bytes a file keeps it as.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::V4(octets) => octets,
+            Self::V6(network) => network,
+        }
+    }
+
+    /// What [`Self::as_bytes`] was of. `None`: these are no such bytes.
+    pub fn of_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.len() {
+            4 => Some(Self::V4(bytes.try_into().ok()?)),
+            8 => Some(Self::V6(bytes.try_into().ok()?)),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ClientKey {
@@ -56,6 +73,15 @@ mod tests {
         assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::ffff"));
         assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
         assert_eq!(key("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn a_client_is_the_same_after_a_file() {
+        for ip in ["192.0.2.7", "2001:db8:1:2::1"] {
+            assert_eq!(ClientKey::of_bytes(key(ip).as_bytes()), Some(key(ip)));
+        }
+
+        assert_eq!(ClientKey::of_bytes(&[1, 2, 3]), None);
     }
 
     #[test]

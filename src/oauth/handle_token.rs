@@ -8,7 +8,7 @@ use super::{
     ERROR_INVALID_CLIENT, ERROR_INVALID_GRANT, ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_GRANT_TYPE,
 };
 
-const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+pub(super) const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 
 #[derive(Serialize)]
 struct TokenResponseBody {
@@ -30,17 +30,7 @@ pub fn handle_token(context: &OAuthContext, request: &OAuthRequest) -> OAuthHttp
     let parameters = request.parameters();
 
     if parameters.is_empty() {
-        // Sending JSON here is the classic cause of a connector that never gets
-        // past the first token exchange, so the error says what was received.
-        let description = match request.content_type {
-            Some(content_type) => format!(
-                "The request body must be {}, and this one was sent as '{}'",
-                FORM_CONTENT_TYPE, content_type
-            ),
-            None => format!("The request body must be {}", FORM_CONTENT_TYPE),
-        };
-
-        return oauth_error_response(400, ERROR_INVALID_REQUEST, &description);
+        return no_token_request(request.content_type);
     }
 
     let Some(presented) = presented_client(request.authorization, &parameters) else {
@@ -76,7 +66,7 @@ fn exchange_authorization_code(
 
     // Taken out of the store, so a replay of the same code finds nothing even if
     // everything else about the request is right.
-    let Some(issued) = context.codes.redeem(code) else {
+    let Some(issued) = context.codes.take(code) else {
         return oauth_error_response(
             400,
             ERROR_INVALID_GRANT,
@@ -148,7 +138,22 @@ fn mint(context: &OAuthContext, scope: &str, audience: &str) -> OAuthHttpRespons
     OAuthHttpResponse::json(200, token_response_body(minted))
 }
 
-fn token_response_body(minted: MintedTokens) -> Vec<u8> {
+/// The answer to a token request with no parameters in it. Sending JSON here is the
+/// classic cause of a connector that never gets past the first token exchange, so
+/// the error says what was received.
+pub fn no_token_request(content_type: Option<&str>) -> OAuthHttpResponse {
+    let description = match content_type {
+        Some(content_type) => format!(
+            "The request body must be {}, and this one was sent as '{}'",
+            FORM_CONTENT_TYPE, content_type
+        ),
+        None => format!("The request body must be {}", FORM_CONTENT_TYPE),
+    };
+
+    oauth_error_response(400, ERROR_INVALID_REQUEST, &description)
+}
+
+pub fn token_response_body(minted: MintedTokens) -> Vec<u8> {
     let body = TokenResponseBody {
         access_token: minted.access_token,
         token_type: "Bearer",
@@ -281,19 +286,12 @@ mod tests {
     }
 
     fn issue_code(context: &OAuthContext, resource: &str) -> String {
-        let code = "the-code".to_string();
-
-        context.codes.issue(
-            code.clone(),
-            IssuedAuthCode {
-                redirect_uri: REDIRECT_URI.to_string(),
-                code_challenge: CHALLENGE.to_string(),
-                scope: "mcp offline_access".to_string(),
-                resource: resource.to_string(),
-            },
-        );
-
-        code
+        context.codes.issue(AuthCode {
+            redirect_uri: REDIRECT_URI.to_string(),
+            code_challenge: CHALLENGE.to_string(),
+            scope: "mcp offline_access".to_string(),
+            resource: resource.to_string(),
+        })
     }
 
     fn body_of(response: &OAuthHttpResponse) -> serde_json::Value {

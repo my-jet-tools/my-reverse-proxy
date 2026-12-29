@@ -2310,13 +2310,13 @@ fn no_cloudflare_peer_here() -> bool {
 
 /// An http/1.1 upstream on a port of its own. It answers every request with [`UPSTREAM_BODY`]
 /// and keeps the head of each.
-struct Upstream {
-    port: u16,
+pub(super) struct Upstream {
+    pub(super) port: u16,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Upstream {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -2365,7 +2365,7 @@ impl Upstream {
         Self { port, requests }
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(super) fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
     }
 }

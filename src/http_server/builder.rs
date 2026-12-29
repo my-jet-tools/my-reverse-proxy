@@ -62,6 +62,16 @@ pub fn build_controllers() -> ControllersMiddleware {
     ));
 
     result.register_post_action(Arc::new(
+        super::controllers::google_auth::SetGoogleAuthAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::google_auth::DeleteGoogleAuthAction,
+    ));
+    result.register_post_action(Arc::new(
+        super::controllers::google_auth::ListGoogleAuthsAction,
+    ));
+
+    result.register_post_action(Arc::new(
         super::controllers::gateway_authorized_keys::SetGatewayAuthorizedKeyAction,
     ));
     result.register_post_action(Arc::new(

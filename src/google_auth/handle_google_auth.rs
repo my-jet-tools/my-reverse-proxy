@@ -54,7 +54,12 @@ pub async fn handle_google_auth(
         return SignInOutcome::Page(SignInPage::sign_in(req, &credentials));
     };
 
-    let page = match resolve_email(req, code.as_str(), &credentials).await {
+    let client = GoogleClient {
+        client_id: &credentials.client_id,
+        client_secret: &credentials.client_secret,
+    };
+
+    let page = match resolve_email(&client, code.as_str(), redirect_url(req)).await {
         Ok(email) if credentials.domain_is_allowed(&email) => SignInPage::signed_in(req, &email)
             .with_cookie(sign_in_cookie(g_auth_id, email.as_str(), has_other_sites)),
         Ok(_) => SignInPage::domain_not_allowed(req, has_other_sites),

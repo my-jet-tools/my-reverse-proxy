@@ -4,6 +4,7 @@ pub mod debug;
 pub mod gateway_authorized_keys;
 pub mod gateway_connections;
 pub mod gateway_server;
+pub mod google_auth;
 pub mod initialize;
 pub mod ip_blocklist;
 pub mod logs;

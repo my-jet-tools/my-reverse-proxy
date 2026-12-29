@@ -1,38 +1,47 @@
 use flurl::{body::HttpRequestBody, FlUrl, FlUrlError, FlUrlResponse};
 use serde::*;
 
-use crate::{
-    configurations::GoogleAuthCredentials,
-    types::{Email, HttpRequestReader, ProtectedString},
-};
+use super::{GoogleEndpoints, GOOGLE_REQUEST_TIMEOUT};
+use crate::types::{Email, ProtectedString};
 
 /// The most an answer of Google - a token, the user info - is read into memory. Both are a few
 /// hundred bytes.
 const MAX_GOOGLE_RESPONSE_SIZE: usize = 1024 * 1024;
 
+/// The OAuth client of Google people sign in through.
+pub struct GoogleClient<'s> {
+    pub client_id: &'s str,
+    pub client_secret: &'s ProtectedString,
+}
+
 /// The email of the one who signed in at Google, by the `code` Google sent the browser back with.
+/// `redirect_uri`: where the browser was sent back to - Google takes the code with no other.
 /// `Err`: why there is none, for the page the browser gets.
 pub async fn resolve_email(
-    req: &impl HttpRequestReader,
+    client: &GoogleClient<'_>,
     code: &str,
-    settings: &GoogleAuthCredentials,
+    redirect_uri: String,
 ) -> Result<Email, String> {
+    let endpoints = GoogleEndpoints::of_client(client.client_id);
+
     let body = HttpRequestBody::as_json(&TokenRequest {
         code: code.to_string(),
-        client_id: settings.client_id.to_string(),
-        client_secret: settings.client_secret.clone(),
-        redirect_uri: super::redirect_url(req),
+        client_id: client.client_id.to_string(),
+        client_secret: client.client_secret.clone(),
+        redirect_uri,
         grant_type: "authorization_code".to_string(),
     });
 
-    let answer = FlUrl::new("https://oauth2.googleapis.com/token")
+    let answer = FlUrl::new(endpoints.token_url.as_str())
+        .set_timeout(GOOGLE_REQUEST_TIMEOUT)
         .do_not_reuse_connection()
         .post(body)
         .await;
 
     let access_token = get_access_token(&read_answer(answer).await?)?;
 
-    let answer = FlUrl::new("https://www.googleapis.com/oauth2/v1/userinfo")
+    let answer = FlUrl::new(endpoints.user_info_url.as_str())
+        .set_timeout(GOOGLE_REQUEST_TIMEOUT)
         .do_not_reuse_connection()
         .with_header("Authorization", format!("Bearer {access_token}"))
         .get()

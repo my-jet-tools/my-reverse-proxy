@@ -1,21 +1,13 @@
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use ed25519_dalek::VerifyingKey;
-use sha2::Sha256;
-use zeroize::Zeroizing;
 
-use super::SECURE_KEY_LEN;
+use super::{SealedFile, SealedFileLookup, SECURE_KEY_LEN};
 
-/// The first bytes of the file: it is a secure store of my-reverse-proxy.
-const MAGIC: &[u8; 4] = b"MRPS";
-
-/// How the rest of the file is laid out.
-const VERSION: u8 = 1;
-
-/// The store is encrypted with a key derived from the files key, not with the files key itself.
-const STORE_KEY_INFO: &[u8] = b"my-reverse-proxy/secure-store/v1";
-
-const HEADER_LEN: usize = MAGIC.len() + 1;
+const STORE_FILE: SealedFile = SealedFile {
+    name: "secure store",
+    magic: b"MRPS",
+    version: 1,
+    key_info: b"my-reverse-proxy/secure-store/v1",
+};
 
 /// What the secure store holds. Protobuf, encrypted with the files key.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -49,6 +41,48 @@ pub struct SecureStoreModel {
     /// `ip_white_lists` - addresses, ranges, subnets - but `*`. Empty - only in admin mode.
     #[prost(string, repeated, tag = "8")]
     pub admin_read_mode_ip_whitelist: Vec<String>,
+    /// The ways to sign in with Google set over the encrypted API, by their ids in order: what an
+    /// endpoint names with `google_auth:` when `g_auth` of the settings does not have the id.
+    #[prost(message, repeated, tag = "9")]
+    pub google_auths: Vec<StoredGoogleAuth>,
+}
+
+/// A way to sign in with Google: who is let in by it, and for how long. See
+/// [`crate::google_sessions`].
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StoredGoogleAuth {
+    /// What `google_auth:` of an endpoint names.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    /// The OAuth client of Google the people sign in through.
+    #[prost(string, tag = "2")]
+    pub client_id: String,
+    #[prost(string, tag = "3")]
+    pub client_secret: String,
+    /// The accounts which are let in, in lowercase.
+    #[prost(string, repeated, tag = "4")]
+    pub emails: Vec<String>,
+    /// The domains every account of is let in, in lowercase.
+    #[prost(string, repeated, tag = "5")]
+    pub domains: Vec<String>,
+    /// How many minutes a sign-in lasts at the address it was made from.
+    #[prost(uint32, tag = "6")]
+    pub same_ip_session_expiration: u32,
+    /// How many minutes a session lasts at any other address.
+    #[prost(uint32, tag = "7")]
+    pub other_ip_session_expiration: u32,
+    /// The addresses which need no sign-in, each of one person.
+    #[prost(message, repeated, tag = "8")]
+    pub whitelist: Vec<StoredWhitelistedPerson>,
+}
+
+/// Whoever comes from `ip` is `email`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StoredWhitelistedPerson {
+    #[prost(string, tag = "1")]
+    pub email: String,
+    #[prost(string, tag = "2")]
+    pub ip: String,
 }
 
 /// A network key of the pool.
@@ -173,42 +207,13 @@ pub fn read_secure_store(
     path: &str,
     files_key: &[u8; SECURE_KEY_LEN],
 ) -> Result<SecureStoreLookup, String> {
-    let content = match std::fs::read(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SecureStoreLookup::Missing)
-        }
-        Err(err) => return Err(format!("the secure store {path} can not be read: {err}")),
+    let content = match STORE_FILE.read(path, files_key)? {
+        SealedFileLookup::Missing => return Ok(SecureStoreLookup::Missing),
+        SealedFileLookup::WrongKey => return Ok(SecureStoreLookup::WrongKey),
+        SealedFileLookup::Opened(content) => content,
     };
 
-    if content.len() < HEADER_LEN + NONCE_LEN || &content[..MAGIC.len()] != MAGIC {
-        return Err(format!(
-            "{path} is not a secure store of my-reverse-proxy: it does not start the way one does"
-        ));
-    }
-
-    if content[MAGIC.len()] != VERSION {
-        return Err(format!(
-            "the secure store {path} is of version {}, and this build reads version {VERSION}",
-            content[MAGIC.len()]
-        ));
-    }
-
-    let nonce: [u8; NONCE_LEN] = content[HEADER_LEN..HEADER_LEN + NONCE_LEN]
-        .try_into()
-        .expect("the length is checked above");
-
-    let mut sealed = Zeroizing::new(content[HEADER_LEN + NONCE_LEN..].to_vec());
-
-    let Ok(plain) = store_cipher(files_key).open_in_place(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(&content[..HEADER_LEN]),
-        &mut sealed,
-    ) else {
-        return Ok(SecureStoreLookup::WrongKey);
-    };
-
-    let model: SecureStoreModel = prost::Message::decode(&plain[..]).map_err(|err| {
+    let model: SecureStoreModel = prost::Message::decode(&content[..]).map_err(|err| {
         format!("the secure store {path} opens, and what is in it can not be read: {err}")
     })?;
 
@@ -222,42 +227,7 @@ pub fn write_secure_store(
     files_key: &[u8; SECURE_KEY_LEN],
     model: &SecureStoreModel,
 ) -> Result<(), String> {
-    let mut nonce = [0u8; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| "the system random generator gives no nonce".to_string())?;
-
-    let mut sealed = Zeroizing::new(prost::Message::encode_to_vec(model));
-
-    let mut header = [0u8; HEADER_LEN];
-    header[..MAGIC.len()].copy_from_slice(MAGIC);
-    header[MAGIC.len()] = VERSION;
-
-    store_cipher(files_key)
-        .seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(&header[..]),
-            &mut *sealed,
-        )
-        .map_err(|_| "the secure store can not be encrypted".to_string())?;
-
-    let mut content = Vec::with_capacity(HEADER_LEN + NONCE_LEN + sealed.len());
-    content.extend_from_slice(&header);
-    content.extend_from_slice(&nonce);
-    content.extend_from_slice(&sealed);
-
-    crate::private_file::write_private_file(std::path::Path::new(path), &content)
-        .map_err(|err| format!("the secure store {path} can not be written: {err}"))
-}
-
-fn store_cipher(files_key: &[u8; SECURE_KEY_LEN]) -> LessSafeKey {
-    let mut key = Zeroizing::new([0u8; SECURE_KEY_LEN]);
-
-    hkdf::Hkdf::<Sha256>::new(None, files_key)
-        .expand(STORE_KEY_INFO, &mut key[..])
-        .expect("32 bytes is a length HKDF-SHA-256 gives");
-
-    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key[..]).expect("32 bytes is an AES-256 key"))
+    STORE_FILE.write(path, files_key, prost::Message::encode_to_vec(model))
 }
 
 #[cfg(test)]
@@ -303,6 +273,19 @@ mod tests {
             }),
             settings_yaml: "hosts: {}\n".to_string(),
             admin_read_mode_ip_whitelist: vec!["203.0.113.7".to_string()],
+            google_auths: vec![StoredGoogleAuth {
+                id: "office".to_string(),
+                client_id: "1-a.apps.googleusercontent.com".to_string(),
+                client_secret: "the secret of the client".to_string(),
+                emails: vec!["ivan@gmail.com".to_string()],
+                domains: vec!["example.com".to_string()],
+                same_ip_session_expiration: 10080,
+                other_ip_session_expiration: 1440,
+                whitelist: vec![StoredWhitelistedPerson {
+                    email: "ivan@gmail.com".to_string(),
+                    ip: "203.0.113.5".to_string(),
+                }],
+            }],
             network_key_pool: vec![
                 StoredNetworkKey {
                     id: "default".to_string(),

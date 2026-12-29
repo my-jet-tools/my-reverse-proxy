@@ -785,6 +785,18 @@ async fn read_and_dispatch<ReadPart: NetworkStreamReadPart + Send + Sync + 'stat
         .await
     {
         Ok(identity) => identity,
+        Err(ProxyServerError::OwnAnswer(answer)) => {
+            h1_reader.loop_buffer.commit_read(request_headers.end);
+
+            return own_answer
+                .send(
+                    h1_reader,
+                    queue_tx,
+                    answer,
+                    http_connection_info.access.take(),
+                )
+                .await;
+        }
         Err(err) => {
             return respond_error(
                 queue_tx,

@@ -1,7 +1,7 @@
 use crate::settings::OAuthSettings;
 
 use super::{
-    constant_time_eq, AuthCodes, TokenKind, TokenSigner, DEFAULT_ACCESS_TOKEN_TTL_SEC,
+    constant_time_eq, OneTimeCodes, TokenKind, TokenSigner, DEFAULT_ACCESS_TOKEN_TTL_SEC,
     DEFAULT_REFRESH_TOKEN_TTL_SEC,
 };
 
@@ -23,7 +23,18 @@ pub struct OAuthContext {
     access_token_ttl_sec: i64,
     refresh_token_ttl_sec: i64,
     pub signer: TokenSigner,
-    pub codes: AuthCodes,
+    pub codes: OneTimeCodes<AuthCode>,
+}
+
+/// What was agreed when the user pressed "Approve", held until the code is
+/// exchanged for tokens.
+pub struct AuthCode {
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub scope: String,
+    /// The RFC 8707 `resource` the client asked for, or the endpoint when it did
+    /// not: it becomes the audience of the minted tokens.
+    pub resource: String,
 }
 
 impl OAuthContext {
@@ -41,7 +52,7 @@ impl OAuthContext {
                 .refresh_token_ttl_sec
                 .unwrap_or(DEFAULT_REFRESH_TOKEN_TTL_SEC),
             signer: TokenSigner::new(oauth_id, signing_key),
-            codes: AuthCodes::new(),
+            codes: OneTimeCodes::new(),
             settings: settings.clone(),
         }
     }

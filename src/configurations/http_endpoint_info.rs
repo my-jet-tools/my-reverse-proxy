@@ -5,7 +5,10 @@ use crate::{http_proxy_pass::HttpProxyPassIdentity, settings::HttpEndpointModify
 use super::*;
 
 pub enum AuthorizationRequired<'s> {
+    /// By the `g_auth` block with this id.
     GoogleAuth(&'s str),
+    /// By what is set over the encrypted API under this id: see [`crate::google_sessions`].
+    GoogleSession(&'s str),
     ClientCertificate,
 }
 
@@ -35,7 +38,7 @@ pub struct HttpEndpointInfo {
     /// location's own set from the endpoint's.
     pub api_keys_auth: Option<String>,
     pub listen_endpoint_type: ListenHttpEndpointType,
-    pub g_auth: Option<String>,
+    pub g_auth: Option<EndpointGoogleAuth>,
     /// Name of the `oauth:` block gating this endpoint, when it has one. The
     /// endpoint then also answers the OAuth server's own paths itself.
     pub oauth: Option<String>,
@@ -107,7 +110,7 @@ pub struct HttpEndpointInfoParams {
     pub request_with_header_only: crate::required_headers::RequiredHeaders,
     pub allowed_origins: crate::cross_origin::AllowedOrigins,
     pub api_keys_auth: Option<String>,
-    pub g_auth: Option<String>,
+    pub g_auth: Option<EndpointGoogleAuth>,
     pub oauth: Option<String>,
     pub ssl_certificate_id: Option<SslCertificateId>,
     pub client_certificate_id: Option<SslCertificateId>,
@@ -309,6 +312,45 @@ impl HttpEndpointInfo {
             .find(|location| crate::types::is_path_of_location(path, &location.path))
     }
 
+    /// The MCP server a request for `path` goes to. `None`: it goes to something else.
+    pub fn mcp_location(&self, path: &str) -> Option<&Arc<ProxyPassLocationConfig>> {
+        self.find_location(path)
+            .filter(|location| location.proxy_pass_to.is_mcp())
+    }
+
+    /// Scheme and host of the endpoint, as the client names it. `host`: with its port, if there is
+    /// one in the request. The endpoint was looked up by it, so it is a name of this endpoint.
+    pub fn base_url(&self, host: Option<&str>) -> String {
+        crate::oauth::build_base_url(
+            self.listen_endpoint_type.is_https_or_mcp(),
+            host.unwrap_or(self.host_endpoint.as_str()),
+        )
+    }
+
+    /// What of the sign-in of [`crate::google_sessions`] is at `path`, and the id of the way
+    /// people sign in by. An MCP client has something here only when there is an MCP server.
+    ///
+    /// `path`: as received, without the query string.
+    pub fn own_sign_in_path(&self, path: &str) -> Option<(&str, crate::google_sessions::OwnPath)> {
+        use crate::google_sessions::OwnPath;
+
+        let Some(EndpointGoogleAuth::OfSecureStore(id)) = self.g_auth.as_ref() else {
+            return None;
+        };
+
+        let own_path = OwnPath::of(path)?;
+
+        let is_here = match own_path {
+            OwnPath::SignIn | OwnPath::SignOut => true,
+            OwnPath::Mcp(_) => self
+                .locations
+                .iter()
+                .any(|location| location.proxy_pass_to.is_mcp()),
+        };
+
+        is_here.then_some((id, own_path))
+    }
+
     /// Whether the path of a request names its resource in more than one way: an upstream may
     /// resolve a segment of it, or read it as a path of another location than the one it picks here.
     /// The rules the request would be held to are not the rules of what it would get, so it is
@@ -346,8 +388,8 @@ impl HttpEndpointInfo {
     /// the allow-lists, mTLS, `oauth`, a sign-in and `api_keys_auth`: an answer of any of them
     /// would tell that something is here, worth breaking into.
     ///
-    /// The paths of the proxy's own OAuth server, on an endpoint with `oauth:`, are of no
-    /// location: a `drop` location of `/` does not take them.
+    /// The paths of the proxy's own OAuth server, on an endpoint with `oauth:`, and of its sign-in
+    /// with Google are of no location: a `drop` location of `/` does not take them.
     ///
     /// `target`: the request target as received - with its query string, if it has one.
     pub fn drops(&self, target: &str) -> bool {
@@ -359,18 +401,16 @@ impl HttpEndpointInfo {
             return false;
         }
 
-        if self.oauth.is_some() {
-            let path = match target.find(['?', '#']) {
-                Some(end) => &target[..end],
-                None => target,
-            };
+        let path = match target.find(['?', '#']) {
+            Some(end) => &target[..end],
+            None => target,
+        };
 
-            if crate::oauth::route_oauth_path(path).is_some() {
-                return false;
-            }
+        if self.oauth.is_some() && crate::oauth::route_oauth_path(path).is_some() {
+            return false;
         }
 
-        true
+        self.own_sign_in_path(path).is_none()
     }
 
     /// Guards against HTTP/2 connection coalescing (and any cross-SNI
@@ -411,8 +451,14 @@ impl HttpEndpointInfo {
     }
 
     pub fn must_be_authorized<'s>(&'s self) -> Option<AuthorizationRequired<'s>> {
-        if let Some(g_auth) = self.g_auth.as_deref() {
-            return Some(AuthorizationRequired::GoogleAuth(g_auth));
+        match self.g_auth.as_ref() {
+            Some(EndpointGoogleAuth::OfSettings(id)) => {
+                return Some(AuthorizationRequired::GoogleAuth(id))
+            }
+            Some(EndpointGoogleAuth::OfSecureStore(id)) => {
+                return Some(AuthorizationRequired::GoogleSession(id))
+            }
+            None => {}
         }
 
         if self.ssl_certificate_id.is_some() {
@@ -530,18 +576,24 @@ mod client_cert_guard_tests {
 #[cfg(test)]
 mod drop_tests {
     use crate::{
-        configurations::{EndpointHttpHostString, ListenHttpEndpointType},
+        configurations::{EndpointGoogleAuth, EndpointHttpHostString, ListenHttpEndpointType},
         settings::HostSettings,
         settings_compiled::SettingsCompiled,
     };
 
     async fn endpoint() -> super::HttpEndpointInfo {
+        endpoint_with("http").await
+    }
+
+    /// `type_of_api`: of the location `/api`.
+    async fn endpoint_with(type_of_api: &str) -> super::HttpEndpointInfo {
         let host_settings: HostSettings = serde_yaml::from_str(
             [
                 "endpoint:",
                 "  type: http",
                 "locations:",
                 "- path: /api",
+                &format!("  type: {type_of_api}"),
                 "  proxy_pass_to: http://127.0.0.1:9000",
                 "- path: /",
                 "  type: drop",
@@ -593,5 +645,50 @@ mod drop_tests {
         assert!(endpoint.drops("/"));
         assert!(endpoint.drops("/oauth/tokens"));
         assert!(endpoint.drops("/.well-known/oauth-authorization-server-evil"));
+    }
+
+    /// Nor are the ones of the sign-in with Google. What an MCP client signs in through is there
+    /// only when there is an MCP server.
+    #[tokio::test]
+    async fn the_paths_of_the_sign_in_are_not_dropped() {
+        const OF_BROWSERS: [&str; 2] = ["/authorized?code=1&state=2", "/logout"];
+        const OF_MCP_CLIENTS: [&str; 4] = [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource/api",
+            "/claude/auth?client_id=x",
+            "/claude/auth/token",
+        ];
+
+        let of_settings = EndpointGoogleAuth::OfSettings("office".to_string());
+        let of_secure_store = EndpointGoogleAuth::OfSecureStore("office".to_string());
+
+        for (g_auth, type_of_api, of_browsers, of_mcp_clients) in [
+            (None, "mcp", true, true),
+            (Some(of_settings), "mcp", true, true),
+            (Some(of_secure_store.clone()), "http", false, true),
+            (Some(of_secure_store.clone()), "mcp", false, false),
+            (Some(of_secure_store), "mcp-h2", false, false),
+        ] {
+            let mut endpoint = endpoint_with(type_of_api).await;
+            endpoint.g_auth = g_auth;
+
+            for (paths, dropped) in [
+                (&OF_BROWSERS[..], of_browsers),
+                (&OF_MCP_CLIENTS[..], of_mcp_clients),
+            ] {
+                for path in paths {
+                    assert_eq!(
+                        endpoint.drops(path),
+                        dropped,
+                        "{path} {type_of_api} {:?}",
+                        endpoint.g_auth
+                    );
+                }
+            }
+
+            assert!(endpoint.drops("/"));
+            assert!(endpoint.drops("/claude"));
+            assert!(!endpoint.drops("/api"));
+        }
     }
 }

@@ -1,3 +1,8 @@
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+
+use crate::h1_utils::Http1ResponseBuilder;
+
 /// One response header the OAuth core wants set. Named rather than a `(String,
 /// String)` so the two sides can not be swapped at a call site.
 pub struct OAuthHeader {
@@ -102,4 +107,48 @@ impl OAuthHttpResponse {
         self.register_ip_failure = true;
         self
     }
+
+    /// The response as the h1 pipeline sends it.
+    pub fn h1_response(&self) -> Vec<u8> {
+        let mut builder =
+            Http1ResponseBuilder::new(self.status_code).add_content_type(self.content_type);
+
+        for header in self.headers.iter() {
+            builder = builder.add_header(header.name.as_str(), header.value.as_str());
+        }
+
+        builder.build_with_body(&self.body)
+    }
+
+    /// The response as the hyper path sends it.
+    pub fn hyper_response(&self) -> hyper::Response<BoxBody<Bytes, String>> {
+        let mut builder = hyper::Response::builder()
+            .status(self.status_code)
+            .header("content-type", self.content_type);
+
+        for header in self.headers.iter() {
+            builder = builder.header(header.name.as_str(), header.value.as_str());
+        }
+
+        match builder.body(boxed(self.body.clone())) {
+            Ok(response) => response,
+            // A header value the http crate refuses would otherwise panic here. The
+            // values are all built by this crate, so this is a guard rather than an
+            // expected path — but a panic in a request handler is not an option.
+            Err(err) => hyper::Response::builder()
+                .status(500)
+                .header("content-type", CONTENT_TYPE_JSON)
+                .body(boxed(super::error_body(
+                    super::ERROR_SERVER_ERROR,
+                    &format!("Can not build the oauth response. Err: {}", err),
+                )))
+                .expect("a status and one static header always build"),
+        }
+    }
+}
+
+fn boxed(body: Vec<u8>) -> BoxBody<Bytes, String> {
+    Full::from(Bytes::from(body))
+        .map_err(crate::to_hyper_error)
+        .boxed()
 }

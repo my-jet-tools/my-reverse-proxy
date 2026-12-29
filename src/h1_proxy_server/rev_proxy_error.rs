@@ -23,6 +23,9 @@ pub enum ProxyServerError {
     NotAuthorized,
     DropConnection,
     HttpResponse(Vec<u8>),
+    /// What the proxy answers itself, and the connection goes on: with the body of the request read
+    /// off it, a client which has sent one gets the answer for sure.
+    OwnAnswer(Vec<u8>),
     ProxyToHeaderMissing,
     ProxyToHeaderInvalid,
     ProxyToHostNotAllowed,
@@ -167,7 +170,7 @@ impl ProxyServerError {
             },
 
             // A fully-formed response the proxy itself produced — pass it through.
-            Self::HttpResponse(payload) => ErrorHandling {
+            Self::HttpResponse(payload) | Self::OwnAnswer(payload) => ErrorHandling {
                 page: Some(payload.as_slice()),
                 status_5xx: None,
                 register_ip_failure: false,
@@ -177,7 +180,7 @@ impl ProxyServerError {
 
     pub fn can_be_printed_as_debug(&self) -> bool {
         match self {
-            Self::HttpResponse(_) => {
+            Self::HttpResponse(_) | Self::OwnAnswer(_) => {
                 return false;
             }
             Self::LocationIsNotFound => {

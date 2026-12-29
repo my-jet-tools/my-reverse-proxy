@@ -14,9 +14,9 @@ gateway server lets in (`/api/gateway-server/v1/...`, `/api/gateway-connections/
 (`/api/secure-settings/v1/...`), the admin mode of MCP
 (`/api/mcp/v1/admin-mode`), the pool of network keys by id (`/api/network-keys/v1/...`) which sources
 are read with and proxied bodies are encrypted with (`network_key:` of an endpoint for its clients, of
-a location for its upstream), and `bin/encrypted_call` to send the calls. Body encryption is FlUrl's
-and my-http-server's: the proxy has none of its own. Not built yet: the other parameters of the
-store.
+a location for its upstream), the ways to sign in with Google (`/api/google-auth/v1/...`), and
+`bin/encrypted_call` to send the calls. Body encryption is FlUrl's and my-http-server's: the proxy
+has none of its own. Not built yet: the other parameters of the store.
 
 ## Two keys
 
@@ -90,6 +90,9 @@ curl -X POST --unix-socket /var/run/my-reverse-proxy/control.sock http://localho
   - the encryption key for Google sessions, which today is the `session_key` of
     `global_settings.connection_settings`;
   - the client secret of a Google login (`g_auth.<id>.client_secret`);
+  - the ways to sign in with Google, for MCP servers and web applications - built: the OAuth client of
+    Google with its secret, who is let in and for how long, by their ids; an endpoint names one with
+    `google_auth: <id>`. See "Google sign-in" below;
   - the secrets of an `oauth:` block for MCP connectors: `client_secret`, `consent_password` and the
     key that signs the tokens. Today a generated signing key is written as plain JSON to
     `~/.my-reverse-proxy-oauth/<id>.json`;
@@ -228,6 +231,22 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
   the key of its upstream side: `src/encrypted_location.rs`, README "Network keys by id and
   locations". Opening a body and the replay check are my-http-server's
   `BodyEncryptionKeys::open_request_body`.
+
+## Google sign-in
+
+| Route (encrypted, `POST`) | Body | Answer |
+|---|---|---|
+| `/api/google-auth/v1/set` | `{id, client_id, client_secret?, emails?, domains?, same_ip_session_expiration, other_ip_session_expiration, whitelist?: [{email, ip}]}` | what is kept, without the secret; `409` when `g_auth` of the settings has the id |
+| `/api/google-auth/v1/delete` | `{id}` | `{id, deleted}` |
+| `/api/google-auth/v1/list` | `{}` | `{google_auth: [...]}`, without the secrets |
+
+- Kept in the store as `google_auths` (tag 9). `client_secret` left out - the one which is kept for this
+  `client_id` stays; it is in no answer, and MCP has no tool for any of it.
+- Who has signed in is kept in a file next to the store, `<store>.sessions`: `MRPG`, a version byte, a
+  nonce and AES-256-GCM of the protobuf, under a key derived from the files key with HKDF-SHA-256 - with
+  an info of its own, so neither file opens as the other. It is read by the initialize which opens the
+  store, and written at every sign-in.
+- What it does, and who is let in: [google-sessions.md](google-sessions.md).
 
 ## Secure settings
 

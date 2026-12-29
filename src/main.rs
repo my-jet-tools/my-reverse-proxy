@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Duration};
 use rust_extensions::MyTimer;
 use timers::{
     CloudflareIpRangesTimer, CrlRefresherTimer, EndpointRpsTimer, GatewaySyncCertsTimer,
-    GcConnectionsTimer, GcPoolsTimer, IpBlocklistGcTimer, MetricsTimer, PoolSupervisorTimer,
-    ResolveDomainsIpTimer, SslCertsRefreshTimer, TrafficTimer,
+    GcConnectionsTimer, GcPoolsTimer, GoogleSessionsTimer, IpBlocklistGcTimer, MetricsTimer,
+    PoolSupervisorTimer, ResolveDomainsIpTimer, SslCertsRefreshTimer, TrafficTimer,
 };
 
 mod access_log;
@@ -21,6 +21,7 @@ mod configurations;
 mod consts;
 //mod crl;
 mod google_auth;
+mod google_sessions;
 mod http_client_connectors;
 mod http_content_source;
 mod http_proxy_pass;
@@ -149,6 +150,8 @@ async fn start_proxy() -> Result<(), String> {
 
     // The networks of Cloudflare, read again every hour (the first read is at startup, above).
     my_timer.register_timer("Cloudflare IP ranges", Arc::new(CloudflareIpRangesTimer));
+
+    my_timer.register_timer("Google sessions", Arc::new(GoogleSessionsTimer));
 
     my_timer.start();
 

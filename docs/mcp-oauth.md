@@ -6,6 +6,11 @@ into, how a request flows through it, and what it does and does not protect.
 Written for the "Add custom connector" dialog on claude.ai, but nothing in it is
 Claude-specific — it is a plain OAuth 2.1 authorization server with PKCE.
 
+Claude Code and claude.ai can do without the client id and the secret: with a
+`google_auth` which is set over the encrypted API people sign in with Google, and the
+MCP server is told who comes. That is [google-sessions.md](google-sessions.md), built on
+the same protocol code.
+
 ## Purpose
 
 An MCP server behind the proxy typically does no authentication at all: it
@@ -281,7 +286,8 @@ consent screen.
   client: a token of one block is not accepted by another.
 - **No per-user identity.** The consent password is a single shared secret, like
   a key of `api_keys`. Tokens carry no user, so `allowed_users` is not driven by OAuth.
-  For user identity use `google_auth` or client certificates.
+  For user identity use `google_auth` ([google-sessions.md](google-sessions.md)) or client
+  certificates.
 - **No revocation endpoint.** Stateless tokens cannot be revoked individually;
   rotating `signing_key` (or deleting `signing_key_file`) invalidates all of
   them at once, from the next reload of the settings or start of the proxy.
@@ -302,7 +308,7 @@ consent screen.
 | 401 with `error="invalid_token"` on a fresh token           | Audience mismatch — the token was minted for a different location on the same host, or at another endpoint with the same `oauth:` block. |
 
 Timeouts on the Claude side are 10 s for discovery and token requests and 30 s
-for refresh; its traffic comes from `160.79.104.0/21`.
+for refresh; its traffic comes from `160.79.104.0/21` and `153.61.208.0/20`.
 
 ## Files involved
 
@@ -317,7 +323,9 @@ for refresh; its traffic comes from `160.79.104.0/21`.
   - `bearer_gate.rs` — the 401 challenge and audience binding.
   - `metadata.rs`, `base_url.rs` — the two discovery documents and the issuer.
   - `token_signer.rs`, `hmac_sha256.rs`, `pkce.rs`, `secrets.rs` — the crypto.
-  - `auth_codes.rs`, `auth_codes_inner.rs` — the in-memory code store.
+  - `one_time_codes.rs` — the in-memory code store.
+  - `code_request.rs`, `mcp_client.rs` — the code request, and the clients with no
+    secret: of [google-sessions.md](google-sessions.md).
   - `signing_key_storage.rs` — the key that has to outlive a restart.
   - `form.rs`, `oauth_request.rs`, `oauth_response.rs`, `oauth_error.rs` —
     form-urlencoded parsing and the request/response shapes.

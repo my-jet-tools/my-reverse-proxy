@@ -3,6 +3,8 @@ pub use resolve_email::*;
 
 pub const AUTHORIZED_PATH: &str = "/authorized";
 pub const LOGOUT_PATH: &str = "/logout";
+mod google_endpoints;
+pub use google_endpoints::*;
 mod handle_google_auth;
 mod sign_in_cookie;
 pub use sign_in_cookie::*;
@@ -17,3 +19,6 @@ pub use handle_google_auth::*;
 
 mod utils;
 pub use utils::*;
+
+#[cfg(test)]
+pub mod test_google;

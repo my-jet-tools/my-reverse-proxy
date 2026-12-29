@@ -1,4 +1,15 @@
-use crate::consts::AUTHORIZED_COOKIE_NAME;
+use crate::{
+    consts::AUTHORIZED_COOKIE_NAME,
+    google_sessions::{SESSION_COOKIE_NAME, SIGN_IN_COOKIE_NAME},
+};
+
+/// The cookies of the proxy itself: the sign-in through a `g_auth` block of the settings, and the
+/// two of [`crate::google_sessions`].
+const OWN_COOKIES: [&str; 3] = [
+    AUTHORIZED_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SIGN_IN_COOKIE_NAME,
+];
 
 /// `Set-Cookie` which keeps a sign-in of `email` through the `g_auth` block `g_auth_id`.
 /// `for_other_sites`: the endpoint has `allowed_origins`.
@@ -6,7 +17,7 @@ pub fn sign_in_cookie(g_auth_id: &str, email: &str, for_other_sites: bool) -> St
     format!(
         "{AUTHORIZED_COOKIE_NAME}={}; {}",
         super::token::generate(g_auth_id, email),
-        attributes(for_other_sites)
+        sign_in_cookie_attributes(for_other_sites)
     )
 }
 
@@ -14,7 +25,7 @@ pub fn sign_in_cookie(g_auth_id: &str, email: &str, for_other_sites: bool) -> St
 pub fn signed_out_cookie(for_other_sites: bool) -> String {
     format!(
         "{AUTHORIZED_COOKIE_NAME}=; Max-Age=0; {}",
-        attributes(for_other_sites)
+        sign_in_cookie_attributes(for_other_sites)
     )
 }
 
@@ -24,7 +35,7 @@ pub fn signed_out_cookie(for_other_sites: bool) -> String {
 /// on another one. The pages of the sites of `allowed_origins` call the endpoint on behalf of its
 /// user, so there it comes with the requests of other sites as well, and it is the check of
 /// `Origin` which tells the listed sites from the rest.
-fn attributes(for_other_sites: bool) -> &'static str {
+pub fn sign_in_cookie_attributes(for_other_sites: bool) -> &'static str {
     if for_other_sites {
         "Path=/; HttpOnly; Secure; SameSite=None"
     } else {
@@ -65,7 +76,9 @@ fn is_sign_in(pair: &[u8]) -> bool {
         None => pair,
     };
 
-    name.trim_ascii() == AUTHORIZED_COOKIE_NAME.as_bytes()
+    let name = name.trim_ascii();
+
+    OWN_COOKIES.iter().any(|own| name == own.as_bytes())
 }
 
 #[cfg(test)]
@@ -106,6 +119,10 @@ mod tests {
             ),
             ("a=1; x-authorized =token", "a=1"),
             ("a=1; x-authorized", "a=1"),
+            (
+                "__Host-mrp-session=token; a=1; __Host-mrp-sign-in=nonce",
+                "a=1",
+            ),
         ] {
             assert_eq!(
                 without_sign_in(cookies.as_bytes()).as_deref(),
@@ -123,6 +140,7 @@ mod tests {
             "a=1;b=2;; c=\"3\"",
             "x-authorized-by=somebody; my-x-authorized=1",
             "a=x-authorized",
+            "mrp-session=1; __Host-session=2; __host-mrp-session=3",
         ] {
             assert_eq!(without_sign_in(cookies.as_bytes()), None, "{cookies}");
         }

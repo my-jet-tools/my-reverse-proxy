@@ -410,7 +410,10 @@ impl HttpEndpointInfoModel {
             // Same second pass as `ssl_cert_missing`.
             client_cert_missing: false,
             client_cert_unlimited_expiration: endpoint.client_certificate_unlimited_expiration,
-            g_auth: endpoint.g_auth.clone(),
+            g_auth: endpoint
+                .g_auth
+                .as_ref()
+                .map(|g_auth| g_auth.id().to_string()),
             cloudflare: endpoint.cloudflare.as_setting(),
             cloudflare_ranges_missing: endpoint.cloudflare
                 == crate::cloudflare::CloudflareMode::Always

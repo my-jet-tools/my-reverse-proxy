@@ -18,6 +18,10 @@ pub const ERROR_UNSUPPORTED_GRANT_TYPE: &str = "unsupported_grant_type";
 pub const ERROR_UNSUPPORTED_RESPONSE_TYPE: &str = "unsupported_response_type";
 pub const ERROR_INVALID_TOKEN: &str = "invalid_token";
 pub const ERROR_SERVER_ERROR: &str = "server_error";
+/// RFC 8707: the `resource` is none of this server.
+pub const ERROR_INVALID_TARGET: &str = "invalid_target";
+pub const ERROR_ACCESS_DENIED: &str = "access_denied";
+pub const ERROR_TEMPORARILY_UNAVAILABLE: &str = "temporarily_unavailable";
 
 pub fn oauth_error_response(
     status_code: u16,

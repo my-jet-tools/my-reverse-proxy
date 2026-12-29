@@ -10,51 +10,76 @@ pub const PROTECTED_RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected
 pub const AUTHORIZE_PATH: &str = "/oauth/authorize";
 pub const TOKEN_PATH: &str = "/oauth/token";
 
-/// The endpoints the proxy answers itself when an endpoint has an `oauth:`
-/// block. Everything else on the endpoint is proxied, behind the bearer gate.
+/// Where an authorization server of the proxy is.
+pub struct OAuthPaths {
+    pub authorize: &'static str,
+    pub token: &'static str,
+}
+
+/// The one of an `oauth:` block.
+pub const OAUTH_BLOCK_PATHS: OAuthPaths = OAuthPaths {
+    authorize: AUTHORIZE_PATH,
+    token: TOKEN_PATH,
+};
+
+/// The paths of an authorization server the proxy answers itself. Everything else on
+/// the endpoint is proxied, behind the bearer gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuthRoute {
     AuthorizationServerMetadata,
     ProtectedResourceMetadata {
-        /// The path of the resource the document describes, normalised with a
-        /// leading slash and no trailing one.
+        /// The path of the resource the document describes. On an endpoint with an
+        /// `oauth:` block normalised, with a leading slash and no trailing one.
         resource_path: String,
     },
     Authorize,
     Token,
 }
 
-/// Decides whether a request path belongs to the OAuth server rather than to a
-/// configured location.
+/// Decides whether a request path belongs to the OAuth server of an `oauth:` block
+/// rather than to a configured location.
 ///
 /// Matched case-insensitively and before `find_location`, which is what makes
 /// `/.well-known/...` reachable at all — it matches no location and would
 /// otherwise be answered with the 503 "location is not found" page.
 pub fn route_oauth_path(path: &str) -> Option<OAuthRoute> {
-    if path.eq_ignore_ascii_case(AUTHORIZE_PATH) {
-        return Some(OAuthRoute::Authorize);
+    match OAUTH_BLOCK_PATHS.route(path)? {
+        OAuthRoute::ProtectedResourceMetadata { resource_path } => {
+            Some(OAuthRoute::ProtectedResourceMetadata {
+                resource_path: normalize_resource_path(&resource_path),
+            })
+        }
+        route => Some(route),
     }
+}
 
-    if path.eq_ignore_ascii_case(TOKEN_PATH) {
-        return Some(OAuthRoute::Token);
+impl OAuthPaths {
+    /// What of the authorization server is at `path`. The path of a resource is as
+    /// the client wrote it.
+    pub fn route(&self, path: &str) -> Option<OAuthRoute> {
+        if path.eq_ignore_ascii_case(self.authorize) {
+            return Some(OAuthRoute::Authorize);
+        }
+
+        if path.eq_ignore_ascii_case(self.token) {
+            return Some(OAuthRoute::Token);
+        }
+
+        // RFC 8414 places the metadata of an issuer that has a path component at
+        // `/.well-known/oauth-authorization-server/<path>`. This issuer has no path,
+        // but clients probe the suffixed form too, so both are answered.
+        if matches_with_suffix(path, AS_METADATA_PATH).is_some()
+            || matches_with_suffix(path, OPENID_CONFIGURATION_PATH).is_some()
+        {
+            return Some(OAuthRoute::AuthorizationServerMetadata);
+        }
+
+        let resource_path = matches_with_suffix(path, PROTECTED_RESOURCE_METADATA_PATH)?;
+
+        Some(OAuthRoute::ProtectedResourceMetadata {
+            resource_path: resource_path.to_string(),
+        })
     }
-
-    // RFC 8414 places the metadata of an issuer that has a path component at
-    // `/.well-known/oauth-authorization-server/<path>`. This issuer has no path,
-    // but clients probe the suffixed form too, so both are answered.
-    if matches_with_suffix(path, AS_METADATA_PATH).is_some()
-        || matches_with_suffix(path, OPENID_CONFIGURATION_PATH).is_some()
-    {
-        return Some(OAuthRoute::AuthorizationServerMetadata);
-    }
-
-    if let Some(suffix) = matches_with_suffix(path, PROTECTED_RESOURCE_METADATA_PATH) {
-        return Some(OAuthRoute::ProtectedResourceMetadata {
-            resource_path: normalize_resource_path(suffix),
-        });
-    }
-
-    None
 }
 
 /// `Some(suffix)` when `path` is `prefix`, or `prefix` followed by a further

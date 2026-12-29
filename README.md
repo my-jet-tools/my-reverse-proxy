@@ -1678,7 +1678,10 @@ certificate refuse a TLS connection at the handshake, before a path is known.
 The paths of the proxy's own OAuth server (`/.well-known/oauth-…`,
 `/.well-known/openid-configuration`, `/oauth/authorize`, `/oauth/token`), on an
 endpoint with `oauth:`, are of no location: a drop location of `/` does not take
-them, so the clients of the endpoint's other locations still sign in.
+them, so the clients of the endpoint's other locations still sign in. Nor does it
+take the ones of a [Google sign-in for MCP
+servers](#google-sign-in-for-mcp-servers-and-web-applications): `/authorized`,
+`/logout`, `/claude/auth`, `/claude/auth/token` and the same `/.well-known/…`.
 
 Drop locations:
 - answer `400` to the `load_balancer` of an endpoint, which would take a closed connection for a
@@ -2333,6 +2336,62 @@ requests").
 
 `google_auth` works on `https` and `https2` endpoints. An endpoint of another type which names it serves nobody: see "An endpoint which can not apply an access setting".
 
+### Google sign-in for MCP servers and web applications
+
+A `g_auth` block signs browsers in. For MCP servers - and for web applications on the same terms - name an id which
+is no block of `g_auth`:
+
+```yaml
+hosts:
+  "mcp.example.com:443":
+    endpoint:
+      type: https2
+      ssl_certificate: my_ssl_cert
+      google_auth: jetdev
+    locations:
+    - path: /jetdev
+      type: mcp-h2
+      proxy_pass_to: http://10.0.0.5:8000/mcp
+```
+
+What it is, is set over the encrypted API of the control port, and kept in the secure store (see "Initialize: the files
+key and the network keys"):
+
+```sh
+encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetdev.json
+```
+
+```json
+{
+  "id": "jetdev",
+  "client_id": "....apps.googleusercontent.com",
+  "client_secret": "...",
+  "emails": ["ivan@gmail.com"],
+  "domains": ["company.com"],
+  "same_ip_session_expiration": 10080,
+  "other_ip_session_expiration": 1440,
+  "whitelist": [{"email": "ivan@gmail.com", "ip": "203.0.113.5"}]
+}
+```
+
+- A person signs in with Google in the browser, and lets their Claude in with a button, once for every MCP server.
+  `.mcp.json` holds the address of the server alone: no client id, no secret. The services behind the proxy do no
+  authentication, and get the email in `X-Forwarded-User`.
+- Both expirations are in minutes. From an address a person has signed in from they are let in for
+  `same_ip_session_expiration` after their last sign-in there - one sign-in is enough for all of their MCP servers -,
+  from any other one for `other_ip_session_expiration` after the session was issued. Whoever comes from an address of
+  `whitelist` is let in as its email with no sign-in.
+- `emails` and `domains` are who is let in. Taken out of them, a person is signed out at once.
+- Register `https://<host>[:<port>]/authorized` of every such endpoint as a redirect URI of the client at Google.
+- `client_secret` can be left out when something else is changed: the one which is kept stays.
+  `/api/google-auth/v1/list` (`{}`) gives back all but the secret, `/api/google-auth/v1/delete` (`{"id": "jetdev"}`)
+  removes it.
+- The sessions are kept in an encrypted file next to the secure store, and go on after a restart. Until
+  `POST /api/initialize` the endpoint answers `503`: nobody is asked to sign in again because of it.
+- The clients which are let in this way are Claude Code and claude.ai. An endpoint has either this or `oauth`.
+
+How it works, the rules in full and the paths the proxy answers itself:
+[docs/google-sessions.md](docs/google-sessions.md).
 
 
 ## OAuth 2.1 authorization server
@@ -2343,7 +2402,10 @@ connector" dialog on claude.ai is the motivating one — can reach an upstream
 that does no authentication of its own.
 
 Prefer `api_keys_auth` (see [API keys](#api-keys)) whenever the client can be
-configured with a static key in a header. Use `oauth` when it cannot.
+configured with a static key in a header. Use `oauth` when it cannot. When the
+service has to know who comes, let people sign in with Google: Claude needs
+neither a client id nor a secret then (see [Google sign-in for MCP servers and
+web applications](#google-sign-in-for-mcp-servers-and-web-applications)).
 
 ```yaml
 oauth:

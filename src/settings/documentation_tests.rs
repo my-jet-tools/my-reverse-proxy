@@ -9,7 +9,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use super::*;
 
-const DOCUMENTS: [(&str, &str); 6] = [
+const DOCUMENTS: [(&str, &str); 7] = [
     ("README.md", include_str!("../../README.md")),
     ("docs/api-keys.md", include_str!("../../docs/api-keys.md")),
     (
@@ -23,6 +23,10 @@ const DOCUMENTS: [(&str, &str); 6] = [
     (
         "docs/gateway-protocol.md",
         include_str!("../../docs/gateway-protocol.md"),
+    ),
+    (
+        "docs/google-sessions.md",
+        include_str!("../../docs/google-sessions.md"),
     ),
     ("docs/mcp-oauth.md", include_str!("../../docs/mcp-oauth.md")),
 ];

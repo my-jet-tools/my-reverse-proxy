@@ -195,11 +195,18 @@ gzipped JSON-RPC message. Do not enable it on MCP locations.
 
 ### Auth
 
-`google_auth` redirects to a browser login — a programmatic MCP client just
-fails on the 302. Use the endpoint's `oauth` block (the proxy's own OAuth 2.1
-server; it strips the `authorization` header before the upstream, as the MCP
-authorization spec requires), `api_keys_auth` - a key in `X-Api-Key` - or no
-proxy-level auth at all. See [mcp-oauth.md](mcp-oauth.md).
+A `google_auth` which names a `g_auth` block answers with a page for a browser —
+a programmatic MCP client can do nothing with it. What signs MCP clients in is:
+
+- a `google_auth` which is set over the encrypted API: people sign in with Google,
+  Claude Code and claude.ai are let in as them, and the MCP server gets the email in
+  `X-Forwarded-User`. See [google-sessions.md](google-sessions.md);
+- the endpoint's `oauth` block, the proxy's own OAuth 2.1 server for a client with an
+  id and a secret. See [mcp-oauth.md](mcp-oauth.md);
+- `api_keys_auth`: a key in `X-Api-Key`.
+
+The first two strip the `authorization` header before the upstream, as the MCP
+authorization spec requires.
 
 `api_keys_auth` works on `mcp` and `mcp-h2` alike — the h1 pipeline and the hyper
 path enforce the same check. The keys can be written into the dynamic settings

@@ -1,6 +1,10 @@
 use crate::{
-    configurations::*, google_auth::SignInOutcome, h1_utils::*,
-    http_proxy_pass::HttpProxyPassIdentity, network_stream::*,
+    configurations::*,
+    google_auth::SignInOutcome,
+    google_sessions::{check_request, CheckedRequest, RequestToCheck},
+    h1_utils::*,
+    http_proxy_pass::HttpProxyPassIdentity,
+    network_stream::*,
 };
 
 use rust_extensions::slice_of_u8_utils::SliceOfU8Ext;
@@ -89,6 +93,31 @@ impl<TNetworkReadPart: NetworkStreamReadPart + Send + Sync + 'static> H1Reader<T
                         SignInOutcome::NotAllowed => Err(ProxyServerError::NotAuthorized),
                         SignInOutcome::Page(page) => {
                             Err(ProxyServerError::HttpResponse(page.h1_response()))
+                        }
+                    };
+                }
+                AuthorizationRequired::GoogleSession(google_auth_id) => {
+                    let payload = self.loop_buffer.get_data();
+                    let (method, _) = http_headers.get_first_line(payload).get_verb_and_path();
+
+                    let request = RequestToCheck {
+                        endpoint: endpoint_info,
+                        connection_ip: &http_connection_info.connection_ip,
+                        method,
+                        authorization: http_headers
+                            .find_header_value_str(payload, b"authorization"),
+                        request: &HttpHeadersReader {
+                            http_headers,
+                            payload,
+                        },
+                    };
+
+                    return match check_request(google_auth_id, &request) {
+                        CheckedRequest::Of(email) => {
+                            Ok(Some(HttpProxyPassIdentity::GoogleUser(email)))
+                        }
+                        CheckedRequest::Answered(response) => {
+                            Err(ProxyServerError::OwnAnswer(response.h1_response()))
                         }
                     };
                 }

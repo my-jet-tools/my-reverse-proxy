@@ -1,9 +1,10 @@
 use crate::configurations::HttpEndpointInfo;
-use crate::h1_utils::{Http1Headers, Http1ResponseBuilder};
+use crate::google_sessions::{answer_own_path, OwnRequest};
+use crate::h1_utils::Http1Headers;
 use crate::network_stream::*;
 use crate::oauth::*;
 
-use super::super::{H1Reader, HttpConnectionInfo};
+use super::super::{H1Reader, HttpConnectionInfo, HttpHeadersReader};
 use super::encrypted::{WholeBodyRefusal, WholeBodySink};
 
 /// Largest request body the OAuth endpoints will read into memory. A token
@@ -12,9 +13,10 @@ const MAX_OAUTH_BODY: usize = 64 * 1024;
 
 /// What the gate decided about a request on an oauth-enabled endpoint.
 pub enum OAuthGateOutcome {
-    /// Either the endpoint has no `oauth:` block, or the request carries a
-    /// valid access token. The request body has NOT been touched, so the normal
-    /// path can stream it to the upstream.
+    /// Nothing of it is for the proxy itself, and it may go on: the endpoint has no
+    /// `oauth:` block, or the request carries a valid access token of it. The
+    /// request body has NOT been touched, so the normal path can stream it to the
+    /// upstream.
     Proceed,
     /// The proxy answers this one itself. The head of the request is off the
     /// connection.
@@ -47,6 +49,22 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
     http_connection_info: &HttpConnectionInfo,
     request_headers: &Http1Headers,
 ) -> OAuthGateOutcome {
+    if let Some((google_auth_id, request)) = own_sign_in_request(
+        h1_reader,
+        endpoint_info,
+        http_connection_info,
+        request_headers,
+    ) {
+        return answer_own_sign_in_path(
+            h1_reader,
+            endpoint_info,
+            request_headers,
+            google_auth_id,
+            request,
+        )
+        .await;
+    }
+
     let Some(oauth_id) = endpoint_info.oauth.as_deref() else {
         return OAuthGateOutcome::Proceed;
     };
@@ -86,33 +104,10 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
     };
 
     // An OAuth endpoint: read the body (the token endpoint's parameters live in
-    // it) and answer from the core. At most `MAX_OAUTH_BODY`, and within the
-    // endpoint's `read_timeout` as a whole: a client which sends its form a byte
-    // now and then does not hold the connection.
-    h1_reader.loop_buffer.commit_read(request_headers.end);
-
-    let content_length = request_headers.content_length;
-    let mut sink = WholeBodySink::new(content_length, MAX_OAUTH_BODY, None);
-
-    let read = tokio::time::timeout(
-        endpoint_info.timeouts.read_timeout,
-        h1_reader.transfer_body(0, &mut sink, content_length),
-    )
-    .await;
-
-    let body = match (read, sink.into_body()) {
-        (Ok(Ok(_)), Ok(body)) => body,
-        (_, Err(WholeBodyRefusal::TooLarge)) => {
-            return OAuthGateOutcome::Answered {
-                response: build_response_bytes(&oauth_error_response(
-                    413,
-                    ERROR_INVALID_REQUEST,
-                    "The request body is too large for an oauth endpoint",
-                )),
-                body: OAuthRequestBody::ReadInPart,
-            };
-        }
-        _ => return OAuthGateOutcome::Close,
+    // it) and answer from the core.
+    let body = match read_body(h1_reader, endpoint_info, request_headers).await {
+        Ok(body) => body,
+        Err(outcome) => return outcome,
     };
 
     let location_paths: Vec<&str> = endpoint_info
@@ -138,8 +133,93 @@ pub async fn run_oauth_gate<TReadPart: NetworkStreamReadPart + Send + Sync + 'st
     register_credential_failure(http_connection_info, &response);
 
     OAuthGateOutcome::Answered {
-        response: build_response_bytes(&response),
+        response: response.h1_response(),
         body: OAuthRequestBody::Read,
+    }
+}
+
+/// A request for one of the paths of the sign-in with Google, all of it but the
+/// body, and the id of the way people sign in by. `None`: it is for something else.
+/// See [`crate::google_sessions`].
+fn own_sign_in_request<'s, TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+    h1_reader: &H1Reader<TReadPart>,
+    endpoint_info: &'s HttpEndpointInfo,
+    http_connection_info: &HttpConnectionInfo,
+    request_headers: &Http1Headers,
+) -> Option<(&'s str, OwnRequest)> {
+    let buffer = h1_reader.loop_buffer.get_data();
+    let first_line = request_headers.get_first_line(buffer);
+    let (method, path, _) = first_line.get_verb_path_and_query();
+
+    let (google_auth_id, own_path) = endpoint_info.own_sign_in_path(path)?;
+
+    let request = OwnRequest::read(
+        own_path,
+        endpoint_info,
+        &http_connection_info.connection_ip,
+        method,
+        request_headers.find_header_value_str(buffer, b"content-type"),
+        &HttpHeadersReader {
+            http_headers: request_headers,
+            payload: buffer,
+        },
+    );
+
+    Some((google_auth_id, request))
+}
+
+async fn answer_own_sign_in_path<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+    h1_reader: &mut H1Reader<TReadPart>,
+    endpoint_info: &HttpEndpointInfo,
+    request_headers: &Http1Headers,
+    google_auth_id: &str,
+    mut request: OwnRequest,
+) -> OAuthGateOutcome {
+    request.body = match read_body(h1_reader, endpoint_info, request_headers).await {
+        Ok(body) => body,
+        Err(outcome) => return outcome,
+    };
+
+    let response = answer_own_path(endpoint_info, google_auth_id, &request).await;
+
+    OAuthGateOutcome::Answered {
+        response: response.h1_response(),
+        body: OAuthRequestBody::Read,
+    }
+}
+
+/// Takes the head of the request off the connection, and its body with it. At most
+/// `MAX_OAUTH_BODY`, and within the endpoint's `read_timeout` as a whole: a client
+/// which sends its form a byte now and then does not hold the connection. `Err`:
+/// what the request comes to instead.
+async fn read_body<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
+    h1_reader: &mut H1Reader<TReadPart>,
+    endpoint_info: &HttpEndpointInfo,
+    request_headers: &Http1Headers,
+) -> Result<Vec<u8>, OAuthGateOutcome> {
+    h1_reader.loop_buffer.commit_read(request_headers.end);
+
+    let content_length = request_headers.content_length;
+    let mut sink = WholeBodySink::new(content_length, MAX_OAUTH_BODY, None);
+
+    let read = tokio::time::timeout(
+        endpoint_info.timeouts.read_timeout,
+        h1_reader.transfer_body(0, &mut sink, content_length),
+    )
+    .await;
+
+    match (read, sink.into_body()) {
+        (Ok(Ok(_)), Ok(body)) => Ok(body),
+        (_, Err(WholeBodyRefusal::TooLarge)) => Err(OAuthGateOutcome::Answered {
+            response: oauth_error_response(
+                413,
+                ERROR_INVALID_REQUEST,
+                "The request body is too large for an oauth endpoint",
+            )
+            .h1_response(),
+            body: OAuthRequestBody::ReadInPart,
+        }),
+        _ => Err(OAuthGateOutcome::Close),
     }
 }
 
@@ -184,7 +264,7 @@ fn answer<TReadPart: NetworkStreamReadPart + Send + Sync + 'static>(
     register_credential_failure(http_connection_info, &response);
 
     OAuthGateOutcome::Answered {
-        response: build_response_bytes(&response),
+        response: response.h1_response(),
         body: OAuthRequestBody::Unread,
     }
 }
@@ -251,17 +331,6 @@ impl RequestFacts {
                 .map(|value| value.to_string()),
         }
     }
-}
-
-fn build_response_bytes(response: &OAuthHttpResponse) -> Vec<u8> {
-    let mut builder =
-        Http1ResponseBuilder::new(response.status_code).add_content_type(response.content_type);
-
-    for header in response.headers.iter() {
-        builder = builder.add_header(header.name.as_str(), header.value.as_str());
-    }
-
-    builder.build_with_body(&response.body)
 }
 
 /// A wrong consent password or client secret is credential guessing, so it goes

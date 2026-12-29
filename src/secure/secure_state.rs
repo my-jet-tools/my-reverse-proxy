@@ -4,6 +4,7 @@ use arc_swap::ArcSwapOption;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use super::*;
+use crate::{google_sessions::GoogleSessions, oauth::now_unix_seconds};
 
 /// The secure side of the proxy: whether it is initialized, the store it opened, the network keys
 /// and the private keys. See docs/secure-parameters.md.
@@ -27,7 +28,14 @@ pub struct SecureState {
     /// The pool of network keys: sources are read with them, and a location with `network_key:`
     /// decrypts the request bodies it passes on with them. Read at every such read and request.
     pub network_key_pool: Arc<NetworkKeyPool>,
+    /// The ways people sign in with Google. Read at every request of an endpoint which names one.
+    pub google_auths: Arc<GoogleAuths>,
+    /// Who has signed in by them: an encrypted file next to the store.
+    pub google_sessions: Arc<GoogleSessions>,
 }
+
+/// What the name of the file with the sessions adds to the one of the store.
+const SESSIONS_FILE_END: &str = ".sessions";
 
 /// The store `POST /api/initialize` opened, and the files key it opened it with: kept in memory
 /// until the process stops, and written nowhere. `model` is what the file holds now.
@@ -103,6 +111,8 @@ impl SecureState {
             private_keys: Arc::new(PrivateKeys::new()),
             gateway_authorized_keys: Arc::new(AuthorizedKeys::new()),
             network_key_pool: Arc::new(NetworkKeyPool::new()),
+            google_auths: Arc::new(GoogleAuths::new()),
+            google_sessions: Arc::new(GoogleSessions::new()),
         }
     }
 
@@ -212,10 +222,20 @@ impl SecureState {
             private_keys_of(&path, &model.private_keys).map_err(InitializeError::Failed)?;
         let authorized_keys = authorized_keys_of(&path, &model.gateway_authorized_keys)
             .map_err(InitializeError::Failed)?;
+        let google_auths =
+            google_auths_of(&path, &model.google_auths).map_err(InitializeError::Failed)?;
+
+        // The sessions go first: with the ways to sign in there, a request which shows a session
+        // is told that it is over when it is not found.
+        self.google_sessions
+            .open(format!("{path}{SESSIONS_FILE_END}"), files_key.clone())
+            .await;
 
         self.set_network_keys(pool);
         self.private_keys.set_all(private_keys);
         self.gateway_authorized_keys.set_all(authorized_keys);
+        self.google_auths.set_all(google_auths);
+        self.clean_up_google_sessions().await;
         self.opened.store(Some(Arc::new(OpenedStore {
             path,
             files_key,
@@ -223,6 +243,14 @@ impl SecureState {
         })));
 
         Ok(outcome)
+    }
+
+    /// Takes away the sessions of the sign-ins with Google which let nobody in any more: their time
+    /// is out, or the person is not let in. Before initialize there are none.
+    pub async fn clean_up_google_sessions(&self) {
+        self.google_sessions
+            .clean_up(&self.google_auths, now_unix_seconds())
+            .await;
     }
 
     /// The keys of the pool in memory: all of them for reading and the locations, `default` for the
@@ -434,6 +462,77 @@ impl SecureState {
         .await
     }
 
+    /// The ways people sign in with Google, by their ids in order: none before initialize.
+    pub fn stored_google_auths(&self) -> Vec<StoredGoogleAuth> {
+        match self.opened.load().as_ref() {
+            Some(opened) => opened.model.lock().google_auths.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Keeps `google_auth` - as [`GoogleAuthInput::check`] leaves it - in the store, in place of
+    /// the one of its id. With no secret in it, the one which is kept for this OAuth client stays.
+    /// The next request is let in by it, and the sessions of who is not are over.
+    pub async fn set_google_auth(
+        &self,
+        mut google_auth: StoredGoogleAuth,
+    ) -> Result<(), SecureStoreError> {
+        let changed = self
+            .change_store(|model| {
+                let kept = model
+                    .google_auths
+                    .iter()
+                    .find(|itm| itm.id == google_auth.id);
+
+                if google_auth.client_secret.is_empty() {
+                    let kept = kept
+                        .filter(|kept| kept.client_id == google_auth.client_id)
+                        .ok_or_else(|| {
+                            SecureStoreError::Invalid(
+                                "client_secret is needed: none is kept for this client_id"
+                                    .to_string(),
+                            )
+                        })?;
+
+                    google_auth.client_secret = kept.client_secret.clone();
+                }
+
+                if kept == Some(&google_auth) {
+                    return Ok(false);
+                }
+
+                model.google_auths.retain(|itm| itm.id != google_auth.id);
+                model.google_auths.push(google_auth);
+                model.google_auths.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(true)
+            })
+            .await?;
+
+        if changed {
+            self.clean_up_google_sessions().await;
+        }
+
+        Ok(())
+    }
+
+    /// Removes the way `id` to sign in, and ends the sessions made by it: the endpoints which name
+    /// it let nobody in. `false`: there was no such way.
+    pub async fn delete_google_auth(&self, id: &str) -> Result<bool, SecureStoreError> {
+        let deleted = self
+            .change_store(|model| {
+                let before = model.google_auths.len();
+                model.google_auths.retain(|itm| itm.id != id);
+                Ok(model.google_auths.len() != before)
+            })
+            .await?;
+
+        if deleted {
+            self.clean_up_google_sessions().await;
+        }
+
+        Ok(deleted)
+    }
+
     /// The secure settings document of the store: none before initialize, or when it is blank.
     pub fn secure_settings(&self) -> Option<String> {
         let opened = self.opened.load();
@@ -599,6 +698,8 @@ impl SecureState {
             .map_err(SecureStoreError::Failed)?;
         let pool = network_key_pool_of(&opened.path, &model.network_key_pool)
             .map_err(SecureStoreError::Failed)?;
+        let google_auths =
+            google_auths_of(&opened.path, &model.google_auths).map_err(SecureStoreError::Failed)?;
 
         write_store(opened.path.clone(), opened.files_key.clone(), model.clone())
             .await
@@ -608,6 +709,7 @@ impl SecureState {
         self.private_keys.set_all(private_keys);
         self.gateway_authorized_keys.set_all(authorized_keys);
         self.set_network_keys(pool);
+        self.google_auths.set_all(google_auths);
 
         Ok(true)
     }
@@ -706,6 +808,24 @@ fn authorized_keys_of(
                 key,
                 itm.ip_white_list.clone(),
             ))
+        })
+        .collect()
+}
+
+/// The ways to sign in of the store, ready for the requests.
+fn google_auths_of(
+    path: &str,
+    google_auths: &[StoredGoogleAuth],
+) -> Result<Vec<GoogleAuth>, String> {
+    google_auths
+        .iter()
+        .map(|itm| {
+            GoogleAuth::of_stored(itm).map_err(|err| {
+                format!(
+                    "the secure store {path} has a google_auth '{}' which can not be used: {err}",
+                    itm.id
+                )
+            })
         })
         .collect()
 }
@@ -1155,6 +1275,185 @@ mod tests {
         assert!(again.gateway_authorized_keys.list().is_empty());
         assert_eq!(again.gateway_server(), None);
         assert!(again.private_keys.get("to-london").is_some());
+    }
+
+    const IVAN: &str = "ivan@example.com";
+    const PETR: &str = "petr@example.com";
+
+    /// A way to sign in as a call of the encrypted API leaves it. `client_secret`: empty - the call
+    /// gave none.
+    fn google_auth(emails: &[&str], client_secret: &str) -> StoredGoogleAuth {
+        StoredGoogleAuth {
+            id: "office".to_string(),
+            client_id: "1-a.apps.googleusercontent.com".to_string(),
+            client_secret: client_secret.to_string(),
+            emails: emails.iter().map(|email| email.to_string()).collect(),
+            same_ip_session_expiration: 10080,
+            other_ip_session_expiration: 1440,
+            ..Default::default()
+        }
+    }
+
+    /// The secret is given once: the calls which change something else leave it out. It is never
+    /// taken over to another OAuth client.
+    #[tokio::test]
+    async fn the_ways_to_sign_in_are_kept_by_the_store_and_so_is_their_secret() {
+        let path = temporary_path("google-auth");
+        let _ = std::fs::remove_file(&path);
+
+        let secret_of = |state: &SecureState| {
+            state
+                .google_auths
+                .get("office")
+                .map(|google_auth| google_auth.client_secret.as_str().to_string())
+        };
+
+        let state = SecureState::new();
+        assert!(state.stored_google_auths().is_empty());
+        assert_eq!(
+            state.set_google_auth(google_auth(&[IVAN], "first")).await,
+            Err(SecureStoreError::NotInitialized)
+        );
+        assert_eq!(
+            state.delete_google_auth("office").await,
+            Err(SecureStoreError::NotInitialized)
+        );
+
+        state.initialize(&path, &text(1), None).await.unwrap();
+
+        // There is none to keep yet.
+        let refused = state.set_google_auth(google_auth(&[IVAN], "")).await;
+        assert!(
+            matches!(refused, Err(SecureStoreError::Invalid(_))),
+            "{refused:?}"
+        );
+        assert!(state.google_auths.get("office").is_none());
+
+        state
+            .set_google_auth(google_auth(&[IVAN], "first"))
+            .await
+            .unwrap();
+        assert_eq!(secret_of(&state).as_deref(), Some("first"));
+
+        state
+            .set_google_auth(google_auth(&[IVAN, PETR], ""))
+            .await
+            .unwrap();
+        assert_eq!(secret_of(&state).as_deref(), Some("first"));
+        assert!(state.google_auths.get("office").unwrap().lets_in(PETR));
+
+        let of_another_client = StoredGoogleAuth {
+            client_id: "2-b.apps.googleusercontent.com".to_string(),
+            ..google_auth(&[IVAN], "")
+        };
+        let refused = state.set_google_auth(of_another_client).await;
+        assert!(
+            matches!(refused, Err(SecureStoreError::Invalid(_))),
+            "{refused:?}"
+        );
+
+        state
+            .set_google_auth(google_auth(&[IVAN], "second"))
+            .await
+            .unwrap();
+
+        let restarted = SecureState::new();
+        restarted.initialize(&path, &text(1), None).await.unwrap();
+        assert_eq!(secret_of(&restarted).as_deref(), Some("second"));
+        assert!(!restarted.google_auths.get("office").unwrap().lets_in(PETR));
+        assert_eq!(
+            restarted.stored_google_auths(),
+            [google_auth(&[IVAN], "second")]
+        );
+
+        assert!(restarted.delete_google_auth("office").await.unwrap());
+        assert!(!restarted.delete_google_auth("office").await.unwrap());
+        assert!(restarted.google_auths.get("office").is_none());
+
+        let again = SecureState::new();
+        again.initialize(&path, &text(1), None).await.unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(format!("{path}.sessions"));
+
+        assert!(again.google_auths.get("office").is_none());
+        assert!(again.stored_google_auths().is_empty());
+    }
+
+    /// Whoever has signed in stays signed in over a restart. Taken out of the ones who are let in -
+    /// or with the way they signed in by removed - they are signed out, and do not come back with
+    /// it.
+    #[tokio::test]
+    async fn who_has_signed_in_is_known_after_a_restart_until_let_in_no_more() {
+        let path = temporary_path("google-sessions");
+        let sessions_file = format!("{path}.sessions");
+        for file in [&path, &sessions_file] {
+            let _ = std::fs::remove_file(file);
+        }
+
+        let state = SecureState::new();
+        state.initialize(&path, &text(1), None).await.unwrap();
+        state
+            .set_google_auth(google_auth(&[IVAN, PETR], "secret"))
+            .await
+            .unwrap();
+
+        let issue = |email: &'static str| {
+            let sessions = state.google_sessions.clone();
+
+            async move {
+                let now = now_unix_seconds();
+
+                sessions
+                    .issue(
+                        crate::google_sessions::NewSession {
+                            google_auth: "office",
+                            email: &crate::types::Email::new(email.to_string()),
+                            holder: crate::google_sessions::SessionHolder::Browser,
+                            signed_in: now,
+                            ip: None,
+                            instead_of: None,
+                        },
+                        now,
+                    )
+                    .await
+            }
+        };
+        let of_ivan = issue(IVAN).await;
+        let of_petr = issue(PETR).await;
+
+        let is_there =
+            |state: &SecureState, token: &str| state.google_sessions.find(token).is_some();
+
+        let restarted = SecureState::new();
+        restarted.initialize(&path, &text(1), None).await.unwrap();
+        assert!(is_there(&restarted, &of_ivan) && is_there(&restarted, &of_petr));
+
+        restarted
+            .set_google_auth(google_auth(&[IVAN], ""))
+            .await
+            .unwrap();
+        assert!(is_there(&restarted, &of_ivan) && !is_there(&restarted, &of_petr));
+
+        restarted
+            .set_google_auth(google_auth(&[IVAN, PETR], ""))
+            .await
+            .unwrap();
+        assert!(!is_there(&restarted, &of_petr));
+
+        assert!(restarted.delete_google_auth("office").await.unwrap());
+        restarted
+            .set_google_auth(google_auth(&[IVAN, PETR], "secret"))
+            .await
+            .unwrap();
+
+        let again = SecureState::new();
+        again.initialize(&path, &text(1), None).await.unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&sessions_file).unwrap();
+
+        assert!(!is_there(&again, &of_ivan) && !is_there(&again, &of_petr));
     }
 
     #[tokio::test]

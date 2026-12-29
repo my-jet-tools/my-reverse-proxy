@@ -37,6 +37,9 @@ mod location_whitelist_tests;
 mod google_sign_in_tests;
 
 #[cfg(test)]
+mod google_sessions_tests;
+
+#[cfg(test)]
 mod ambiguous_path_tests;
 
 #[cfg(test)]

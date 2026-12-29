@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::{
     configurations::{
-        EndpointHttpHostString, HttpEndpointInfo, HttpEndpointInfoParams, ListenHttpEndpointType,
-        NotServedReason, ProxyPassLocationConfig,
+        EndpointGoogleAuth, EndpointHttpHostString, HttpEndpointInfo, HttpEndpointInfoParams,
+        ListenHttpEndpointType, NotServedReason, ProxyPassLocationConfig,
     },
     settings::HostSettings,
     settings_compiled::SettingsCompiled,
@@ -89,6 +89,30 @@ pub async fn compile_http_configuration(
         ));
     }
 
+    let google_auth_of_secure_store = match g_auth.as_ref() {
+        Some(EndpointGoogleAuth::OfSecureStore(id)) => Some(id.as_str()),
+        Some(EndpointGoogleAuth::OfSettings(_)) | None => None,
+    };
+
+    if let Some(id) = google_auth_of_secure_store {
+        // Both sign the MCP clients in, each at paths of its own, and both are asked for at the
+        // same `/.well-known/`.
+        if oauth.is_some() {
+            return Err(format!(
+                "Endpoint '{}' has both 'oauth' and 'google_auth: {id}', which is no block of \
+                 'g_auth' and signs the MCP clients in as well. Remove one of them",
+                host_endpoint.as_str()
+            ));
+        }
+
+        if crate::app::APP_CTX.secure.google_auths.get(id).is_none() {
+            println!(
+                "Endpoint '{}': google_auth '{id}' is no block of g_auth, and is not set over the encrypted API. The endpoint lets nobody in until it is",
+                host_endpoint.as_str()
+            );
+        }
+    }
+
     if matches!(http_type, ListenHttpEndpointType::Mcp) {
         super::refuse_settings_of_requests(
             host_endpoint.as_str(),
@@ -137,7 +161,7 @@ pub async fn compile_http_configuration(
             super::refresh_ip_list_from_settings(settings_model, ip_list_id).await?;
         }
 
-        let proxy_pass_to = super::compile_location_proxy_pass_to(
+        let mut proxy_pass_to = super::compile_location_proxy_pass_to(
             settings_model,
             location_settings,
             &listen_host,
@@ -145,6 +169,14 @@ pub async fn compile_http_configuration(
             endpoint_api_keys_auth,
         )
         .await?;
+
+        // The token an MCP client comes with is between it and the proxy. The MCP server behind it
+        // gets `X-Forwarded-User`.
+        if google_auth_of_secure_store.is_some() && proxy_pass_to.proxy_pass_to.is_mcp() {
+            proxy_pass_to
+                .modify_request_headers
+                .add_to_remove("authorization");
+        }
 
         // A location with such a path is a location of no request: its rules are of nobody, and
         // the requests it was written for go to another one. A `type: mcp` endpoint looks for no

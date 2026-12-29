@@ -9,6 +9,9 @@
 mod keys;
 pub use keys::*;
 
+mod sealed_file;
+pub use sealed_file::*;
+
 mod secure_store;
 pub use secure_store::*;
 
@@ -23,6 +26,9 @@ pub use authorized_keys::*;
 
 mod gateway_connections;
 pub use gateway_connections::*;
+
+mod google_auths;
+pub use google_auths::*;
 
 mod network_key_pool;
 pub use network_key_pool::*;

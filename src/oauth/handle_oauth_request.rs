@@ -1,7 +1,8 @@
 use super::{
     build_authorization_server_metadata, build_protected_resource_metadata, handle_authorize,
     handle_token, method_not_allowed, normalize_resource_path, oauth_error_response, OAuthContext,
-    OAuthHttpResponse, OAuthMethod, OAuthRequest, OAuthRoute, ERROR_INVALID_REQUEST,
+    OAuthHttpResponse, OAuthMethod, OAuthRequest, OAuthRoute, ERROR_INVALID_REQUEST, MCP_SCOPE,
+    OFFLINE_SCOPE,
 };
 
 /// The whole of the OAuth server, as one pure function: request in, response
@@ -52,6 +53,7 @@ fn protected_resource_metadata(
     OAuthHttpResponse::metadata(build_protected_resource_metadata(
         context.base_url(request.base_url),
         resource_path,
+        &[MCP_SCOPE, OFFLINE_SCOPE],
     ))
 }
 

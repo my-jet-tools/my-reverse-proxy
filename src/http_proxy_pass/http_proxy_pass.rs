@@ -11,6 +11,7 @@ use crate::{
     cloudflare::RequestClient,
     configurations::*,
     google_auth::{handle_google_auth, SignInOutcome},
+    google_sessions::{check_request, CheckedRequest, RequestToCheck},
     tcp_gateway::forwarded_connection::ProxyConnectionAbort,
     tcp_listener::https::ClientCertificateData,
     types::HttpTimeouts,
@@ -161,14 +162,34 @@ impl HttpProxyPass {
             // connection: an h2 connection can carry the requests of several people at once (a
             // front proxy multiplexes them), and one person's email must not reach another's
             // request - in `allowed_users`, `X-Forwarded-User` or `${CLIENT_CERT_CN}`.
-            let identity = match self.endpoint_info.g_auth.as_deref() {
-                Some(g_auth_id) => {
-                    match handle_google_auth(&req.parts, g_auth_id, &self.endpoint_info).await {
+            let identity = match self.endpoint_info.g_auth.as_ref() {
+                Some(EndpointGoogleAuth::OfSettings(id)) => {
+                    match handle_google_auth(&req.parts, id, &self.endpoint_info).await {
                         SignInOutcome::SignedIn(email) => {
                             Some(HttpProxyPassIdentity::GoogleUser(email))
                         }
                         SignInOutcome::NotAllowed => return Err(ProxyPassError::Unauthorized),
                         SignInOutcome::Page(page) => return Ok(Ok(page.hyper_response())),
+                    }
+                }
+                Some(EndpointGoogleAuth::OfSecureStore(id)) => {
+                    let request = RequestToCheck {
+                        endpoint: &self.endpoint_info,
+                        connection_ip: &connection_ip,
+                        method: req.parts.method.as_str(),
+                        authorization: req
+                            .parts
+                            .headers
+                            .get(hyper::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok()),
+                        request: &req.parts,
+                    };
+
+                    match check_request(id, &request) {
+                        CheckedRequest::Of(email) => Some(HttpProxyPassIdentity::GoogleUser(email)),
+                        CheckedRequest::Answered(response) => {
+                            return Ok(Ok(response.hyper_response()))
+                        }
                     }
                 }
                 None => inner
