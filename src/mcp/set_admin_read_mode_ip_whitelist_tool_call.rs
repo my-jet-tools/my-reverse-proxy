@@ -15,7 +15,7 @@ pub struct SetAdminReadModeIpWhitelistHandler;
 
 impl ToolDefinition for SetAdminReadModeIpWhitelistHandler {
     const FUNC_NAME: &'static str = "set_admin_read_mode_ip_whitelist";
-    const DESCRIPTION: &'static str = "ADMIN MODE. Set the admin-read-mode-ip-whitelist: the addresses from which an MCP session reads, without admin mode, everything admin mode guards (get_secure_settings, get_admin_read_mode_ip_whitelist) - reading only; writing always needs admin mode. Kept encrypted in the secure store, in force at once. A full replace: get_admin_read_mode_ip_whitelist first, and pass back what should stay. Refused while admin mode is closed for this session (see get_mcp_admin_mode): then ask the operator to open it, do not retry.";
+    const DESCRIPTION: &'static str = "ADMIN MODE. Set the admin-read-mode-ip-whitelist: the addresses from which an MCP session reads, without admin mode, everything admin mode guards (get_dynamic_settings, get_secure_settings, get_google_auths, get_admin_read_mode_ip_whitelist) - reading only; writing always needs admin mode. Kept encrypted in the secure store, in force at once. A full replace: get_admin_read_mode_ip_whitelist first, and pass back what should stay. Refused while admin mode is closed for this session (see get_mcp_admin_mode): then ask the operator to open it, do not retry.";
 }
 
 #[async_trait::async_trait]

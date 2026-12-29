@@ -19,7 +19,7 @@ const DOMAINS_OF_EVERYBODY: [&str; 2] = ["gmail.com", "googlemail.com"];
 /// A year, in minutes.
 const LONGEST_EXPIRATION: u32 = 365 * 24 * 60;
 
-/// A way to sign in with Google as a call of the encrypted API sets it.
+/// A way to sign in with Google as a call of the encrypted API or of MCP sets it.
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoogleAuthInput {

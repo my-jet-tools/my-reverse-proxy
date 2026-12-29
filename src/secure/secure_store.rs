@@ -41,8 +41,8 @@ pub struct SecureStoreModel {
     /// `ip_white_lists` - addresses, ranges, subnets - but `*`. Empty - only in admin mode.
     #[prost(string, repeated, tag = "8")]
     pub admin_read_mode_ip_whitelist: Vec<String>,
-    /// The ways to sign in with Google set over the encrypted API, by their ids in order: what an
-    /// endpoint names with `google_auth:` when `g_auth` of the settings does not have the id.
+    /// The ways to sign in with Google set over the encrypted API or MCP, by their ids in order:
+    /// what an endpoint names with `google_auth:` when `g_auth` of the settings does not have the id.
     #[prost(message, repeated, tag = "9")]
     pub google_auths: Vec<StoredGoogleAuth>,
 }

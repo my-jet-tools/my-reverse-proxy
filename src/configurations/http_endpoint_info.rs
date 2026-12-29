@@ -7,7 +7,7 @@ use super::*;
 pub enum AuthorizationRequired<'s> {
     /// By the `g_auth` block with this id.
     GoogleAuth(&'s str),
-    /// By what is set over the encrypted API under this id: see [`crate::google_sessions`].
+    /// By what the secure store has under this id: see [`crate::google_sessions`].
     GoogleSession(&'s str),
     ClientCertificate,
 }

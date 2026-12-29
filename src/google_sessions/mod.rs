@@ -1,4 +1,4 @@
-//! Who comes to an endpoint whose `google_auth:` is set over the encrypted API, and until when.
+//! Who comes to an endpoint whose `google_auth:` is kept in the secure store, and until when.
 //!
 //! A person signs in with Google in the browser. From then on the browser is known by a cookie,
 //! and an MCP client - Claude Code, claude.ai - by an access token the proxy issues to it at

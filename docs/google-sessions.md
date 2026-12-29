@@ -68,6 +68,20 @@ It works from the next request on. `/api/google-auth/v1/list` (`{}`) gives back 
 is set, without the secret; `/api/google-auth/v1/delete` (`{"id": "jetdev"}`) removes
 it.
 
+Over MCP, in admin mode ([secure-parameters.md](secure-parameters.md#mcp-admin-mode)), the
+same is done by three tools of the control port, with the same fields and the same rules:
+
+| Tool | What it does |
+| --- | --- |
+| `get_google_auths` | Everything which is set, without the secret. Works from an address of the admin-read-mode-ip-whitelist too. |
+| `set_google_auth` | Sets one: a full replace, but for `client_secret`, which may be left out. Why a call is refused is in `refused` of the answer. |
+| `delete_google_auth` | Removes one. |
+
+The library which serves MCP writes the arguments of a call which fails to the log, so
+`set_google_auth` never fails for it: a refusal is an answer like any other
+(`SecretArguments`). The secret still goes through the conversation with the agent. To keep
+it out of there, give it over the encrypted API, and change the rest over MCP.
+
 After every start the store is closed until `POST /api/initialize`. Until then - and
 while nothing is set under the `id` - the endpoint answers `503` with `Retry-After`,
 and never `401`: a client keeps its token, and goes on as soon as the store is open.

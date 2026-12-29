@@ -530,20 +530,7 @@ async fn what_comes_through_a_gateway_is_taken_under_any_name() {
 #[tokio::test]
 async fn an_mcp_client_changes_nothing_without_admin_mode() {
     let port = start_control_port().await;
-
-    let initialize = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}"#;
-    let accept = "Accept: application/json, text/event-stream\r\n";
-
-    let response = post(port, "/mcp", accept, initialize).await;
-    assert_eq!(response.status, 200);
-
-    let session_id = response
-        .head
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
-        .map(|(_, value)| value.trim().to_string())
-        .unwrap();
+    let session_id = open_mcp_session(port).await;
 
     for (tool, arguments) in [
         ("set_dynamic_settings", r#"{"content": "not settings"}"#),
@@ -557,20 +544,70 @@ async fn an_mcp_client_changes_nothing_without_admin_mode() {
             r#"{"ca_id": "no-such", "ca": ""}"#,
         ),
         ("generate_private_key", r#"{"id": ""}"#),
+        ("set_google_auth", SET_GOOGLE_AUTH),
+        ("get_google_auths", "{}"),
+        ("delete_google_auth", r#"{"id": "no-such"}"#),
         ("set_secure_settings", r#"{"content": "not settings"}"#),
         ("get_secure_settings", "{}"),
     ] {
-        let call = format!(
-            r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {arguments}}}}}"#
-        );
-        let headers = format!("{accept}Mcp-Session-Id: {session_id}\r\n");
-
-        let response = post(port, "/mcp", &headers, &call).await;
-        assert!(
-            contains(&response.body, b"MCP admin mode is closed"),
-            "{tool}"
-        );
+        let answer = call_mcp_tool(port, &session_id, tool, arguments).await;
+        assert!(contains(&answer, b"MCP admin mode is closed"), "{tool}");
     }
+}
+
+/// The library writes the arguments of a call which fails to the log, and there is a secret among
+/// the ones of `set_google_auth`: a call which is refused is not one which fails.
+#[tokio::test]
+async fn a_call_with_a_secret_is_refused_and_does_not_fail() {
+    let port = start_control_port().await;
+    let session_id = open_mcp_session(port).await;
+
+    let failed = br#""isError":true"#;
+
+    let arguments = r#"{"id": "no-such"}"#;
+    let answer = call_mcp_tool(port, &session_id, "delete_google_auth", arguments).await;
+    assert!(contains(&answer, failed));
+
+    for arguments in [
+        SET_GOOGLE_AUTH,
+        r#"{"id": 5, "client_secret": "GOCSPX-secret"}"#,
+    ] {
+        let answer = call_mcp_tool(port, &session_id, "set_google_auth", arguments).await;
+        assert!(contains(&answer, b"refused"), "{arguments}");
+        assert!(!contains(&answer, failed), "{arguments}");
+        assert!(!contains(&answer, b"GOCSPX-secret"), "{arguments}");
+    }
+}
+
+/// Arguments of `set_google_auth` with nothing wrong in them.
+const SET_GOOGLE_AUTH: &str = r#"{"id": "office", "client_id": "1-a.apps.googleusercontent.com", "client_secret": "GOCSPX-secret", "emails": ["ivan@example.com"], "same_ip_session_expiration": 10080, "other_ip_session_expiration": 1440}"#;
+
+const MCP_ACCEPT: &str = "Accept: application/json, text/event-stream\r\n";
+
+/// The id of a new MCP session.
+async fn open_mcp_session(port: u16) -> String {
+    let initialize = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}"#;
+
+    let response = post(port, "/mcp", MCP_ACCEPT, initialize).await;
+    assert_eq!(response.status, 200);
+
+    response
+        .head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap()
+}
+
+/// What `tool` answers in the session.
+async fn call_mcp_tool(port: u16, session_id: &str, tool: &str, arguments: &str) -> Vec<u8> {
+    let call = format!(
+        r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {arguments}}}}}"#
+    );
+    let headers = format!("{MCP_ACCEPT}Mcp-Session-Id: {session_id}\r\n");
+
+    post(port, "/mcp", &headers, &call).await.body
 }
 
 /// MCP answers its path in any letter case, so where the requests of a session come from is written

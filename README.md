@@ -2387,6 +2387,9 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
 - `client_secret` can be left out when something else is changed: the one which is kept stays.
   `/api/google-auth/v1/list` (`{}`) gives back all but the secret, `/api/google-auth/v1/delete` (`{"id": "jetdev"}`)
   removes it.
+- The same over MCP, in [admin mode](#mcp-admin-mode): `set_google_auth`, `get_google_auths`, `delete_google_auth`. The
+  secret is written to no log, but it goes through the conversation with the agent: to keep it out of there, give it
+  over the encrypted API and leave `client_secret` out of the call of the tool.
 - The sessions are kept in an encrypted file next to the secure store, and go on after a restart. Until
   `POST /api/initialize` the endpoint answers `503`: nobody is asked to sign in again because of it.
 - The clients which are let in this way are Claude Code and claude.ai. An endpoint has either this or `oauth`.
@@ -3040,11 +3043,12 @@ mode, or from an address of the admin-read-mode-ip-whitelist (see "MCP admin mod
 The MCP tools which change the proxy work only while admin mode is open: `set_dynamic_settings`,
 `reload_settings`, `init_ssl_certificate`, `init_client_certificate_ca`, `generate_private_key`,
 `set_gateway_connection`, `delete_gateway_connection`, `set_gateway_authorized_key`,
-`delete_gateway_authorized_key`, `set_secure_settings`, `set_admin_read_mode_ip_whitelist`; and so do the tools
-which read what admin mode guards - `get_dynamic_settings` (the file is given as it is, the secrets in it too),
-`get_secure_settings`, `get_admin_read_mode_ip_whitelist` - but these work
-without it too, for an MCP session from an address of the admin-read-mode-ip-whitelist. Only the operator opens
-admin mode, with an encrypted call - no MCP tool does - and it is open for the address that call came from only:
+`delete_gateway_authorized_key`, `set_google_auth`, `delete_google_auth`, `set_secure_settings`,
+`set_admin_read_mode_ip_whitelist`; and so do the tools which read what admin mode guards -
+`get_dynamic_settings` (the file is given as it is, the secrets in it too), `get_secure_settings`,
+`get_google_auths`, `get_admin_read_mode_ip_whitelist` - but these work without it too, for an MCP session from
+an address of the admin-read-mode-ip-whitelist. Only the operator opens admin mode, with an encrypted call - no
+MCP tool does - and it is open for the address that call came from only:
 
 ```sh
 echo '{"minutes": 10}' | encrypted_call https://admin.example.com /api/mcp/v1/admin-mode ~/.network-key
@@ -3089,7 +3093,7 @@ echo '{"minutes": 0}' | encrypted_call https://admin.example.com /api/mcp/v1/adm
 - Reading is never gated: `get_mcp_admin_mode`, `get_public_key`, `get_gateway_connections`,
   `get_gateway_authorized_keys`.
 - A private key never leaves the proxy over MCP: `generate_private_key` and `get_public_key` give public keys
-  only.
+  only. Neither does the `client_secret` of a way to sign in with Google: `get_google_auths` leaves it out.
 - Admin mode is of `/mcp`. The admin ui and the rest of `/api` - the reloads, the uploads of certificates,
   `Unblock` - are the operator's and work without it: whoever reaches them runs the proxy. Give an agent
   `/mcp` alone, not the whole control port.

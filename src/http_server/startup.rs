@@ -6,20 +6,20 @@ use my_http_server::{
 };
 
 use crate::mcp::{
-    DeleteGatewayAuthorizedKeyHandler, DeleteGatewayConnectionHandler, GeneratePrivateKeyHandler,
-    GetAdminReadModeIpWhitelistHandler, GetAppliedSettingsHandler,
+    DeleteGatewayAuthorizedKeyHandler, DeleteGatewayConnectionHandler, DeleteGoogleAuthHandler,
+    GeneratePrivateKeyHandler, GetAdminReadModeIpWhitelistHandler, GetAppliedSettingsHandler,
     GetClientCaEndpointsStatusHandler, GetClientCertificateCaHandler, GetDynamicSettingsHandler,
-    GetGatewayAuthorizedKeysHandler, GetGatewayConnectionsHandler, GetMcpAdminModeHandler,
-    GetProxyLogsHandler, GetProxyStateSnapshotHandler, GetPublicKeyHandler,
+    GetGatewayAuthorizedKeysHandler, GetGatewayConnectionsHandler, GetGoogleAuthsHandler,
+    GetMcpAdminModeHandler, GetProxyLogsHandler, GetProxyStateSnapshotHandler, GetPublicKeyHandler,
     GetSecureSettingsHandler, GetSettingsHandler, GetSslCertificateHandler,
     GetSslEndpointsStatusHandler, InitClientCertificateCaHandler, InitSslCertificateHandler,
     LookupPoolHandler, ReloadSettingsHandler, SetAdminReadModeIpWhitelistHandler,
     SetDynamicSettingsHandler, SetGatewayAuthorizedKeyHandler, SetGatewayConnectionHandler,
-    SetSecureSettingsHandler,
+    SetGoogleAuthHandler, SetSecureSettingsHandler,
 };
 
 /// What MCP clients are told about the server as a whole.
-const MCP_INSTRUCTIONS: &str = "my-reverse-proxy diagnostic snapshots — pools, locations, and their correlation. Everything which changes the proxy - the dynamic settings file and a reload of the settings, the certificates and the client certificate cas which are uploaded, and the secure store: private keys, connections to gateways, the keys the gateway server lets in, the secure settings - needs ADMIN MODE: the tools marked so work only while the operator has opened it, for some minutes, with an encrypted call of the control port - and only for the MCP sessions which come from the address it was opened from. No tool opens it: when one is refused, say so and ask the operator to open it, do not retry. get_mcp_admin_mode tells whether it is open. Reading is never gated, but for what admin mode guards (get_dynamic_settings, get_secure_settings, get_admin_read_mode_ip_whitelist, the hosts of the secure settings in get_settings and get_applied_settings): admin mode, or a session from an address of the admin-read-mode-ip-whitelist - which reads everything admin mode guards and writes nothing. A private key never leaves the proxy over MCP: only public keys do.";
+const MCP_INSTRUCTIONS: &str = "my-reverse-proxy diagnostic snapshots — pools, locations, and their correlation. Everything which changes the proxy - the dynamic settings file and a reload of the settings, the certificates and the client certificate cas which are uploaded, and the secure store: private keys, connections to gateways, the keys the gateway server lets in, the ways people sign in with Google, the secure settings - needs ADMIN MODE: the tools marked so work only while the operator has opened it, for some minutes, with an encrypted call of the control port - and only for the MCP sessions which come from the address it was opened from. No tool opens it: when one is refused, say so and ask the operator to open it, do not retry. get_mcp_admin_mode tells whether it is open. Reading is never gated, but for what admin mode guards (get_dynamic_settings, get_secure_settings, get_google_auths, get_admin_read_mode_ip_whitelist, the hosts of the secure settings in get_settings and get_applied_settings): admin mode, or a session from an address of the admin-read-mode-ip-whitelist - which reads everything admin mode guards and writes nothing. A private key never leaves the proxy over MCP: only public keys do. Neither does the secret of an OAuth client of Google.";
 
 /// The control port at the address of the settings: `global_settings.http_control_port` and
 /// `http_control_ip`, `127.0.0.1:8000` when they say nothing - and on the unix socket of
@@ -111,6 +111,9 @@ fn serve(mut http_server: MyHttpServer) {
     mcp.register_tool_call(Arc::new(GetGatewayAuthorizedKeysHandler));
     mcp.register_tool_call_with_context(Arc::new(SetGatewayAuthorizedKeyHandler));
     mcp.register_tool_call_with_context(Arc::new(DeleteGatewayAuthorizedKeyHandler));
+    mcp.register_tool_call_with_context(Arc::new(GetGoogleAuthsHandler));
+    mcp.register_tool_call_with_context(Arc::new(SetGoogleAuthHandler));
+    mcp.register_tool_call_with_context(Arc::new(DeleteGoogleAuthHandler));
     mcp.register_tool_call_with_context(Arc::new(GetSecureSettingsHandler));
     mcp.register_tool_call_with_context(Arc::new(SetSecureSettingsHandler));
     mcp.register_tool_call_with_context(Arc::new(GetAdminReadModeIpWhitelistHandler));

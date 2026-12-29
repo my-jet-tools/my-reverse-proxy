@@ -107,7 +107,7 @@ pub async fn compile_http_configuration(
 
         if crate::app::APP_CTX.secure.google_auths.get(id).is_none() {
             println!(
-                "Endpoint '{}': google_auth '{id}' is no block of g_auth, and is not set over the encrypted API. The endpoint lets nobody in until it is",
+                "Endpoint '{}': google_auth '{id}' is no block of g_auth. The endpoint lets nobody in until the secure store is open and has it",
                 host_endpoint.as_str()
             );
         }

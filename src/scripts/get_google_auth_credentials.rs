@@ -6,8 +6,7 @@ use crate::{
 
 /// Resolves `google_auth:` of an endpoint. When it is a `g_auth:` block of the settings, makes sure
 /// the running configuration has the block as the settings have it now. When it is not, it is one
-/// which is set over the encrypted API: whether it is there now or not, the endpoint is served by
-/// it.
+/// of the secure store: whether it is there now or not, the endpoint is served by it.
 pub async fn get_google_auth_credentials(
     settings_model: &SettingsCompiled,
     host_settings: &HostSettings,

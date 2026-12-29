@@ -4,7 +4,7 @@
 //!
 //! - an `oauth:` block: the client has an id and a secret, which the "Add custom
 //!   connector" dialog on claude.ai takes, and whoever uses it types a password;
-//! - a `google_auth:` set over the encrypted API: the client is one of
+//! - a `google_auth:` of the secure store: the client is one of
 //!   [`MCP_CLIENTS`] and has no secret, and people sign in with Google. What is of
 //!   the people and of their sessions is in [`crate::google_sessions`].
 //!

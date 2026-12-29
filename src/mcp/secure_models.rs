@@ -2,7 +2,7 @@ use mcp_server_middleware::*;
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use serde::*;
 
-use crate::secure::StoredGatewayConnection;
+use crate::secure::{StoredGatewayConnection, StoredGoogleAuth};
 
 /// `Ok` while the admin mode of MCP is open for where the session of `ctx` comes from; what a tool
 /// which changes the proxy answers otherwise.
@@ -176,6 +176,65 @@ impl GatewayConnectionMcpModel {
     }
 }
 
+/// A way to sign in with Google as the tools tell of it: everything but the secret.
+#[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
+pub struct GoogleAuthMcpModel {
+    #[property(description = "What an endpoint names as `google_auth: <id>`.")]
+    pub id: String,
+
+    #[property(description = "Id of the OAuth client of Google.")]
+    pub client_id: String,
+
+    #[property(description = "The accounts which are let in.")]
+    pub emails: Vec<String>,
+
+    #[property(description = "The domains all the accounts of are let in.")]
+    pub domains: Vec<String>,
+
+    #[property(
+        description = "Minutes a person is let in for from an address they have signed in from, counted from their last sign-in there."
+    )]
+    pub same_ip_session_expiration: u32,
+
+    #[property(
+        description = "Minutes a person is let in for from any other address, counted from the issue of the session; 0 - not at all."
+    )]
+    pub other_ip_session_expiration: u32,
+
+    #[property(description = "Who is let in by the address, with no sign-in.")]
+    pub whitelist: Vec<WhitelistedPersonMcpModel>,
+}
+
+#[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
+pub struct WhitelistedPersonMcpModel {
+    #[property(description = "The account whoever comes from the address is let in as.")]
+    pub email: String,
+
+    #[property(description = "One IP address, of one person.")]
+    pub ip: String,
+}
+
+impl GoogleAuthMcpModel {
+    pub fn new(google_auth: StoredGoogleAuth) -> Self {
+        Self {
+            id: google_auth.id,
+            client_id: google_auth.client_id,
+            emails: google_auth.emails,
+            domains: google_auth.domains,
+            same_ip_session_expiration: google_auth.same_ip_session_expiration,
+            other_ip_session_expiration: google_auth.other_ip_session_expiration,
+            whitelist: google_auth
+                .whitelist
+                .into_iter()
+                .map(|itm| WhitelistedPersonMcpModel {
+                    email: itm.email,
+                    ip: itm.ip,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
 pub struct DeletedMcpModel {
     #[property(description = "The id the call named.")]
@@ -242,5 +301,35 @@ mod tests {
         }
 
         assert!(admin_read(closed(), from("203.0.113.7"), &[]).is_err());
+    }
+
+    #[test]
+    fn the_secret_of_a_google_auth_is_not_told() {
+        let model = GoogleAuthMcpModel::new(StoredGoogleAuth {
+            id: "jetdev".to_string(),
+            client_id: "1-a.apps.googleusercontent.com".to_string(),
+            client_secret: "GOCSPX-secret".to_string(),
+            emails: vec!["ivan@example.com".to_string()],
+            domains: vec!["example.org".to_string()],
+            same_ip_session_expiration: 10080,
+            other_ip_session_expiration: 1440,
+            whitelist: vec![crate::secure::StoredWhitelistedPerson {
+                email: "ivan@example.com".to_string(),
+                ip: "203.0.113.5".to_string(),
+            }],
+        });
+
+        assert_eq!(
+            serde_json::to_value(&model).unwrap(),
+            serde_json::json!({
+                "id": "jetdev",
+                "client_id": "1-a.apps.googleusercontent.com",
+                "emails": ["ivan@example.com"],
+                "domains": ["example.org"],
+                "same_ip_session_expiration": 10080,
+                "other_ip_session_expiration": 1440,
+                "whitelist": [{"email": "ivan@example.com", "ip": "203.0.113.5"}],
+            })
+        );
     }
 }

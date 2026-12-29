@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Answers a request for one of the proxy's own paths on `endpoint`, whose `google_auth:` names
-/// `google_auth_id` of the encrypted API.
+/// `google_auth_id` of the secure store.
 pub async fn answer_own_path(
     endpoint: &HttpEndpointInfo,
     google_auth_id: &str,

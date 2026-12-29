@@ -241,7 +241,10 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 | `/api/google-auth/v1/list` | `{}` | `{google_auth: [...]}`, without the secrets |
 
 - Kept in the store as `google_auths` (tag 9). `client_secret` left out - the one which is kept for this
-  `client_id` stays; it is in no answer, and MCP has no tool for any of it.
+  `client_id` stays; it is in no answer.
+- The same over MCP in admin mode: `set_google_auth`, `delete_google_auth`, `get_google_auths` (the last
+  one also for the addresses of the admin-read-mode-ip-whitelist). A secret given there goes through the
+  conversation of the agent; it does not get to the log, even when the call is refused.
 - Who has signed in is kept in a file next to the store, `<store>.sessions`: `MRPG`, a version byte, a
   nonce and AES-256-GCM of the protobuf, under a key derived from the files key with HKDF-SHA-256 - with
   an info of its own, so neither file opens as the other. It is read by the initialize which opens the
@@ -295,13 +298,15 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 - While it is open, the MCP tools which change the proxy work: `set_dynamic_settings`,
   `reload_settings`, `init_ssl_certificate`, `init_client_certificate_ca`,
   `generate_private_key`, `set_gateway_connection`, `delete_gateway_connection`,
-  `set_gateway_authorized_key`, `delete_gateway_authorized_key`, `set_secure_settings`,
-  `set_admin_read_mode_ip_whitelist`. Closed, they answer that it is closed and how it is opened.
+  `set_gateway_authorized_key`, `delete_gateway_authorized_key`, `set_google_auth`,
+  `delete_google_auth`, `set_secure_settings`, `set_admin_read_mode_ip_whitelist`. Closed, they
+  answer that it is closed and how it is opened.
 - The admin-read-mode-ip-whitelist (`admin_read_mode_ip_whitelist`, tag 8: IPv4 addresses, ranges,
   subnets, never `*`): the addresses from which a session reads everything admin mode guards, with
   no admin mode, and writes nothing - the tools which read what admin mode guards
-  (`get_dynamic_settings`, `get_secure_settings`, `get_admin_read_mode_ip_whitelist`, and the hosts
-  of the secure settings in `get_settings` / `get_applied_settings`) take admin mode or that list
+  (`get_dynamic_settings`, `get_secure_settings`, `get_google_auths`,
+  `get_admin_read_mode_ip_whitelist`, and the hosts of the secure settings in `get_settings` /
+  `get_applied_settings`) take admin mode or that list
   (`admin_read_is_open_for`); set with `set_admin_read_mode_ip_whitelist` in admin mode only. A
   session of this host or of several addresses is never in it.
 - Reading anything else is never gated - `get_mcp_admin_mode`, `get_public_key`,
