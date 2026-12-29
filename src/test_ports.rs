@@ -68,7 +68,7 @@ fn answer_requests(mut connection: std::net::TcpStream) {
     }
 }
 
-/// A port nothing listens on now, which no test of this run was handed before.
+/// A port nothing listens on now, on either loopback, which no test of this run was handed before.
 pub async fn free_port() -> u16 {
     loop {
         let port = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -78,10 +78,20 @@ pub async fn free_port() -> u16 {
             .unwrap()
             .port();
 
-        if HANDED_OUT.lock().unwrap().insert(port) {
+        if !is_taken_on_ipv6(port).await && HANDED_OUT.lock().unwrap().insert(port) {
             return port;
         }
     }
+}
+
+/// The system looks for a port which is free on `127.0.0.1` alone. Some tests listen on `[::1]`,
+/// where another program of this machine may have it - an emulator, say.
+///
+/// Where there is no IPv6 loopback nothing is taken on it.
+async fn is_taken_on_ipv6(port: u16) -> bool {
+    tokio::net::TcpListener::bind(("::1", port))
+        .await
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
 }
 
 #[cfg(test)]
@@ -95,5 +105,16 @@ mod tests {
         for _ in 0..200 {
             assert!(ports.insert(free_port().await));
         }
+    }
+
+    #[tokio::test]
+    async fn a_port_of_another_program_on_the_ipv6_loopback_is_taken() {
+        let Ok(another_program) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            println!("no IPv6 loopback here");
+            return;
+        };
+
+        let port = another_program.local_addr().unwrap().port();
+        assert!(is_taken_on_ipv6(port).await);
     }
 }
