@@ -813,6 +813,13 @@ table.locations.gateway-routes thead th {
     flex: 1 1 auto;
 }
 
+/* A flag with the code of its country. */
+.country {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
 .logs-empty {
     color: var(--text-dim);
     font-size: 12px;

@@ -546,6 +546,7 @@ async fn an_mcp_client_changes_nothing_without_admin_mode() {
         ("generate_private_key", r#"{"id": ""}"#),
         ("set_google_auth", SET_GOOGLE_AUTH),
         ("get_google_auths", "{}"),
+        ("get_signed_in_users", "{}"),
         ("delete_google_auth", r#"{"id": "no-such"}"#),
         ("set_secure_settings", r#"{"content": "not settings"}"#),
         ("get_secure_settings", "{}"),
@@ -553,6 +554,84 @@ async fn an_mcp_client_changes_nothing_without_admin_mode() {
         let answer = call_mcp_tool(port, &session_id, tool, arguments).await;
         assert!(contains(&answer, b"MCP admin mode is closed"), "{tool}");
     }
+}
+
+/// The admin ui shows who is let in by their sign-in with Google, and where from.
+#[tokio::test]
+async fn the_admin_ui_is_told_who_is_signed_in() {
+    let secure = &crate::app::APP_CTX.secure;
+    let id = "of the admin ui";
+
+    secure
+        .google_auths
+        .add_for_tests(&crate::secure::StoredGoogleAuth {
+            id: id.to_string(),
+            emails: vec!["ivan@example.com".to_string()],
+            same_ip_session_expiration: 10080,
+            other_ip_session_expiration: 1440,
+            whitelist: vec![crate::secure::StoredWhitelistedPerson {
+                email: "petr@example.com".to_string(),
+                ip: "8.8.8.8".to_string(),
+            }],
+            ..Default::default()
+        });
+
+    let now = crate::oauth::now_unix_seconds();
+    let token = secure
+        .google_sessions
+        .issue(
+            crate::google_sessions::NewSession {
+                google_auth: id,
+                email: &crate::types::Email::new("ivan@example.com".to_string()),
+                holder: crate::google_sessions::SessionHolder::Browser,
+                signed_in: now,
+                ip: "203.0.113.5".parse().ok(),
+                instead_of: None,
+            },
+            now,
+        )
+        .await;
+
+    let port = start_control_port().await;
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let host = format!("localhost:{port}");
+    let response = get_on(stream, &host, "/api/configuration/Current").await;
+
+    secure.google_auths.remove_for_tests(id);
+    secure.google_sessions.end(&token).await;
+
+    assert_eq!(response.status, 200);
+    assert!(!contains(&response.body, token.as_bytes()));
+
+    let answer: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let mut users = answer["signed_in_users"].as_array().unwrap().clone();
+    users.retain(|user| user["google_auth"] == id);
+
+    let moment = |seconds| crate::oauth::unix_seconds_to_rfc3339(seconds);
+
+    assert_eq!(
+        users,
+        [
+            serde_json::json!({
+                "google_auth": id,
+                "user": "ivan@example.com",
+                "ip": "203.0.113.5",
+                "country": null,
+                "signed_in": moment(now),
+                "until": moment(now + 7 * 24 * 60 * 60),
+                "ip_list": null,
+            }),
+            serde_json::json!({
+                "google_auth": id,
+                "user": "petr@example.com",
+                "ip": "8.8.8.8",
+                "country": "USA",
+                "signed_in": null,
+                "until": null,
+                "ip_list": null,
+            }),
+        ]
+    );
 }
 
 /// The library writes the arguments of a call which fails to the log, and there is a secret among

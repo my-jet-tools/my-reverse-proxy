@@ -34,9 +34,21 @@ impl IntoIp for Ipv4Addr {
     }
 }
 
+/// The longest name of the user of an address, in characters.
+const MAX_USER_NAME_LEN: usize = 254;
+
+#[derive(Debug)]
 pub enum WhitelistedIp {
-    SingleIp(u32),
-    Range { ip_from: u32, ip_to: u32 },
+    SingleIp {
+        ip: u32,
+        /// Whose the address is, when the entry says it: an email, in lowercase, or a name. It is
+        /// for [`crate::configurations::IpListUsers`]: the address is let in either way.
+        user: Option<String>,
+    },
+    Range {
+        ip_from: u32,
+        ip_to: u32,
+    },
 }
 
 impl WhitelistedIp {
@@ -47,7 +59,7 @@ impl WhitelistedIp {
         };
 
         match self {
-            WhitelistedIp::SingleIp(ip) => *ip == value,
+            WhitelistedIp::SingleIp { ip, .. } => *ip == value,
             WhitelistedIp::Range { ip_from, ip_to } => *ip_from <= value && value <= *ip_to,
         }
     }
@@ -55,6 +67,8 @@ impl WhitelistedIp {
     /// An entry of an ip list - `None` for `*`, which lets every address in:
     ///
     /// - an IPv4 address: `10.0.0.5`;
+    /// - an address with whose it is: `10.0.0.5:ivan@example.com`, or a name in place of the
+    ///   email. What has an `@` is an email;
     /// - a range of them, both ends in it: `10.0.0.5-10.0.0.9`;
     /// - a subnet: `10.0.0.0/24`, a prefix of 0 to 32 bits. The address is put to the start of
     ///   its subnet, so `10.0.0.5/24` is `10.0.0.0/24`.
@@ -72,6 +86,23 @@ impl WhitelistedIp {
         };
 
         let address = |text: &str| text.trim().parse::<Ipv4Addr>().map(u32::from).ok();
+
+        // Before the rest is looked for: a user may have a `-` or a `/` as well.
+        if let Some((address_text, user)) = entry.split_once(':') {
+            let Some(ip) = address(address_text) else {
+                return Err(match Self::parse(address_text) {
+                    Ok(_) => format!("'{entry}': only one address can be of a user"),
+                    Err(_) => not_an_entry(),
+                });
+            };
+
+            let user = check_user(user).map_err(|err| format!("'{entry}': {err}"))?;
+
+            return Ok(Some(Self::SingleIp {
+                ip,
+                user: Some(user),
+            }));
+        }
 
         if let Some((address_text, prefix)) = entry.split_once('/') {
             let network = address(address_text).ok_or_else(not_an_entry)?;
@@ -103,14 +134,43 @@ impl WhitelistedIp {
 
         let ip = address(entry).ok_or_else(not_an_entry)?;
 
-        Ok(Some(Self::SingleIp(ip)))
+        Ok(Some(Self::SingleIp { ip, user: None }))
     }
+}
+
+/// Whose an address is. A name goes to the upstream in a header as it is written.
+fn check_user(user: &str) -> Result<String, String> {
+    let user = user.trim();
+
+    if user.contains('@') {
+        return super::check_email(user);
+    }
+
+    if user.is_empty() {
+        return Err("there is no user after the colon".to_string());
+    }
+
+    if user.chars().count() > MAX_USER_NAME_LEN {
+        return Err(format!(
+            "the name of the user is longer than {MAX_USER_NAME_LEN} characters"
+        ));
+    }
+
+    if user.chars().any(char::is_control) {
+        return Err("the name of the user has a control character".to_string());
+    }
+
+    Ok(user.to_string())
 }
 
 impl std::fmt::Display for WhitelistedIp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WhitelistedIp::SingleIp(ip) => write!(f, "{}", to_ip(*ip)),
+            WhitelistedIp::SingleIp { ip, user: None } => write!(f, "{}", to_ip(*ip)),
+            WhitelistedIp::SingleIp {
+                ip,
+                user: Some(user),
+            } => write!(f, "{}:{user}", to_ip(*ip)),
             WhitelistedIp::Range { ip_from, ip_to } => {
                 write!(f, "{}-{}", to_ip(*ip_from), to_ip(*ip_to))
             }
@@ -172,7 +232,7 @@ mod test {
     fn a_subnet_is_the_range_of_its_addresses() {
         let range = |entry: &str| match WhitelistedIp::parse(entry).unwrap().unwrap() {
             WhitelistedIp::Range { ip_from, ip_to } => (to_ip(ip_from), to_ip(ip_to)),
-            WhitelistedIp::SingleIp(_) => panic!("{entry} is not a range"),
+            WhitelistedIp::SingleIp { .. } => panic!("{entry} is not a range"),
         };
 
         assert_eq!(
@@ -202,7 +262,7 @@ mod test {
 
         assert!(matches!(
             WhitelistedIp::parse("10.0.0.5"),
-            Ok(Some(WhitelistedIp::SingleIp(_)))
+            Ok(Some(WhitelistedIp::SingleIp { user: None, .. }))
         ));
         assert!(matches!(WhitelistedIp::parse(" * "), Ok(None)));
     }
@@ -221,12 +281,67 @@ mod test {
             "-10.0.0.1",
             "2001:db8::/32",
             "::1",
+            "2001:db8::1:ivan@example.com",
             "office.example.com",
+            "office.example.com:ivan",
+            ":ivan",
         ] {
             let err = WhitelistedIp::parse(entry)
                 .err()
                 .unwrap_or_else(|| panic!("{entry:?}"));
             assert!(err.contains("subnet (10.0.0.0/24)"), "{err}");
         }
+    }
+
+    #[test]
+    fn an_address_may_say_whose_it_is() {
+        for (entry, address, whose) in [
+            ("10.0.0.5:ivan@example.com", "10.0.0.5", "ivan@example.com"),
+            (
+                " 10.0.0.5 : Ivan.P-1@Example.com ",
+                "10.0.0.5",
+                "ivan.p-1@example.com",
+            ),
+            // A name is as it is written, whatever is in it.
+            ("10.0.0.5:Ivan", "10.0.0.5", "Ivan"),
+            (
+                "10.0.0.5:Иван Петров: a/b-c",
+                "10.0.0.5",
+                "Иван Петров: a/b-c",
+            ),
+        ] {
+            let parsed = WhitelistedIp::parse(entry).unwrap().unwrap();
+
+            assert!(parsed.is_my_ip(&address), "{entry}");
+            assert!(!parsed.is_my_ip(&"10.0.0.6"), "{entry}");
+            assert_eq!(parsed.to_string(), format!("{address}:{whose}"));
+
+            let WhitelistedIp::SingleIp { user, .. } = parsed else {
+                panic!("{entry} is not one address");
+            };
+            assert_eq!(user.as_deref(), Some(whose));
+        }
+    }
+
+    #[test]
+    fn a_user_who_can_not_be_one_is_an_error() {
+        for (entry, why) in [
+            ("10.0.0.5:", "no user after the colon"),
+            ("10.0.0.5: ", "no user after the colon"),
+            ("10.0.0.5:ivan@example", "'ivan@example' is not an email"),
+            ("10.0.0.5:ivan@@example.com", "is not an email"),
+            ("10.0.0.5:Иван@example.com", "is not an email"),
+            ("10.0.0.5:ivan\npetr", "a control character"),
+            ("10.0.0.0/24:ivan", "only one address can be of a user"),
+            ("10.0.0.1-10.0.0.9:ivan@example.com", "only one address"),
+            ("*:ivan", "only one address can be of a user"),
+        ] {
+            let err = WhitelistedIp::parse(entry).expect_err(entry);
+            assert!(err.contains(why), "{entry:?}: {err}");
+        }
+
+        let long = format!("10.0.0.5:{}", "и".repeat(255));
+        assert!(WhitelistedIp::parse(&long).unwrap_err().contains("longer"));
+        assert!(WhitelistedIp::parse(&long[..long.len() - 2]).is_ok());
     }
 }

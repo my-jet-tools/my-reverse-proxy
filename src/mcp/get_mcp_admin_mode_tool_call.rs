@@ -36,7 +36,7 @@ pub struct GetMcpAdminModeResponse {
     pub open_for_this_session: bool,
 
     #[property(
-        description = "Whether the tools which read what admin mode guards (get_dynamic_settings, get_secure_settings, get_google_auths, get_admin_read_mode_ip_whitelist) work for this session: admin mode is open for it, or it comes from an address of the admin-read-mode-ip-whitelist."
+        description = "Whether the tools which read what admin mode guards (get_dynamic_settings, get_secure_settings, get_google_auths, get_signed_in_users, get_admin_read_mode_ip_whitelist) work for this session: admin mode is open for it, or it comes from an address of the admin-read-mode-ip-whitelist."
     )]
     pub admin_read_for_this_session: bool,
 }
@@ -45,7 +45,7 @@ pub struct GetMcpAdminModeHandler;
 
 impl ToolDefinition for GetMcpAdminModeHandler {
     const FUNC_NAME: &'static str = "get_mcp_admin_mode";
-    const DESCRIPTION: &'static str = "Whether MCP admin mode is open, for how many seconds more, and for which address and country. Admin mode is what the tools which change the proxy need: reload_settings, generate_private_key, set_gateway_connection, delete_gateway_connection, set_gateway_authorized_key, delete_gateway_authorized_key, set_google_auth, delete_google_auth, set_secure_settings, set_admin_read_mode_ip_whitelist, and the reading get_secure_settings, get_google_auths and get_admin_read_mode_ip_whitelist - which work without it too for a session from an address of the admin-read-mode-ip-whitelist. It works only for the MCP sessions which come from the address the operator opened it from - with an encrypted call of the control port (POST /api/mcp/v1/admin-mode); no tool opens it, and a session from another address is refused. Call this before planning a series of changes: when it is closed, or not open for this session, ask the operator to open it. Reading is never gated.";
+    const DESCRIPTION: &'static str = "Whether MCP admin mode is open, for how many seconds more, and for which address and country. Admin mode is what the tools which change the proxy need: reload_settings, generate_private_key, set_gateway_connection, delete_gateway_connection, set_gateway_authorized_key, delete_gateway_authorized_key, set_google_auth, delete_google_auth, set_secure_settings, set_admin_read_mode_ip_whitelist, and the reading get_secure_settings, get_google_auths, get_signed_in_users and get_admin_read_mode_ip_whitelist - which work without it too for a session from an address of the admin-read-mode-ip-whitelist. It works only for the MCP sessions which come from the address the operator opened it from - with an encrypted call of the control port (POST /api/mcp/v1/admin-mode); no tool opens it, and a session from another address is refused. Call this before planning a series of changes: when it is closed, or not open for this session, ask the operator to open it. Reading is never gated.";
 }
 
 #[async_trait::async_trait]

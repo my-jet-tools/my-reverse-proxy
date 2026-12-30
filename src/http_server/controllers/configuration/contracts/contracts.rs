@@ -30,6 +30,10 @@ pub struct CurrentConfigurationHttpModel {
     pub errors: HashMap<String, String>,
     pub remote_connections: HashMap<String, usize>,
     pub ssl_certs: Vec<SslCertificateInfoModel>,
+    /// Who is let in now by the ways to sign in with Google of the secure store, and where from: by
+    /// the emails in order. Who signs in through a `g_auth` block of the settings is not here: the
+    /// proxy keeps nothing of them.
+    pub signed_in_users: Vec<SignedInUserHttpModel>,
     pub gateway_server: Option<GatewayServerStatus>,
     pub gateway_clients: Vec<GatewayClientStatus>,
 }
@@ -164,6 +168,12 @@ impl CurrentConfigurationHttpModel {
             errors: errors.into_iter().collect(),
             remote_connections,
             ssl_certs,
+            signed_in_users: crate::app::APP_CTX
+                .secure
+                .signed_in_users(&crate::app::APP_CTX.ip_list_users)
+                .into_iter()
+                .map(SignedInUserHttpModel::new)
+                .collect(),
             gateway_server: GatewayServerStatus::new().await,
             gateway_clients: GatewayClientStatus::new().await,
         }

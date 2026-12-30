@@ -3,7 +3,7 @@ use super::{
     SESSION_COOKIE_NAME,
 };
 use crate::{
-    configurations::HttpEndpointInfo,
+    configurations::{HttpEndpointInfo, IpListUsers},
     oauth::{
         bearer_challenge, bearer_token, build_resource_metadata_url, normalize_resource_path,
         now_unix_seconds, OAuthHttpResponse, MCP_SCOPE,
@@ -37,11 +37,12 @@ pub fn check_request<TRequest: HttpRequestReader>(
     google_auth_id: &str,
     request: &RequestToCheck<'_, TRequest>,
 ) -> CheckedRequest {
-    let secure = &crate::app::APP_CTX.secure;
+    let app = &crate::app::APP_CTX;
 
     check(
-        &secure.google_sessions,
-        secure.google_auths.get(google_auth_id).as_deref(),
+        &app.secure.google_sessions,
+        app.secure.google_auths.get(google_auth_id).as_deref(),
+        &app.ip_list_users,
         request,
         now_unix_seconds(),
     )
@@ -50,14 +51,22 @@ pub fn check_request<TRequest: HttpRequestReader>(
 fn check<TRequest: HttpRequestReader>(
     sessions: &GoogleSessions,
     google_auth: Option<&GoogleAuth>,
+    ip_list_users: &IpListUsers,
     request: &RequestToCheck<'_, TRequest>,
     now: i64,
 ) -> CheckedRequest {
     let path = request.request.get_path();
 
     let result = match request.endpoint.mcp_location(path) {
-        Some(location) => check_mcp(sessions, google_auth, request, &location.path, now),
-        None => check_web(sessions, google_auth, request, now),
+        Some(location) => check_mcp(
+            sessions,
+            google_auth,
+            ip_list_users,
+            request,
+            &location.path,
+            now,
+        ),
+        None => check_web(sessions, google_auth, ip_list_users, request, now),
     };
 
     match result {
@@ -70,6 +79,7 @@ fn check<TRequest: HttpRequestReader>(
 fn check_mcp<TRequest: HttpRequestReader>(
     sessions: &GoogleSessions,
     google_auth: Option<&GoogleAuth>,
+    ip_list_users: &IpListUsers,
     request: &RequestToCheck<'_, TRequest>,
     location_path: &str,
     now: i64,
@@ -88,6 +98,7 @@ fn check_mcp<TRequest: HttpRequestReader>(
     let is_over = match who_is(
         sessions,
         google_auth,
+        ip_list_users,
         credential,
         request.connection_ip.get_ip_addr(),
         now,
@@ -116,6 +127,7 @@ fn check_mcp<TRequest: HttpRequestReader>(
 fn check_web<TRequest: HttpRequestReader>(
     sessions: &GoogleSessions,
     google_auth: Option<&GoogleAuth>,
+    ip_list_users: &IpListUsers,
     request: &RequestToCheck<'_, TRequest>,
     now: i64,
 ) -> Result<Email, OAuthHttpResponse> {
@@ -124,6 +136,7 @@ fn check_web<TRequest: HttpRequestReader>(
     let is_over = match who_is(
         sessions,
         google_auth,
+        ip_list_users,
         own_cookie(request.request, SESSION_COOKIE_NAME).map(Credential::Cookie),
         request.connection_ip.get_ip_addr(),
         now,
@@ -177,6 +190,7 @@ mod tests {
         endpoint: HttpEndpointInfo,
         sessions: Arc<GoogleSessions>,
         google_auth: GoogleAuth,
+        ip_list_users: IpListUsers,
     }
 
     #[derive(Clone, Copy)]
@@ -215,6 +229,7 @@ mod tests {
                 endpoint,
                 sessions,
                 google_auth,
+                ip_list_users: IpListUsers::new(),
             }
         }
 
@@ -246,6 +261,7 @@ mod tests {
             let checked = check(
                 &self.sessions,
                 google_auth,
+                &self.ip_list_users,
                 &RequestToCheck {
                     endpoint: &self.endpoint,
                     connection_ip: &ConnectionIp::Tcp(format!("{}:1", asked.ip).parse().unwrap()),
@@ -465,6 +481,36 @@ mod tests {
                 Some("petr@example.com"),
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_an_ip_list_gives_to_a_user_is_let_in_everywhere() {
+        let site = Site::new().await;
+        site.ip_list_users
+            .add_for_tests("vpn", &["198.51.100.9:anna@example.com"]);
+
+        let with_list = GoogleAuth::of_stored(&StoredGoogleAuth {
+            id: "office".to_string(),
+            emails: vec![IVAN.to_string()],
+            same_ip_session_expiration: 10080,
+            ip_white_list: Some("vpn".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for path in ["/", "/report", "/jetdev", "/other"] {
+            let asked = Asked {
+                ip: "198.51.100.9",
+                ..Asked::get(path)
+            };
+
+            assert_eq!(
+                site.ask_with(Some(&with_list), asked).ok().as_deref(),
+                Some("anna@example.com"),
+                "{path}"
+            );
+            assert!(site.ask(asked).is_err(), "{path}");
         }
     }
 

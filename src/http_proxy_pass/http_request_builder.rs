@@ -922,9 +922,12 @@ fn apply_forwarded_user(parts: &mut Parts, identity: Option<&HttpProxyPassIdenti
     ];
 
     for (name, value) in headers {
-        let Some(Ok(value)) = value.map(HeaderValue::from_str) else {
+        let Some(value) = value else {
             continue;
         };
+
+        // In any letters, as the h1 pipeline writes it: hyper takes no others from a `str`.
+        let value = crate::h1_utils::header_value_of(value);
 
         parts.headers.insert(HeaderName::from_static(name), value);
     }
@@ -1295,6 +1298,41 @@ mod tests {
         apply_upstream_path(&mut uri, "not a path", "test");
 
         assert_eq!(uri.to_string(), "https://mcp.example.com/logs-XXX");
+    }
+
+    /// A name an ip list gives, or the CN of a certificate, may be in any letters.
+    #[test]
+    fn the_user_is_told_as_they_are_named_and_never_as_the_client_says() {
+        let user_of = |user: Option<&str>| {
+            let request = Request::builder()
+                .header("X-Forwarded-User", "admin")
+                .header("X_Forwarded_User", "admin")
+                .body(())
+                .unwrap();
+            let mut parts = request.into_parts().0;
+
+            let identity =
+                user.map(|user| HttpProxyPassIdentity::GoogleUser(Email::new(user.to_string())));
+            apply_forwarded_user(&mut parts, identity.as_ref());
+
+            let headers: Vec<_> = parts
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = String::from_utf8(value.as_bytes().to_vec()).unwrap();
+                    format!("{name}: {value}")
+                })
+                .collect();
+            headers
+        };
+
+        for user in ["ivan@example.com", "Bob Dylan", "Иван Петров"] {
+            assert_eq!(user_of(Some(user)), [format!("x-forwarded-user: {user}")]);
+        }
+
+        for nobody in [None, Some(""), Some("ivan\r\nX-Admin: 1")] {
+            assert!(user_of(nobody).is_empty(), "{nobody:?}");
+        }
     }
 
     // --- `collect_client_body`: the limits of a body held whole ---------------------------------

@@ -280,6 +280,7 @@ api_keys:                               # more keys for the sets of `api_keys:` 
 ip_white_lists:                         # more entries for the lists of `ip_white_lists:` - see "IP Whitelisting"
   office:                               # what ip-whitelister's `GET /api/export` answers with
   - 198.51.100.4
+  - 203.0.113.7:ivan@gmail.com          # an address with its user
   - 10.0.1.1-10.0.1.9
 ```
 
@@ -296,8 +297,9 @@ give only the list of names it is served under - as if they were written in `add
   keys are taken as it writes them - no variable is put into them. A set under the id `none`, an empty key, or
   a key with `${` in it refuses the whole answer of that url.
 - **The entries of one ip list are put together** from the settings files and from every url, each once. An
-  entry which is not an IPv4 address, a `from-to` range of them, a subnet (`10.0.0.0/24`) or `*` refuses the
-  whole answer of that url.
+  entry which is not an IPv4 address - alone, or with its user -, a `from-to` range of them, a subnet
+  (`10.0.0.0/24`) or `*` refuses the whole answer of that url. The proxy asks with `Accept-Ip-Users: true`, which
+  says that it reads the users: one before 0.4.53 does not, and is to be given the addresses alone.
   A list no settings file declares and no url gives any more is gone: an endpoint naming it lets nobody in.
 - **An answer may be encrypted** with a network key (`Content-Encoding: aes128gcm`, RFC 8188): the proxy tries
   its keys on it - see "Initialize: the files key and the network keys" below, and
@@ -2371,7 +2373,8 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
   "domains": ["company.com"],
   "same_ip_session_expiration": 10080,
   "other_ip_session_expiration": 1440,
-  "whitelist": [{"email": "ivan@gmail.com", "ip": "203.0.113.5"}]
+  "whitelist": [{"email": "ivan@gmail.com", "ip": "203.0.113.5"}],
+  "ip_white_list": "office"
 }
 ```
 
@@ -2382,6 +2385,10 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
   `same_ip_session_expiration` after their last sign-in there - one sign-in is enough for all of their MCP servers -,
   from any other one for `other_ip_session_expiration` after the session was issued. Whoever comes from an address of
   `whitelist` is let in as its email with no sign-in.
+- `ip_white_list` is the id of a ready list of `ip_white_lists` - of the settings, or of a url, as ip-whitelister gives
+  it: whoever comes from an address which has its user there (`203.0.113.7:ivan@gmail.com`, see
+  [IP Whitelisting](#ip-whitelisting)) is let in as this user, with no sign-in too. The other entries of the list say
+  nothing here: whoever comes from them signs in.
 - `emails` and `domains` are who is let in. Taken out of them, a person is signed out at once.
 - Register `https://<host>[:<port>]/authorized` of every such endpoint as a redirect URI of the client at Google.
 - `client_secret` can be left out when something else is changed: the one which is kept stays.
@@ -2390,6 +2397,8 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
 - The same over MCP, in [admin mode](#mcp-admin-mode): `set_google_auth`, `get_google_auths`, `delete_google_auth`. The
   secret is written to no log, but it goes through the conversation with the agent: to keep it out of there, give it
   over the encrypted API and leave `client_secret` out of the call of the tool.
+- Who is let in now - the user, the IP address and its country, until when - is in the admin ui ("Authorized
+  users"), in `signed_in_users` of `GET /api/configuration/Current`, and over MCP: `get_signed_in_users`.
 - The sessions are kept in an encrypted file next to the secure store, and go on after a restart. Until
   `POST /api/initialize` the endpoint answers `503`: nobody is asked to sign in again because of it.
 - The clients which are let in this way are Claude Code and claude.ai. An endpoint has either this or `oauth`.
@@ -2510,6 +2519,7 @@ ip_white_lists:
     - "10.0.0.5"
     - "10.0.0.1-10.0.0.5"
     - "10.0.1.0/24"
+    - "203.0.113.7:ivan@gmail.com"
 ```
 
 An entry is an IPv4 address, a `from-to` range of them (both ends in it), a subnet - `10.0.1.0/24`, a prefix of
@@ -2518,6 +2528,12 @@ them fails the settings load, with the list it is in. The lists hold IPv4 addres
 them (unless the list has `*`), and one behind a dual-stack socket (`::ffff:10.0.0.5`) is the IPv4 address it
 carries. The same entries are taken by `global_settings.ip_blocklist_white_list` and `allowed_ip` of the gateway
 server.
+
+One address may have its user after a `:` - an email, or a name: `203.0.113.7:ivan@gmail.com`, `203.0.113.7:ivan`.
+What has an `@` has to be an email. A range, a subnet and `*` have no user. `whitelisted_ip` lets the address in either
+way; whose it is matters to a [Google sign-in](#google-sign-in-for-mcp-servers-and-web-applications) which takes the
+list (`ip_white_list`): the user is let in with no sign-in, and the service gets them in `X-Forwarded-User`. An address
+which the list gives to two users, or to a user and once more to nobody, is of nobody: whoever comes from it signs in.
 
 Same rules can be applied to any location
 
@@ -3046,9 +3062,9 @@ The MCP tools which change the proxy work only while admin mode is open: `set_dy
 `delete_gateway_authorized_key`, `set_google_auth`, `delete_google_auth`, `set_secure_settings`,
 `set_admin_read_mode_ip_whitelist`; and so do the tools which read what admin mode guards -
 `get_dynamic_settings` (the file is given as it is, the secrets in it too), `get_secure_settings`,
-`get_google_auths`, `get_admin_read_mode_ip_whitelist` - but these work without it too, for an MCP session from
-an address of the admin-read-mode-ip-whitelist. Only the operator opens admin mode, with an encrypted call - no
-MCP tool does - and it is open for the address that call came from only:
+`get_google_auths`, `get_signed_in_users`, `get_admin_read_mode_ip_whitelist` - but these work without it too, for
+an MCP session from an address of the admin-read-mode-ip-whitelist. Only the operator opens admin mode, with an
+encrypted call - no MCP tool does - and it is open for the address that call came from only:
 
 ```sh
 echo '{"minutes": 10}' | encrypted_call https://admin.example.com /api/mcp/v1/admin-mode ~/.network-key

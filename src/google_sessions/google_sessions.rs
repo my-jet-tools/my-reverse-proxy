@@ -10,9 +10,10 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use super::{
     new_token, sign_in_address, CodeGrant, PendingSignIns, Session, SessionHolder, SessionId,
-    SessionsFile, SessionsState,
+    SessionsFile, SessionsState, SignedInUser,
 };
 use crate::{
+    configurations::IpListUsers,
     oauth::OneTimeCodes,
     secure::{GoogleAuths, SecureKey},
     types::Email,
@@ -95,6 +96,26 @@ impl GoogleSessions {
         self.state
             .load()
             .signed_in_from(google_auth, email, &sign_in_address(ip))
+    }
+
+    /// Who is let in at `now` by the ways to sign in `google_auths`, and from where: by the users in
+    /// order.
+    pub fn signed_in_users(
+        &self,
+        google_auths: &GoogleAuths,
+        ip_list_users: &IpListUsers,
+        now: i64,
+    ) -> Vec<SignedInUser> {
+        let mut result = self
+            .state
+            .load()
+            .signed_in_users(google_auths, ip_list_users, now);
+
+        result.sort_by(|a, b| {
+            (&a.user, &a.google_auth, &a.ip).cmp(&(&b.user, &b.google_auth, &b.ip))
+        });
+
+        result
     }
 
     /// Notes that `session` was shown at `now`.

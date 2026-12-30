@@ -89,6 +89,7 @@ pub async fn load_everything_from_settings() -> Result<(), String> {
     // Before the endpoints: a guarded endpoint which comes with these settings is served with
     // its keys already.
     crate::api_keys::publish_api_keys(&settings_model);
+    crate::app::APP_CTX.ip_list_users.publish(&settings_model);
 
     println!("Applying new configuration (atomic swap)");
 

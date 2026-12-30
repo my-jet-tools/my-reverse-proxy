@@ -74,6 +74,10 @@ pub struct StoredGoogleAuth {
     /// The addresses which need no sign-in, each of one person.
     #[prost(message, repeated, tag = "8")]
     pub whitelist: Vec<StoredWhitelistedPerson>,
+    /// The id of an ip list, whose entries may say whose their addresses are: these need no
+    /// sign-in either.
+    #[prost(string, optional, tag = "9")]
+    pub ip_white_list: Option<String>,
 }
 
 /// Whoever comes from `ip` is `email`.
@@ -285,6 +289,7 @@ mod tests {
                     email: "ivan@gmail.com".to_string(),
                     ip: "203.0.113.5".to_string(),
                 }],
+                ip_white_list: Some("ip_whitelister".to_string()),
             }],
             network_key_pool: vec![
                 StoredNetworkKey {

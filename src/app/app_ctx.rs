@@ -143,6 +143,9 @@ pub struct AppContext {
 
     pub allowed_users_list: AllowedUsersList,
 
+    /// Whose the addresses of the ip lists are.
+    pub ip_list_users: IpListUsers,
+
     pub ssl_certificates_cache: CertificatesCache,
 
     pub ssh_cert_pass_keys: CertPassKeys,
@@ -308,6 +311,7 @@ impl AppContext {
             active_listen_ports: Mutex::new(ActiveListenPorts::new()),
             ssh_config_list: SshConfigList::new(),
             allowed_users_list: AllowedUsersList::new(),
+            ip_list_users: IpListUsers::new(),
             ssh_cert_pass_keys: CertPassKeys::new(),
             http_over_ssh_clients_pool: HttpClientPool::new(),
 

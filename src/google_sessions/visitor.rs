@@ -1,7 +1,9 @@
 use std::{net::IpAddr, sync::Arc};
 
 use super::{GoogleSessions, Session, SessionHolder};
-use crate::{oauth::audience_allows, secure::GoogleAuth, types::Email};
+use crate::{
+    configurations::IpListUsers, oauth::audience_allows, secure::GoogleAuth, types::Email,
+};
 
 /// What a request comes with to show its session.
 #[derive(Debug, Clone, Copy)]
@@ -29,12 +31,14 @@ pub enum Visitor {
 
 /// Whose the request from `ip` at `now` is.
 ///
-/// Its own session comes first, then the whitelist: an address may be of a whole office, and
-/// whoever has signed in there is who they are. For the same reason a person whose session is over
-/// is asked to sign in, and does not become the one of the whitelist.
+/// Its own session comes first, then the address - by the whitelist, or by the ip list
+/// `google_auth` takes: an address may be of a whole office, and whoever has signed in there is who
+/// they are. For the same reason a person whose session is over is asked to sign in, and does not
+/// become the one of the address.
 pub fn who_is(
     sessions: &GoogleSessions,
     google_auth: &GoogleAuth,
+    ip_list_users: &IpListUsers,
     credential: Option<Credential<'_>>,
     ip: Option<IpAddr>,
     now: i64,
@@ -50,13 +54,13 @@ pub fn who_is(
         }
     }
 
-    if let Some(email) = ip.and_then(|ip| google_auth.person_at(ip)) {
+    if let Some(user) = ip.and_then(|ip| google_auth.person_at(ip, ip_list_users)) {
         let is_of_another = session
             .as_ref()
-            .is_some_and(|session| session.email.as_str() != email.as_str());
+            .is_some_and(|session| session.email.as_str() != user.as_str());
 
         if !is_of_another {
-            return Visitor::Person(email.clone());
+            return Visitor::Person(user);
         }
     }
 
@@ -151,12 +155,14 @@ mod tests {
 
     struct Test {
         sessions: Arc<GoogleSessions>,
+        ip_list_users: IpListUsers,
     }
 
     impl Test {
         fn new() -> Self {
             Self {
                 sessions: Arc::new(GoogleSessions::new()),
+                ip_list_users: IpListUsers::new(),
             }
         }
 
@@ -195,6 +201,7 @@ mod tests {
             match who_is(
                 &self.sessions,
                 google_auth,
+                &self.ip_list_users,
                 credential,
                 ip.parse().ok(),
                 now,
@@ -333,6 +340,70 @@ mod tests {
         }
 
         assert_eq!(test.who(&google_auth, None, HOME, NOW), "unknown");
+    }
+
+    /// The people of an ip list are let in as the ones of the whitelist are, whoever else signs in.
+    #[tokio::test]
+    async fn an_address_an_ip_list_gives_to_a_user_needs_no_sign_in() {
+        let test = Test::new();
+        test.ip_list_users.add_for_tests(
+            "vpn",
+            &[
+                "198.51.100.7:ivan@example.com",
+                "198.51.100.8",
+                "198.51.100.9:anna",
+            ],
+        );
+
+        let google_auth = GoogleAuth::of_stored(&StoredGoogleAuth {
+            id: "office".to_string(),
+            emails: vec!["petr@example.com".to_string()],
+            same_ip_session_expiration: 10080,
+            other_ip_session_expiration: 1440,
+            ip_white_list: Some("vpn".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for (ip, who) in [
+            (ELSEWHERE, "ivan"),
+            ("198.51.100.9", "anna"),
+            // The list lets it in, and does not say whose it is.
+            ("198.51.100.8", "unknown"),
+            (HOME, "unknown"),
+            // By a unix socket: from no address.
+            ("-", "unknown"),
+        ] {
+            assert_eq!(test.who(&google_auth, None, ip, NOW), who, "{ip}");
+        }
+
+        // Petr has signed in at the address of ivan: he is who he is, and is not ivan when his time
+        // is out.
+        let of_petr = test
+            .issue("petr@example.com", Some(BASE_URL), ELSEWHERE, NOW)
+            .await;
+        for (after, who) in [(0, "petr"), (30 * DAY, "over")] {
+            assert_eq!(
+                test.who(
+                    &google_auth,
+                    access_token(&of_petr, "/jetdev"),
+                    ELSEWHERE,
+                    NOW + after
+                ),
+                who,
+                "{after}"
+            );
+        }
+
+        // The list gives the address to nobody any more.
+        test.ip_list_users
+            .add_for_tests("vpn", &["198.51.100.7", "198.51.100.8"]);
+        assert_eq!(test.who(&google_auth, None, ELSEWHERE, NOW), "unknown");
+
+        // A way to sign in which takes no list is not concerned.
+        test.ip_list_users
+            .add_for_tests("vpn", &["198.51.100.7:ivan@example.com"]);
+        assert_eq!(test.who(&everybody(), None, ELSEWHERE, NOW), "unknown");
     }
 
     #[tokio::test]

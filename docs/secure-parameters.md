@@ -134,9 +134,13 @@ Both send `Accept-Encoding: aes128gcm`, and both decrypt with every key of the p
   because AES-GCM never opens data that was not encrypted with the key, and it is one place
   instead of one per parser.
 - A real-time answer may carry `ip_white_lists` (ip-whitelister's export). The entries of one id
-  are put together from the settings files and every url. An entry that is not an IPv4 address, a
-  range of them or `*` refuses the whole answer. After each read, the lists whose entries changed
-  are put into the live configuration.
+  are put together from the settings files and every url. An entry that is not an IPv4 address -
+  alone, or with its user: `203.0.113.7:ivan@example.com` -, a range of them, a subnet or `*`
+  refuses the whole answer. After each read, the lists whose entries changed are put into the live
+  configuration, and whose their addresses are is published for the ways to sign in with Google
+  which take a list (`ip_white_list`).
+- The request says `Accept-Ip-Users: true`: a proxy before 0.4.53 refuses an entry with a user, so
+  a service gives them only to one which says so.
 
 ## The operator's calls
 
@@ -236,7 +240,7 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 
 | Route (encrypted, `POST`) | Body | Answer |
 |---|---|---|
-| `/api/google-auth/v1/set` | `{id, client_id, client_secret?, emails?, domains?, same_ip_session_expiration, other_ip_session_expiration, whitelist?: [{email, ip}]}` | what is kept, without the secret; `409` when `g_auth` of the settings has the id |
+| `/api/google-auth/v1/set` | `{id, client_id, client_secret?, emails?, domains?, same_ip_session_expiration, other_ip_session_expiration, whitelist?: [{email, ip}], ip_white_list?}` | what is kept, without the secret; `409` when `g_auth` of the settings has the id |
 | `/api/google-auth/v1/delete` | `{id}` | `{id, deleted}` |
 | `/api/google-auth/v1/list` | `{}` | `{google_auth: [...]}`, without the secrets |
 
@@ -245,6 +249,9 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 - The same over MCP in admin mode: `set_google_auth`, `delete_google_auth`, `get_google_auths` (the last
   one also for the addresses of the admin-read-mode-ip-whitelist). A secret given there goes through the
   conversation of the agent; it does not get to the log, even when the call is refused.
+- Who is signed in now, and from which address and country: the admin ui, `signed_in_users` of
+  `GET /api/configuration/Current`, and `get_signed_in_users` over MCP - in admin mode, or from an address
+  of the admin-read-mode-ip-whitelist.
 - Who has signed in is kept in a file next to the store, `<store>.sessions`: `MRPG`, a version byte, a
   nonce and AES-256-GCM of the protobuf, under a key derived from the files key with HKDF-SHA-256 - with
   an info of its own, so neither file opens as the other. It is read by the initialize which opens the
@@ -304,7 +311,7 @@ is in my-http-server's `docs/http-actions/encrypted-requests.md`. What the proxy
 - The admin-read-mode-ip-whitelist (`admin_read_mode_ip_whitelist`, tag 8: IPv4 addresses, ranges,
   subnets, never `*`): the addresses from which a session reads everything admin mode guards, with
   no admin mode, and writes nothing - the tools which read what admin mode guards
-  (`get_dynamic_settings`, `get_secure_settings`, `get_google_auths`,
+  (`get_dynamic_settings`, `get_secure_settings`, `get_google_auths`, `get_signed_in_users`,
   `get_admin_read_mode_ip_whitelist`, and the hosts of the secure settings in `get_settings` /
   `get_applied_settings`) take admin mode or that list
   (`admin_read_is_open_for`); set with `set_admin_read_mode_ip_whitelist` in admin mode only. A

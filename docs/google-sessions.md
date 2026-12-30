@@ -50,7 +50,8 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
   "other_ip_session_expiration": 1440,
   "whitelist": [
     {"email": "ivan@gmail.com", "ip": "203.0.113.5"}
-  ]
+  ],
+  "ip_white_list": "office"
 }
 ```
 
@@ -63,19 +64,21 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
 | `same_ip_session_expiration` | Minutes. How long a person is let in from an address they have signed in from, counted from their last sign-in there. |
 | `other_ip_session_expiration` | Minutes. How long they are let in from any other address, counted from the issue of the session. `0` - not at all. |
 | `whitelist` | Whoever comes from `ip` is `email`, with no sign-in. One address is of one person. |
+| `ip_white_list` | The id of an ip list which says the same: [whose the addresses of an ip list are](#whose-the-addresses-of-an-ip-list-are). |
 
 It works from the next request on. `/api/google-auth/v1/list` (`{}`) gives back what
 is set, without the secret; `/api/google-auth/v1/delete` (`{"id": "jetdev"}`) removes
 it.
 
 Over MCP, in admin mode ([secure-parameters.md](secure-parameters.md#mcp-admin-mode)), the
-same is done by three tools of the control port, with the same fields and the same rules:
+same is done by tools of the control port, with the same fields and the same rules:
 
 | Tool | What it does |
 | --- | --- |
 | `get_google_auths` | Everything which is set, without the secret. Works from an address of the admin-read-mode-ip-whitelist too. |
 | `set_google_auth` | Sets one: a full replace, but for `client_secret`, which may be left out. Why a call is refused is in `refused` of the answer. |
 | `delete_google_auth` | Removes one. |
+| `get_signed_in_users` | [Who is signed in](#who-is-signed-in). Works from an address of the admin-read-mode-ip-whitelist too. |
 
 The library which serves MCP writes the arguments of a call which fails to the log, so
 `set_google_auth` never fails for it: a refusal is an answer like any other
@@ -92,7 +95,7 @@ set.
 
 | The request is from | |
 | --- | --- |
-| an address of `whitelist` | let in, as the email of the list |
+| an address of `whitelist`, or one which `ip_white_list` gives a user | let in, as that person |
 | an address the person has signed in from | for `same_ip_session_expiration` after their last sign-in there |
 | any other address | for `other_ip_session_expiration` after the session was issued |
 | anywhere, later than that or with no session | asked to sign in: an MCP client with a `401`, a browser with a page |
@@ -101,11 +104,11 @@ set.
   from the last sign-in of the *person* there - in whichever browser, for whichever
   client. So the first server which asks to sign in brings the tokens of the others
   back, with nobody doing anything about them.
-- **The session a request comes with goes first**, the whitelist after it: an address
-  may be of a whole office. Whoever has signed in is who they are there too, and when
-  their session is over they sign in again, and do not become the person of the
-  whitelist. Whoever has not signed in and comes from that address *is* that person,
-  so do not list an address strangers share.
+- **The session a request comes with goes first**, whose the address is after it: an
+  address may be of a whole office. Whoever has signed in is who they are there too, and
+  when their session is over they sign in again, and do not become the person of the
+  address. Whoever has not signed in and comes from that address *is* that person, so do
+  not list an address strangers share.
 - The address is the one the proxy knows the client by, behind Cloudflare and behind a
   `load_balancer` too. An IPv6 address counts with its whole /64 network.
 - claude.ai connects from the servers of Anthropic, whoever its user is. For its
@@ -115,15 +118,70 @@ set.
 Taken out of `emails` or `domains`, a person is signed out everywhere at once, and so
 is everybody when the way to sign in is removed. `/logout` signs out one browser.
 
+## Whose the addresses of an ip list are
+
+`whitelist` is kept by hand. Where there is a list of addresses already - the one an
+endpoint names as `whitelisted_ip`, or the one of
+[ip-whitelister](https://github.com/my-jet-tools/ip-whitelister) - `ip_white_list` takes
+it by its id, from `ip_white_lists` of the settings files and of the urls of
+`real_time_configurations`:
+
+```yaml
+ip_white_lists:
+  office:
+  - 203.0.113.7:ivan@gmail.com    # whoever comes from here is ivan@gmail.com
+  - 203.0.113.8:petr              # a name in place of the email
+  - 203.0.113.9                   # of nobody in particular: whoever comes from here signs in
+  - 198.51.100.0/24               # so do these
+```
+
+- The user of an address is let in as the person of `whitelist` is, with no sign-in, and
+  need not be in `emails` or `domains`: the list is who is let in. `whitelist` goes first
+  for an address both have.
+- **An address is of one user, or of nobody.** Two users at one address, or a user at an
+  address which the list has once more with none - an office where one of the people has
+  told that they are there -, and it is not known who comes: they sign in. The same goes for
+  an address of Anthropic, whatever the list says. A range or a subnet around the address
+  changes nothing.
+- It follows the list: an address is of its user from the next read of the url or reload of
+  the settings on, and no longer than the list has it. When the url has failed five reads in
+  a row, its addresses are of nobody.
+- Better an email than a name. Whoever signs in with Google is known by their email, so a
+  name is another person for the service, for `allowed_users` - and for a session which is
+  over: its person signs in again.
+- A list which is not there lets nobody in, and is not refused: a url may give it later.
+  [Who is signed in](#who-is-signed-in) shows whose addresses it has.
+
+## Who is signed in
+
+The table "Authorized users" of the admin ui has it: the email or the name, the IP address and
+its country, the `id` of the way to sign in, when the person signed in there last, and until
+when they are let in from there with no other sign-in. The same is in `signed_in_users` of
+`GET /api/configuration/Current`, and over MCP `get_signed_in_users` gives it.
+
+- A person has a row for each address they have signed in from, until their time there is
+  out: the one of the browser, and the one an MCP client has come for its token from. An
+  IPv6 address is told by its /64 network; `claude.ai` is any address of Anthropic.
+- An address of `whitelist` is always there, whether anybody has come from it or not; so is
+  one `ip_white_list` gives a user, with the id of the list - `while in office` - for as long as
+  the list has it.
+- Not there: an address somebody comes from and has not signed in from - they are let in
+  from it for `other_ip_session_expiration`; who has come by a unix socket, with no address;
+  and who signs in through a block of `g_auth` of the settings - the proxy keeps nothing of
+  them.
+- The admin ui asks for no login: whoever gets to the control port sees the emails and the
+  addresses, as everything else there.
+
 ## What the service gets
 
 `X-Forwarded-User: ivan@gmail.com`, in lowercase, whatever the client has sent under
-that name. A request to an MCP location comes without its `Authorization`: the token is
-between the client and the proxy. A web application gets the `Authorization` of its own,
-and all the cookies but those of the proxy.
+that name - or the name an ip list has for the address, as it is written there. A request
+to an MCP location comes without its `Authorization`: the token is between the client and
+the proxy. A web application gets the `Authorization` of its own, and all the cookies but
+those of the proxy.
 
-`allowed_users` of the endpoint goes by the same email, so an endpoint can let in some
-of the people of its `google_auth` alone: write them there in lowercase.
+`allowed_users` of the endpoint goes by the same email or name, so an endpoint can let in
+some of the people of its `google_auth` alone: write the emails there in lowercase.
 
 ## How an MCP client signs in
 
@@ -137,7 +195,7 @@ It is OAuth 2.1 with PKCE, as the MCP authorization specification has it.
 3. The client opens the browser at `/claude/auth`. Who has signed in at this address
    sees at once which client asks, for which MCP server, and as whom it would act - with
    "Authorize", "Cancel" and "Use another account". Anybody else goes to Google first,
-   and comes back to the same request. Neither an address of the whitelist nor a session
+   and comes back to the same request. Neither an address which is of a person nor a session
    from another address is enough here: a client gets a session of its own, so it is let
    in by who has shown who they are.
 4. The button sends the browser back to the client with a code, `state` as it came and
@@ -209,6 +267,7 @@ sign-in of its person brings it back. A browser has the cookie `__Host-mrp-sessi
 - `src/google_auth/` - what is asked of Google, shared with `g_auth:`.
 - `src/secure/google_auths.rs` - what is set over the API, checked; `sealed_file.rs` -
   the encryption of the store and of the sessions.
+- `src/configurations/ip_list_users.rs` - whose the addresses of the ip lists are.
 - `src/http_server/controllers/google_auth/` - the calls of the encrypted API.
 - `src/h1_proxy_server/pipeline/oauth_gate.rs`, `src/h1_proxy_server/authorize.rs`;
   `src/http_proxy_pass/handle_oauth.rs`, `src/http_proxy_pass/http_proxy_pass.rs` - where

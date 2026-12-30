@@ -15,6 +15,8 @@ mod session_times;
 pub use session_times::*;
 mod session;
 pub use session::*;
+mod signed_in_user;
+pub use signed_in_user::*;
 mod sessions_file;
 use sessions_file::*;
 mod sessions_state;

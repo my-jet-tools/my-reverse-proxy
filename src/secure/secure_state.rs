@@ -4,7 +4,11 @@ use arc_swap::ArcSwapOption;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use super::*;
-use crate::{google_sessions::GoogleSessions, oauth::now_unix_seconds};
+use crate::{
+    configurations::IpListUsers,
+    google_sessions::{GoogleSessions, SignedInUser},
+    oauth::now_unix_seconds,
+};
 
 /// The secure side of the proxy: whether it is initialized, the store it opened, the network keys
 /// and the private keys. See docs/secure-parameters.md.
@@ -251,6 +255,13 @@ impl SecureState {
         self.google_sessions
             .clean_up(&self.google_auths, now_unix_seconds())
             .await;
+    }
+
+    /// Who is let in now by the ways to sign in with Google of the store, and from where: by the
+    /// users in order. Nobody before initialize.
+    pub fn signed_in_users(&self, ip_list_users: &IpListUsers) -> Vec<SignedInUser> {
+        self.google_sessions
+            .signed_in_users(&self.google_auths, ip_list_users, now_unix_seconds())
     }
 
     /// The keys of the pool in memory: all of them for reading and the locations, `default` for the

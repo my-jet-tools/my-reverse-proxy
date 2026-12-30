@@ -84,6 +84,7 @@ impl TestSite {
                 email: "petr@example.com".to_string(),
                 ip: OFFICE.to_string(),
             }],
+            ip_white_list: None,
         })
         .unwrap();
 

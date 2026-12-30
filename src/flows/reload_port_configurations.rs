@@ -58,6 +58,7 @@ async fn reload_port(port: EndpointPort) -> Result<bool, String> {
         super::settings_with_reloaded_hosts(applied.as_deref(), &fresh, host_ids);
 
     crate::api_keys::publish_api_keys(&after);
+    APP_CTX.ip_list_users.publish(&after);
 
     let mut errors = FoundErrors::default();
 

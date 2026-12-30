@@ -21,12 +21,21 @@ impl SessionTimes {
         }
     }
 
-    /// Whether a session issued at `issued` is let in at `now`. `signed_in_here`: when the person
-    /// signed in with Google from the address of the request last, by any of their sessions - so
-    /// one sign-in brings back every session they have there.
+    /// Whether a session issued at `issued` is let in at `now`: see [`Self::let_in_until`].
     pub fn let_in(&self, now: i64, issued: i64, signed_in_here: Option<i64>) -> bool {
-        now < issued + self.other_ip_sec
-            || signed_in_here.is_some_and(|signed_in| now < signed_in + self.same_ip_sec)
+        now < self.let_in_until(issued, signed_in_here)
+    }
+
+    /// Until when a session issued at `issued` is let in. `signed_in_here`: when the person signed
+    /// in with Google from the address of the request last, by any of their sessions - so one
+    /// sign-in brings back every session they have there.
+    pub fn let_in_until(&self, issued: i64, signed_in_here: Option<i64>) -> i64 {
+        let anywhere = issued + self.other_ip_sec;
+
+        match signed_in_here {
+            Some(signed_in) => anywhere.max(signed_in + self.same_ip_sec),
+            None => anywhere,
+        }
     }
 
     /// When the person of a browser has shown who they are at the address it is at now. `None`: they
@@ -75,6 +84,15 @@ mod tests {
                 let_in,
                 "{after} {signed_in_here:?}"
             );
+        }
+
+        for (signed_in_here, until) in [
+            (None, issued + DAY),
+            (Some(issued), issued + 7 * DAY),
+            // The person signed in there before the session was issued: its day is longer.
+            (Some(issued - 6 * DAY - 1), issued + DAY),
+        ] {
+            assert_eq!(times.let_in_until(issued, signed_in_here), until);
         }
     }
 

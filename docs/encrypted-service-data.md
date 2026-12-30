@@ -40,7 +40,13 @@ my-reverse-proxy sends:
 ```
 GET <the url from its settings> HTTP/1.1
 Accept-Encoding: aes128gcm
+Accept-Ip-Users: true
 ```
+
+- `Accept-Ip-Users: true` comes with the request for a real-time configuration, from my-reverse-proxy
+  0.4.53 on: an entry of `ip_white_lists` may have the user of the address next to it -
+  `203.0.113.7:ivan@example.com`, an email or a name. With no such header give the addresses alone:
+  an older my-reverse-proxy refuses the whole answer for an entry with a user.
 
 - It is a plain GET, with no body and no key in it.
 - A service on a unix socket of the same host is read the same way. The url names the socket file,

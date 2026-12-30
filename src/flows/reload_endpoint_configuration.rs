@@ -38,6 +38,7 @@ pub async fn reload_endpoint_configuration(host_id_to_refresh: &str) -> Result<S
     let (after, host_ids) = settings_with_reloaded_hosts(applied.as_deref(), &fresh, host_ids);
 
     crate::api_keys::publish_api_keys(&after);
+    APP_CTX.ip_list_users.publish(&after);
 
     let not_served = apply_reloaded_hosts(applied.as_deref(), &after, &host_ids).await?;
 

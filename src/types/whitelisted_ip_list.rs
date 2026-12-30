@@ -15,8 +15,9 @@ pub struct WhiteListedIpList {
 /// The entry which lets every address in.
 pub const WHITE_LIST_EVERYBODY: &str = "*";
 
-/// Whether `entry` can be an entry of an ip list: an IPv4 address, a `from-to` range of them, a
-/// subnet (`10.0.0.0/24`), or `*` - see [`WhitelistedIp::parse`]. Every list is checked with this
+/// Whether `entry` can be an entry of an ip list: an IPv4 address - with whose it is, if it says so
+/// (`10.0.0.5:ivan@example.com`) - a `from-to` range of them, a subnet (`10.0.0.0/24`), or `*` -
+/// see [`WhitelistedIp::parse`]. Every list is checked with this
 /// when it comes - from the settings files, from a url - so a wrong entry is an error with a word
 /// on it, not an address left out without one.
 pub fn check_ip_white_list_entry(entry: &str) -> Result<(), String> {
@@ -117,6 +118,21 @@ mod tests {
 
         assert!(super::check_ip_white_list_entry("10.0.0.0/24").is_ok());
         assert!(super::check_ip_white_list_entry("10.0.0.0/33").is_err());
+    }
+
+    /// Whoever's it is, an address is let in like any other.
+    #[test]
+    fn an_address_of_a_user_is_let_in() {
+        let entries = [
+            "10.0.0.5:ivan@example.com".to_string(),
+            "10.0.0.6:petr".to_string(),
+        ];
+        let list = super::WhiteListedIpList::new(&entries);
+
+        assert!(list.is_whitelisted(&"10.0.0.5"));
+        assert!(list.is_whitelisted(&"10.0.0.6"));
+        assert!(!list.is_whitelisted(&"10.0.0.7"));
+        assert_eq!(list.to_list_of_string(), entries);
     }
 
     #[test]

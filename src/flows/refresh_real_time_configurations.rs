@@ -91,6 +91,12 @@ pub async fn refresh_real_time_configurations() -> Option<Duration> {
     Some(settings.get_refresh_interval())
 }
 
+/// Tells the service behind a url of `real_time_configurations` that an entry of its ip lists may
+/// have the user of the address next to it, `203.0.113.7:ivan@example.com`. A proxy which does not
+/// send it - any before 0.4.53 - refuses an answer with such an entry: ip-whitelister gives it the
+/// addresses alone.
+const ACCEPT_IP_USERS: &str = "Accept-Ip-Users";
+
 /// What `url` answers with - `None` if it answers `2xx` with a blank body, which says nothing.
 /// Any answer but `2xx` is a failure. Neither is ever nothing: a url which is restarted must not
 /// take away every host and key it gave - no hosts are `hosts: {}`.
@@ -104,6 +110,7 @@ pub async fn read_real_time_configuration(
             "Accept-Encoding",
             my_http_server::AES128GCM_CONTENT_ENCODING,
         )
+        .with_header(ACCEPT_IP_USERS, "true")
         .get()
         .await
         .map_err(|err| format!("the request failed: {err}"))?;
@@ -172,6 +179,7 @@ async fn apply_real_time_configurations() {
 
     // Before the hosts: a guarded host the urls give now is served with its keys already.
     crate::api_keys::publish_api_keys(&after);
+    APP_CTX.ip_list_users.publish(&after);
 
     let listeners_changed = apply_dynamic_hosts_change(&before, &after).await;
 

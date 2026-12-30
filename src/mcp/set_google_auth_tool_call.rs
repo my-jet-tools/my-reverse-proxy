@@ -46,6 +46,11 @@ pub struct SetGoogleAuthInputData {
         description = "Who is let in by the address, with no sign-in: whoever comes from `ip` is `email`. Left out - nobody."
     )]
     pub whitelist: Option<Vec<WhitelistedPersonMcpModel>>,
+
+    #[property(
+        description = "The id of an ip list - `ip_white_lists` of the settings files or of a url of `real_time_configurations`, like the one ip-whitelister gives: whoever comes from an address an entry of which names its user, `203.0.113.7:ivan@example.com`, is let in as this user with no sign-in, next to the ones of `whitelist`. An address the list gives to two users, or to a user and to nobody in particular as well, is of nobody. A list which is not there lets nobody in: get_signed_in_users tells whose addresses it has. Left out - none."
+    )]
+    pub ip_white_list: Option<String>,
 }
 
 #[derive(ApplyJsonSchema, Debug, Serialize, Deserialize)]
@@ -118,6 +123,7 @@ async fn set_google_auth(
                 ip: itm.ip,
             })
             .collect(),
+        ip_white_list: model.ip_white_list,
     })
     .await
     .map_err(|err| err.message())?;

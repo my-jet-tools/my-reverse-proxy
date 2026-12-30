@@ -435,7 +435,8 @@ async fn a_port_whose_hosts_did_not_change_is_not_touched() {
 }
 
 /// The whole way a read of the urls goes, from `refresh_real_time_configurations`: what they
-/// answer with is served - their hosts, and their keys; while a url fails, or answers with a
+/// answer with is served - their hosts, their keys, and whose the addresses of their ip lists are;
+/// while a url fails, or answers with a
 /// blank body, what it gave before stays; a host two urls give is served as the lower one gives
 /// it; what they do not give any more goes. The only test which uses `APP_CTX.applied_settings`
 /// and `APP_CTX.real_time_configurations`.
@@ -454,6 +455,13 @@ async fn what_the_urls_give_is_served_and_follows_what_they_answer() {
     let dynamic_host = format!("{dynamic_name}:{port}");
     let keys_id = format!("keys_{id}");
     let api_key = format!("key-of-{id}");
+    let ip_list_id = format!("ip_list_{id}");
+    let user_of_the_list = || {
+        APP_CTX
+            .ip_list_users
+            .person_at(&ip_list_id, "203.0.113.7".parse().unwrap())
+            .map(|user| user.as_str().to_string())
+    };
 
     // The hosts come from the upper url, the keys from the lower one.
     let upper = Arc::new(parking_lot::Mutex::new(String::new()));
@@ -469,7 +477,9 @@ async fn what_the_urls_give_is_served_and_follows_what_they_answer() {
     let hosts_answer = ok_response("application/yaml", &host_answer(dynamic_upstream));
     let keys_answer = ok_response(
         "application/yaml",
-        &format!("api_keys:\n  {keys_id}:\n  - {api_key}\n"),
+        &format!(
+            "api_keys:\n  {keys_id}:\n  - {api_key}\nip_white_lists:\n  {ip_list_id}:\n  - 203.0.113.7:ivan@example.com\n"
+        ),
     );
 
     let mut settings = settings_of_files(&[(static_host.clone(), static_upstream)]);
@@ -499,6 +509,7 @@ async fn what_the_urls_give_is_served_and_follows_what_they_answer() {
         .unwrap()
         .is_dynamic_host(&dynamic_host));
     assert!(APP_CTX.api_keys.accepts(&keys_id, api_key.as_bytes()));
+    assert_eq!(user_of_the_list().as_deref(), Some("ivan@example.com"));
 
     // The lower url is down: the keys it gave stay, and so does the host of the upper one.
     *lower.lock() =
@@ -517,6 +528,7 @@ async fn what_the_urls_give_is_served_and_follows_what_they_answer() {
         .get_last_error(&url_of(upper_port))
         .is_none());
     assert!(APP_CTX.api_keys.accepts(&keys_id, api_key.as_bytes()));
+    assert_eq!(user_of_the_list().as_deref(), Some("ivan@example.com"));
     assert!(Arc::ptr_eq(
         &http_port_configuration(port).await,
         &configuration
@@ -591,6 +603,7 @@ async fn what_the_urls_give_is_served_and_follows_what_they_answer() {
     );
     assert_eq!(http_port_configuration(port).await.endpoints.len(), 1);
     assert!(!APP_CTX.api_keys.accepts(&keys_id, api_key.as_bytes()));
+    assert_eq!(user_of_the_list(), None);
 
     // The settings have no `real_time_configurations` any more: nothing is read, and nothing is
     // kept.

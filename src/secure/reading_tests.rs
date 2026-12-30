@@ -216,6 +216,8 @@ async fn a_real_time_answer_is_decrypted_before_it_is_parsed() {
 
         assert_eq!(model.ip_white_lists["office"], ["10.0.0.1"]);
         assert!(head.lock().contains("accept-encoding: aes128gcm"));
+        // It reads whose an address is, too.
+        assert!(head.lock().contains("accept-ip-users: true"));
     }
 
     let (port, _) = serve(Some("aes128gcm"), encrypt_for_tests(&ANOTHER_KEY, yaml)).await;

@@ -103,8 +103,9 @@ pub struct RealTimeConfigurationModel {
     pub api_keys: HashMap<String, Vec<crate::types::ProtectedString>>,
     /// IP lists by their ids - what `whitelisted_ip` of an endpoint or a location names - put
     /// together with the lists the settings files and the other urls declare under the same ids.
-    /// ip-whitelister's `GET /api/export` answers with this. Each entry is an IPv4 address, a
-    /// `from-to` range of them, or `*`: one which is none of them refuses the whole answer.
+    /// ip-whitelister's `GET /api/export` answers with this. Each entry is an IPv4 address - with
+    /// its user, `203.0.113.7:ivan@example.com`, or without - a `from-to` range of them, a subnet,
+    /// or `*`: one which is none of them refuses the whole answer.
     #[serde(default, deserialize_with = "super::null_as_default")]
     pub ip_white_lists: HashMap<String, Vec<String>>,
 }
@@ -300,6 +301,35 @@ mod tests {
             ["198.51.100.4", "10.0.1.1-10.0.1.9", "10.0.2.0/24", "*"]
         );
         assert!(model.ip_white_lists["empty"].is_empty());
+    }
+
+    /// An address with its user, and one without: the lists of the settings files are read so, too.
+    #[test]
+    fn an_ip_list_may_say_whose_an_address_is() {
+        let entries = [
+            "203.0.113.171:ivan@example.com",
+            "203.0.113.172:ivan",
+            "203.0.113.173:Иван Петров",
+            "203.0.113.174",
+        ];
+
+        let answer = serde_json::json!({"ip_white_lists": {"office": entries}}).to_string();
+        let model = RealTimeConfigurationModel::parse(answer.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.ip_white_lists["office"], entries);
+
+        for entry in [
+            "203.0.113.171:",
+            "203.0.113.171:ivan@",
+            "203.0.113.0/24:ivan",
+            "*:ivan",
+            ":ivan",
+        ] {
+            let answer = serde_json::json!({"ip_white_lists": {"office": [entry]}}).to_string();
+            let err = RealTimeConfigurationModel::parse(answer.as_bytes()).unwrap_err();
+            assert!(err.contains("ip_white_lists 'office'"), "{entry}: {err}");
+        }
     }
 
     /// An entry `WhiteListedIpList` can not read would panic the proxy: it refuses the answer.

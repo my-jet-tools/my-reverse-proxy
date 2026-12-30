@@ -8,7 +8,7 @@ use crate::{
     models::{
         CurrentConfigurationModel, GatewayClientStatusModel, GatewayConnectionModel,
         GatewayServerStatusModel, HttpEndpointInfoModel, HttpProxyPassLocationModel,
-        PortConfigurationModel, SslCertificateInfoModel,
+        PortConfigurationModel, SignedInUserModel, SslCertificateInfoModel,
     },
     views::{
         ClientCertDialog, ClientCertDialogRequest, LogScope, LogsDialog, LogsDialogRequest,
@@ -97,6 +97,9 @@ fn render_dashboard(cfg: &CurrentConfigurationModel, dialogs: DashboardDialogs) 
             if !cfg.gateway_clients.is_empty() {
                 {render_gateway_clients(&cfg.gateway_clients)}
             }
+            if !cfg.signed_in_users.is_empty() {
+                {render_signed_in_users(&cfg.signed_in_users)}
+            }
             if !cfg.ip_lists.is_empty() {
                 {render_ip_lists(cfg)}
             }
@@ -119,6 +122,82 @@ fn render_dashboard(cfg: &CurrentConfigurationModel, dialogs: DashboardDialogs) 
             }
         }
     }
+}
+
+/// Who is let in by their sign-in with Google, or because the address is theirs, and where from. The
+/// number is of the people: one has a row for each address.
+fn render_signed_in_users(users: &[SignedInUserModel]) -> Element {
+    let people = users.chunk_by(|a, b| a.user == b.user).count();
+
+    rsx! {
+        section { class: "port",
+            div { class: "port-header",
+                span { class: "label", "Authorized users" }
+                span { class: "number", "{people}" }
+            }
+            div { class: "locations-wrap ssl-table-wrap",
+                table { class: "locations",
+                    thead {
+                        tr {
+                            th { "User" }
+                            th { "IP" }
+                            th { "Country" }
+                            th { "Google auth" }
+                            th { "Signed in, UTC" }
+                            th { "Let in until, UTC" }
+                        }
+                    }
+                    tbody {
+                        for user in users {
+                            {render_signed_in_user(user)}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_signed_in_user(user: &SignedInUserModel) -> Element {
+    let signed_in = match user.signed_in.as_deref() {
+        Some(moment) => fmt_moment(moment),
+        None => "—".to_string(),
+    };
+    let until = fmt_until(user);
+
+    rsx! {
+        tr {
+            td { "{user.user}" }
+            td { class: "id-string", "{user.ip}" }
+            td {
+                if let Some(country) = user.country.as_ref() {
+                    span { class: "country",
+                        img { class: "logs-flag", src: "/assets/flags/{country}.svg", alt: "" }
+                        "{country}"
+                    }
+                } else {
+                    "—"
+                }
+            }
+            td { "{user.google_auth}" }
+            td { class: "id-string", "{signed_in}" }
+            td { class: "id-string", "{until}" }
+        }
+    }
+}
+
+/// Until when they are let in from the address with no other sign-in.
+fn fmt_until(user: &SignedInUserModel) -> String {
+    match (user.until.as_deref(), user.ip_list.as_deref()) {
+        (Some(moment), _) => fmt_moment(moment),
+        (None, Some(ip_list)) => format!("while in {ip_list}"),
+        (None, None) => "always (whitelist)".to_string(),
+    }
+}
+
+/// `2026-12-30 14:05` of `2026-12-30T14:05:09.000000+00:00`.
+fn fmt_moment(rfc3339: &str) -> String {
+    rfc3339.get(..16).unwrap_or(rfc3339).replace('T', " ")
 }
 
 fn render_ssl_certs(certs: &[SslCertificateInfoModel]) -> Element {

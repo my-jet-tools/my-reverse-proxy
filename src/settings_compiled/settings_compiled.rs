@@ -502,6 +502,13 @@ impl SettingsCompiled {
         Some(result)
     }
 
+    /// Every ip list, as [`Self::get_ip_white_list`] gives it.
+    pub fn get_ip_white_lists(&self) -> HashMap<String, Vec<String>> {
+        let mut result = self.ip_white_lists.clone();
+        merge_ip_white_lists(&mut result, &self.dynamic_ip_white_lists);
+        result
+    }
+
     /// Every set of keys requests are checked against: the keys the settings files declare, with
     /// the ones the urls gave under the same ids.
     pub fn get_api_keys(&self) -> HashMap<String, Vec<crate::types::ProtectedString>> {
@@ -776,6 +783,18 @@ impl SettingsCompiled {
         self.endpoint_templates = fresh.endpoint_templates.clone();
     }
 
+    /// The ip list `id` of the settings files as `fresh` has it - or has it no more.
+    pub fn take_ip_white_list_from(&mut self, fresh: &SettingsCompiled, id: &str) {
+        match fresh.ip_white_lists.get(id) {
+            Some(entries) => {
+                self.ip_white_lists.insert(id.to_string(), entries.clone());
+            }
+            None => {
+                self.ip_white_lists.remove(id);
+            }
+        }
+    }
+
     /// The address the control port listens on: `global_settings.http_control_port` and
     /// `http_control_ip`, `127.0.0.1:8000` when they say nothing - checked when the settings are
     /// loaded.
@@ -995,11 +1014,43 @@ mod dynamic_hosts_tests {
         assert_eq!(settings.get_ip_white_list("vpn").unwrap(), ["10.8.0.1"]);
         assert_eq!(settings.get_ip_white_list("nobody"), None);
 
+        let lists = settings.get_ip_white_lists();
+        assert_eq!(lists.len(), 2);
+        for (id, list) in lists {
+            assert_eq!(settings.get_ip_white_list(&id), Some(list));
+        }
+
         // The urls give nothing any more: what the files declare stays, the rest goes.
         settings.set_real_time_answers(&[]);
 
         assert_eq!(settings.get_ip_white_list("office").unwrap(), ["10.0.0.1"]);
         assert_eq!(settings.get_ip_white_list("vpn"), None);
+    }
+
+    /// One list is read again from the files: the others, and what the urls gave, stay.
+    #[test]
+    fn an_ip_list_of_the_files_is_taken_alone() {
+        let of_files = |yaml: &str| SettingsCompiled::compile_for_tests(yaml);
+
+        let mut settings = of_files(
+            "hosts: {}\nip_white_lists:\n  office: [10.0.0.1]\n  home: [10.0.0.2]\n  vpn: [10.0.0.3]\n",
+        );
+        let answer = answer("ip_white_lists:\n  office:\n  - 10.8.0.1\n");
+        settings.set_real_time_answers(&[Arc::new(answer)]);
+
+        let fresh =
+            of_files("hosts: {}\nip_white_lists:\n  office: [10.0.0.9]\n  home: [10.0.0.9]\n");
+        settings.take_ip_white_list_from(&fresh, "office");
+        settings.take_ip_white_list_from(&fresh, "vpn");
+        settings.take_ip_white_list_from(&fresh, "nobody");
+
+        assert_eq!(
+            settings.get_ip_white_list("office").unwrap(),
+            ["10.0.0.9", "10.8.0.1"]
+        );
+        assert_eq!(settings.get_ip_white_list("home").unwrap(), ["10.0.0.2"]);
+        assert_eq!(settings.get_ip_white_list("vpn"), None);
+        assert_eq!(settings.get_ip_white_list("nobody"), None);
     }
 
     fn hosts(yaml: &str) -> HashMap<String, HostSettings> {

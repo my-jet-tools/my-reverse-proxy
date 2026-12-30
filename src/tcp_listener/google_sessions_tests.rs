@@ -88,6 +88,7 @@ impl Site {
                         ip: ip.to_string(),
                     })
                     .collect(),
+                ip_white_list: None,
             });
     }
 

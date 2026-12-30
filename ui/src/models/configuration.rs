@@ -17,6 +17,30 @@ pub struct CurrentConfigurationModel {
     pub gateway_clients: Vec<GatewayClientStatusModel>,
     #[serde(default)]
     pub ssl_certs: Vec<SslCertificateInfoModel>,
+    #[serde(default)]
+    pub signed_in_users: Vec<SignedInUserModel>,
+}
+
+/// Mirror of `SignedInUserHttpModel` — somebody who is let in now by their sign-in with Google, or
+/// because the address is theirs, and where from. They come by the users in order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignedInUserModel {
+    pub google_auth: String,
+    /// An email, or the name an ip list gives to the user of the address.
+    pub user: String,
+    pub ip: String,
+    /// ISO-3, the name of the file with the flag.
+    #[serde(default)]
+    pub country: Option<String>,
+    /// `None` — never from there: the address is theirs.
+    #[serde(default)]
+    pub signed_in: Option<String>,
+    /// `None` — for as long as the address is theirs: by `ip_list`, or else by the whitelist.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// The ip list which says that the address is theirs.
+    #[serde(default)]
+    pub ip_list: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

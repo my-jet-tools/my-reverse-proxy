@@ -14,6 +14,8 @@ pub struct GoogleAuthHttpModel {
     /// Minutes.
     pub other_ip_session_expiration: u32,
     pub whitelist: Vec<WhitelistedPersonHttpModel>,
+    /// The id of the ip list whose users are let in from their addresses. `null` - none.
+    pub ip_white_list: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -39,6 +41,7 @@ impl GoogleAuthHttpModel {
                     ip: itm.ip,
                 })
                 .collect(),
+            ip_white_list: google_auth.ip_white_list,
         }
     }
 }
@@ -61,6 +64,7 @@ mod tests {
                 email: "ivan@example.com".to_string(),
                 ip: "203.0.113.5".to_string(),
             }],
+            ip_white_list: Some("ip_whitelister".to_string()),
         });
 
         assert_eq!(
@@ -73,6 +77,7 @@ mod tests {
                 "same_ip_session_expiration": 10080,
                 "other_ip_session_expiration": 1440,
                 "whitelist": [{"email": "ivan@example.com", "ip": "203.0.113.5"}],
+                "ip_white_list": "ip_whitelister",
             })
         );
     }

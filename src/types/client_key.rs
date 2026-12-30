@@ -29,6 +29,18 @@ impl ClientKey {
         }
     }
 
+    /// Its address - the first one of the network of an IPv6 client.
+    pub fn first_ip(&self) -> IpAddr {
+        match self {
+            Self::V4(octets) => IpAddr::V4(Ipv4Addr::from(*octets)),
+            Self::V6(network) => {
+                let mut octets = [0u8; 16];
+                octets[..8].copy_from_slice(network);
+                IpAddr::V6(Ipv6Addr::from(octets))
+            }
+        }
+    }
+
     /// The bytes a file keeps it as.
     pub fn as_bytes(&self) -> &[u8] {
         match self {
@@ -50,12 +62,8 @@ impl ClientKey {
 impl fmt::Display for ClientKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::V4(octets) => write!(f, "{}", Ipv4Addr::from(*octets)),
-            Self::V6(network) => {
-                let mut octets = [0u8; 16];
-                octets[..8].copy_from_slice(network);
-                write!(f, "{}/64", Ipv6Addr::from(octets))
-            }
+            Self::V4(_) => write!(f, "{}", self.first_ip()),
+            Self::V6(_) => write!(f, "{}/64", self.first_ip()),
         }
     }
 }
@@ -73,6 +81,10 @@ mod tests {
         assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::ffff"));
         assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
         assert_eq!(key("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
+        assert_eq!(
+            key("2001:db8:1:2::1").first_ip().to_string(),
+            "2001:db8:1:2::"
+        );
     }
 
     #[test]

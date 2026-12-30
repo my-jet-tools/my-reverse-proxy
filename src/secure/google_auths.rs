@@ -6,8 +6,9 @@ use serde::Deserialize;
 
 use super::{StoredGoogleAuth, StoredWhitelistedPerson};
 use crate::{
+    configurations::IpListUsers,
     google_sessions::SessionTimes,
-    types::{Email, ProtectedString},
+    types::{check_email, is_domain, Email, ProtectedString},
 };
 
 /// What the id of every OAuth client of Google ends with.
@@ -41,6 +42,9 @@ pub struct GoogleAuthInput {
     pub other_ip_session_expiration: u32,
     #[serde(default)]
     pub whitelist: Vec<WhitelistedPersonInput>,
+    /// The id of an ip list: whoever comes from an address which it says to be of a user is that
+    /// user, with no sign-in.
+    pub ip_white_list: Option<String>,
 }
 
 /// Whoever comes from `ip` is `email`, with no sign-in.
@@ -71,10 +75,20 @@ impl GoogleAuthInput {
         let emails = checked_list("emails", self.emails, check_email)?;
         let domains = checked_list("domains", self.domains, check_domain)?;
         let whitelist = check_whitelist(self.whitelist)?;
+        // Whether there is such a list now is not asked: a url gives it at any time later.
+        let ip_white_list = self
+            .ip_white_list
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
 
-        if emails.is_empty() && domains.is_empty() && whitelist.is_empty() {
+        if emails.is_empty()
+            && domains.is_empty()
+            && whitelist.is_empty()
+            && ip_white_list.is_none()
+        {
             return Err(
-                "emails, domains and whitelist are all empty: nobody would be let in".to_string(),
+                "emails, domains, whitelist and ip_white_list are all empty: nobody would be let in"
+                    .to_string(),
             );
         }
 
@@ -110,6 +124,7 @@ impl GoogleAuthInput {
             same_ip_session_expiration: self.same_ip_session_expiration,
             other_ip_session_expiration: self.other_ip_session_expiration,
             whitelist,
+            ip_white_list,
         })
     }
 }
@@ -181,25 +196,6 @@ fn checked_list(
     Ok(result)
 }
 
-/// An email as it is compared and as the upstream is told of it: in lowercase.
-fn check_email(email: &str) -> Result<String, String> {
-    let email = email.trim();
-    let refused = || format!("'{email}' is not an email");
-
-    let (name, domain) = email.split_once('@').ok_or_else(refused)?;
-
-    // It goes to the upstream in a header.
-    let fits = |byte: u8| byte.is_ascii_graphic() && !b"\"(),:;<>@[\\]".contains(&byte);
-
-    if name.is_empty() || !name.bytes().all(fits) || email.len() > 254 {
-        return Err(refused());
-    }
-
-    is_domain(domain)
-        .then(|| email.to_ascii_lowercase())
-        .ok_or_else(refused)
-}
-
 fn check_domain(domain: &str) -> Result<String, String> {
     let domain = domain.trim();
 
@@ -218,18 +214,6 @@ fn check_domain(domain: &str) -> Result<String, String> {
     }
 
     Ok(domain)
-}
-
-/// `example.com`: at least two labels of letters, digits and `-`.
-fn is_domain(domain: &str) -> bool {
-    let is_label = |label: &str| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    };
-
-    domain.contains('.') && domain.split('.').all(is_label)
 }
 
 /// Every entry is one address of one person: an address which is given to two of them would be of
@@ -284,6 +268,16 @@ pub struct GoogleAuth {
     emails: AHashSet<String>,
     domains: AHashSet<String>,
     whitelist: AHashMap<IpAddr, Email>,
+    /// The id of the ip list whose users are let in from their addresses.
+    ip_white_list: Option<String>,
+}
+
+/// Whoever comes from `ip` is `user`, with no sign-in.
+pub struct PersonAtIp<'s> {
+    pub ip: IpAddr,
+    pub user: Email,
+    /// The ip list which says so. `None`: the whitelist of the way to sign in.
+    pub ip_list: Option<&'s str>,
 }
 
 impl GoogleAuth {
@@ -313,6 +307,7 @@ impl GoogleAuth {
             emails: stored.emails.iter().cloned().collect(),
             domains: stored.domains.iter().cloned().collect(),
             whitelist,
+            ip_white_list: stored.ip_white_list.clone(),
         })
     }
 
@@ -328,9 +323,47 @@ impl GoogleAuth {
         }
     }
 
-    /// Who comes from `ip`, by the whitelist.
-    pub fn person_at(&self, ip: IpAddr) -> Option<&Email> {
-        self.whitelist.get(&ip.to_canonical())
+    /// Who comes from `ip` with no sign-in: by the whitelist, or else by the ip list this way to
+    /// sign in takes.
+    pub fn person_at(&self, ip: IpAddr, ip_list_users: &IpListUsers) -> Option<Email> {
+        let ip = ip.to_canonical();
+
+        if let Some(email) = self.whitelist.get(&ip) {
+            return Some(email.clone());
+        }
+
+        ip_list_users.person_at(self.ip_white_list.as_deref()?, ip)
+    }
+
+    /// Every address [`Self::person_at`] tells the person of.
+    pub fn people(&self, ip_list_users: &IpListUsers) -> Vec<PersonAtIp<'_>> {
+        let mut result: Vec<_> = self
+            .whitelist
+            .iter()
+            .map(|(ip, user)| PersonAtIp {
+                ip: *ip,
+                user: user.clone(),
+                ip_list: None,
+            })
+            .collect();
+
+        let Some(id) = self.ip_white_list.as_deref() else {
+            return result;
+        };
+
+        for (ip, user) in ip_list_users.people_of(id) {
+            let ip = IpAddr::V4(ip);
+
+            if !self.whitelist.contains_key(&ip) {
+                result.push(PersonAtIp {
+                    ip,
+                    user,
+                    ip_list: Some(id),
+                });
+            }
+        }
+
+        result
     }
 }
 
@@ -349,6 +382,10 @@ impl GoogleAuths {
 
     pub fn get(&self, id: &str) -> Option<Arc<GoogleAuth>> {
         self.items.load().get(id).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<GoogleAuth>> {
+        self.items.load().values().cloned().collect()
     }
 
     pub(super) fn set_all(&self, items: Vec<GoogleAuth>) {
@@ -405,7 +442,14 @@ mod tests {
             same_ip_session_expiration: 10080,
             other_ip_session_expiration: 1440,
             whitelist: vec![whitelisted("Ivan@gmail.com", " ::ffff:203.0.113.5 ")],
+            ip_white_list: None,
         }
+    }
+
+    fn person_at(google_auth: &GoogleAuth, lists: &IpListUsers, ip: &str) -> Option<String> {
+        google_auth
+            .person_at(ip.parse().unwrap(), lists)
+            .map(|user| user.as_str().to_string())
     }
 
     fn refusal(change: impl Fn(&mut GoogleAuthInput)) -> String {
@@ -448,16 +492,78 @@ mod tests {
 
         for ip in ["203.0.113.5", "::ffff:203.0.113.5"] {
             assert_eq!(
-                google_auth
-                    .person_at(ip.parse().unwrap())
-                    .map(|email| email.as_str()),
+                person_at(&google_auth, &IpListUsers::new(), ip).as_deref(),
                 Some("ivan@gmail.com"),
                 "{ip}"
             );
         }
-        assert!(google_auth
-            .person_at("203.0.113.6".parse().unwrap())
-            .is_none());
+        assert_eq!(
+            person_at(&google_auth, &IpListUsers::new(), "203.0.113.6"),
+            None
+        );
+    }
+
+    /// The addresses of the list are of whom it says, and the whitelist goes before it.
+    #[test]
+    fn whose_an_address_is_may_be_said_by_an_ip_list() {
+        let lists = IpListUsers::new();
+        lists.add_for_tests(
+            "office",
+            &["10.0.0.1:petr", "10.0.0.2", "203.0.113.5:petr@example.com"],
+        );
+        lists.add_for_tests("home", &["10.0.0.3:petr"]);
+
+        let with_list = |id: Option<&str>| {
+            let stored = GoogleAuthInput {
+                ip_white_list: id.map(|id| id.to_string()),
+                ..input()
+            }
+            .check()
+            .unwrap();
+
+            GoogleAuth::of_stored(&stored).unwrap()
+        };
+
+        let people = |google_auth: &GoogleAuth| {
+            let mut result: Vec<String> = google_auth
+                .people(&lists)
+                .into_iter()
+                .map(|person| {
+                    // Each is let in as who is told.
+                    assert_eq!(
+                        person_at(google_auth, &lists, &person.ip.to_string()).as_deref(),
+                        Some(person.user.as_str())
+                    );
+
+                    format!(
+                        "{} {} {:?}",
+                        person.ip,
+                        person.user.as_str(),
+                        person.ip_list
+                    )
+                })
+                .collect();
+            result.sort();
+            result
+        };
+
+        const OF_THE_WHITELIST: &str = "203.0.113.5 ivan@gmail.com None";
+
+        let google_auth = with_list(Some(" office "));
+        assert_eq!(
+            people(&google_auth),
+            ["10.0.0.1 petr Some(\"office\")", OF_THE_WHITELIST]
+        );
+        for ip in ["10.0.0.2", "10.0.0.3"] {
+            assert_eq!(person_at(&google_auth, &lists, ip), None, "{ip}");
+        }
+
+        // None is taken, or one which is not there.
+        for id in [None, Some(" "), Some("vpn")] {
+            let google_auth = with_list(id);
+            assert_eq!(people(&google_auth), [OF_THE_WHITELIST], "{id:?}");
+            assert_eq!(person_at(&google_auth, &lists, "10.0.0.1"), None, "{id:?}");
+        }
     }
 
     #[test]
@@ -574,13 +680,22 @@ mod tests {
         });
         assert!(refused.contains("nobody would be let in"), "{refused}");
 
-        // Only the people of the whitelist: nobody signs in.
+        // Only the people of the whitelist, or of an ip list: nobody signs in.
         let whitelist_alone = GoogleAuthInput {
             emails: Vec::new(),
             domains: Vec::new(),
             ..input()
         };
         assert!(whitelist_alone.check().is_ok());
+
+        let ip_list_alone = GoogleAuthInput {
+            emails: Vec::new(),
+            domains: Vec::new(),
+            whitelist: Vec::new(),
+            ip_white_list: Some("office".to_string()),
+            ..input()
+        };
+        assert!(ip_list_alone.check().is_ok());
     }
 
     #[test]

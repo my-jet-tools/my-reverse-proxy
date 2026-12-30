@@ -7,3 +7,8 @@ use rust_extensions::date_time::DateTimeAsMicroseconds;
 pub fn now_unix_seconds() -> i64 {
     DateTimeAsMicroseconds::now().unix_microseconds / 1_000_000
 }
+
+/// The way the control port tells a moment, in the admin ui and over MCP.
+pub fn unix_seconds_to_rfc3339(seconds: i64) -> String {
+    DateTimeAsMicroseconds::new(seconds * 1_000_000).to_rfc3339()
+}

@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 
-use super::{Session, SessionHolder, SessionId, StoredSession, StoredSessions, StoredSignIn};
+use super::{
+    Session, SessionHolder, SessionId, SignedInUser, StoredSession, StoredSessions, StoredSignIn,
+};
 use crate::{
+    configurations::IpListUsers,
     secure::GoogleAuths,
     types::{ClientKey, Email},
 };
@@ -69,14 +72,20 @@ impl SessionsState {
     /// the way they were made by does not let the person in - or is gone. `false`: there are none.
     pub fn clean_up(&mut self, google_auths: &GoogleAuths, now: i64) -> bool {
         let before = (self.sessions.len(), self.sign_ins_len());
+        let last_issued = last_issued(&self.sessions);
 
-        self.sign_ins.retain(|google_auth, people| {
-            let Some(google_auth) = google_auths.get(google_auth) else {
+        self.sign_ins.retain(|id, people| {
+            let Some(google_auth) = google_auths.get(id) else {
                 return false;
             };
 
             people.retain(|email, sign_ins| {
-                sign_ins.retain(|_, at| now < *at + google_auth.times.same_ip_sec);
+                let issued = last_issued
+                    .get(&(id.as_str(), email.as_str()))
+                    .copied()
+                    .unwrap_or_default();
+
+                sign_ins.retain(|_, at| now < google_auth.times.let_in_until(issued, Some(*at)));
                 !sign_ins.is_empty() && google_auth.lets_in(email)
             });
 
@@ -101,6 +110,60 @@ impl SessionsState {
         });
 
         before != (self.sessions.len(), self.sign_ins_len())
+    }
+
+    /// Who is let in at `now`, and from where: from every address they have signed in from, until
+    /// their time there is out, and from the ones which are theirs by the whitelist or an ip list.
+    /// An address somebody comes from and has not signed in from is not here: it is noted nowhere.
+    /// Neither is who has no session left: they have to sign in again.
+    pub fn signed_in_users(
+        &self,
+        google_auths: &GoogleAuths,
+        ip_list_users: &IpListUsers,
+        now: i64,
+    ) -> Vec<SignedInUser> {
+        let last_issued = last_issued(&self.sessions);
+        let mut result = Vec::new();
+
+        for google_auth in google_auths.all() {
+            let id = google_auth.id.as_str();
+
+            let people = google_auth.people(ip_list_users);
+            let mut addresses_of_people = AHashSet::with_capacity(people.len());
+
+            for person in &people {
+                let user = person.user.as_str();
+                let address = ClientKey::of(person.ip);
+                addresses_of_people.insert((user, address));
+
+                result.push(SignedInUser::whose_the_address_is(
+                    id,
+                    person,
+                    self.signed_in_from(id, user, &address),
+                ));
+            }
+
+            for (email, sign_ins) in self.sign_ins.get(id).into_iter().flatten() {
+                let Some(issued) = last_issued.get(&(id, email.as_str())) else {
+                    continue;
+                };
+
+                if !google_auth.lets_in(email) {
+                    continue;
+                }
+
+                for (address, at) in sign_ins {
+                    let until = google_auth.times.let_in_until(*issued, Some(*at));
+                    let is_theirs = addresses_of_people.contains(&(email.as_str(), *address));
+
+                    if now < until && !is_theirs {
+                        result.push(SignedInUser::who_signed_in(id, email, *address, *at, until));
+                    }
+                }
+            }
+        }
+
+        result
     }
 
     fn sign_ins_len(&self) -> usize {
@@ -212,10 +275,25 @@ impl SessionsState {
     }
 }
 
+/// When the last session of each person was issued, by the way they sign in and the email.
+fn last_issued(sessions: &AHashMap<SessionId, Arc<Session>>) -> AHashMap<(&str, &str), i64> {
+    let mut result = AHashMap::new();
+
+    for session in sessions.values() {
+        let issued = result
+            .entry((session.google_auth.as_str(), session.email.as_str()))
+            .or_insert(session.issued);
+
+        *issued = session.issued.max(*issued);
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secure::StoredGoogleAuth;
+    use crate::secure::{StoredGoogleAuth, StoredWhitelistedPerson};
 
     const IVAN: &str = "ivan@example.com";
     const PETR: &str = "petr@example.com";
@@ -295,6 +373,162 @@ mod tests {
         // The time is out.
         assert!(state.clean_up(&google_auths(&[IVAN]), 3600));
         assert_eq!((state.sessions.len(), state.sign_ins_len()), (0, 0));
+    }
+
+    /// A sign-in counts there for a minute, and a session lasts for an hour at any address.
+    #[test]
+    fn an_address_is_kept_while_a_session_of_its_person_is_let_in_there() {
+        let google_auths = google_auths(&[IVAN]);
+        google_auths.add_for_tests(&StoredGoogleAuth {
+            id: "office".to_string(),
+            emails: vec![IVAN.to_string()],
+            same_ip_session_expiration: 1,
+            other_ip_session_expiration: 60,
+            ..Default::default()
+        });
+
+        let mut state = SessionsState::default();
+        state.add(id("ivan"), session("office", IVAN, 0));
+        state.note_sign_in("office", IVAN, address(1), 0);
+
+        for (now, is_there) in [(3599, true), (3600, false)] {
+            assert_eq!(
+                state
+                    .signed_in_users(&google_auths, &IpListUsers::new(), now)
+                    .len(),
+                usize::from(is_there),
+                "{now}"
+            );
+
+            state.clean_up(&google_auths, now);
+            assert_eq!(state.sign_ins_len(), usize::from(is_there), "{now}");
+        }
+    }
+
+    #[test]
+    fn who_is_let_in_is_told_with_every_address_they_signed_in_from() {
+        let google_auths = google_auths(&[IVAN, PETR]);
+
+        let mut state = SessionsState::default();
+        state.add(id("ivan"), session("office", IVAN, 0));
+        state.add(id("ivan again"), session("office", IVAN, 600));
+
+        let claude_ai = crate::google_sessions::sign_in_address("160.79.106.7".parse().unwrap());
+        let ip = |ip: &str| ClientKey::of(ip.parse().unwrap());
+
+        for (address, at) in [
+            (ip("8.8.8.8"), 0),
+            (ip("2001:db8:1:2::1"), 900),
+            (claude_ai, 1200),
+        ] {
+            state.note_sign_in("office", IVAN, address, at);
+        }
+
+        // He has signed out: there is no session.
+        state.note_sign_in("office", PETR, address(1), 0);
+
+        let users = |now: i64, google_auths: &GoogleAuths| {
+            let mut result: Vec<_> = state
+                .signed_in_users(google_auths, &IpListUsers::new(), now)
+                .into_iter()
+                .map(|user| {
+                    assert_eq!(
+                        (user.google_auth, user.user, user.ip_list),
+                        ("office".into(), IVAN.into(), None)
+                    );
+                    (user.ip, user.country, user.signed_in, user.until)
+                })
+                .collect();
+            result.sort();
+            result
+        };
+
+        let usa = Some("USA".to_string());
+        // From any address - an hour after the last session was issued.
+        let of_google = ("8.8.8.8".to_string(), usa, Some(0), Some(600 + 3600));
+        let of_network = (
+            "2001:db8:1:2::/64".to_string(),
+            None,
+            Some(900),
+            Some(900 + 3600),
+        );
+        let of_claude_ai = ("claude.ai".to_string(), None, Some(1200), Some(1200 + 3600));
+
+        assert_eq!(
+            users(1200, &google_auths),
+            [of_network.clone(), of_google, of_claude_ai.clone()]
+        );
+        assert_eq!(users(4200, &google_auths), [of_network, of_claude_ai]);
+        assert_eq!(users(4800, &google_auths), []);
+
+        // Ivan is let in no more, though nothing is cleaned up yet.
+        assert_eq!(users(1200, &self::google_auths(&[PETR])), []);
+        google_auths.remove_for_tests("office");
+        assert_eq!(users(1200, &google_auths), []);
+    }
+
+    #[test]
+    fn an_address_which_is_of_a_person_is_told_once_and_lasts() {
+        let ip_list_users = IpListUsers::new();
+        ip_list_users.add_for_tests(
+            "vpn",
+            // The first is of Ivan by the whitelist.
+            &[
+                "10.0.0.1:anna",
+                "10.0.0.3:anna",
+                "10.0.0.4:ivan@example.com",
+            ],
+        );
+
+        let google_auths = GoogleAuths::new();
+        google_auths.add_for_tests(&StoredGoogleAuth {
+            id: "office".to_string(),
+            emails: vec![IVAN.to_string(), PETR.to_string()],
+            same_ip_session_expiration: 60,
+            other_ip_session_expiration: 60,
+            whitelist: [(IVAN, "10.0.0.1"), (PETR, "10.0.0.2")]
+                .map(|(email, ip)| StoredWhitelistedPerson {
+                    email: email.to_string(),
+                    ip: ip.to_string(),
+                })
+                .to_vec(),
+            ip_white_list: Some("vpn".to_string()),
+            ..Default::default()
+        });
+
+        let mut state = SessionsState::default();
+        state.add(id("ivan"), session("office", IVAN, 0));
+        // At his own addresses, and at the one of Petr.
+        for octet in [1, 2, 4] {
+            state.note_sign_in("office", IVAN, address(octet), 0);
+        }
+
+        let mut users: Vec<_> = state
+            .signed_in_users(&google_auths, &ip_list_users, 60)
+            .into_iter()
+            .map(|user| (user.ip, user.user, user.signed_in, user.until, user.ip_list))
+            .collect();
+        users.sort();
+
+        let vpn = || Some("vpn".to_string());
+
+        assert_eq!(
+            users,
+            [
+                ("10.0.0.1", IVAN, Some(0), None, None),
+                ("10.0.0.2", IVAN, Some(0), Some(3600), None),
+                ("10.0.0.2", PETR, None, None, None),
+                ("10.0.0.3", "anna", None, None, vpn()),
+                ("10.0.0.4", IVAN, Some(0), None, vpn()),
+            ]
+            .map(|(ip, user, signed_in, until, ip_list)| (
+                ip.to_string(),
+                user.to_string(),
+                signed_in,
+                until,
+                ip_list
+            ))
+        );
     }
 
     #[test]
