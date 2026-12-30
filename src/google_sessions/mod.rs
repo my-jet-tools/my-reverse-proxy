@@ -1,7 +1,7 @@
 //! Who comes to an endpoint whose `google_auth:` is kept in the secure store, and until when.
 //!
 //! A person signs in with Google in the browser. From then on the browser is known by a cookie,
-//! and an MCP client - Claude Code, claude.ai - by an access token the proxy issues to it at
+//! and an MCP client - whichever it is - by an access token the proxy issues to it at
 //! `/claude/auth`. Each of the two is a [`Session`], kept in an encrypted file next to the secure
 //! store. Whose a request is - by the session it comes with and the address it comes from - is
 //! told by [`who_is`]: one rule for the MCP servers and the web applications, on both pipelines.

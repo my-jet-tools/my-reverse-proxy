@@ -59,14 +59,13 @@ pub(super) fn claude_auth(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
             let code = context.sessions.codes.issue(CodeGrant {
                 google_auth: context.google_auth.id.clone(),
                 email: browser.session.email.clone(),
-                client: access.client,
-                redirect_uri: access.answer.redirect_uri.to_string(),
+                client: access.client.clone(),
                 code_challenge: access.code_challenge.to_string(),
                 resource: access.opens.clone(),
                 signed_in: browser.signed_in,
             });
 
-            context.log(format!("{email} lets {} in", access.client.name));
+            context.log(format!("{email} lets {} in", access.client.name()));
 
             access.answer.with_code(&code)
         }
@@ -79,10 +78,9 @@ pub(super) fn claude_auth(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
             fields.push((PAGE_FIELD, &page_token));
 
             pages::consent(&pages::Consent {
-                client: access.client,
+                client: &access.client,
                 email,
                 resource: access.resource,
-                redirect_uri: access.answer.redirect_uri,
                 return_to: &this_request,
                 action: CLAUDE_AUTH_PATHS.authorize,
                 fields: &fields,
@@ -93,7 +91,7 @@ pub(super) fn claude_auth(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
 
 /// What an MCP client asks for, with everything in it checked.
 struct AccessRequest<'s> {
-    client: &'static McpClient,
+    client: McpClient,
     answer: ClientAnswer<'s>,
     code_challenge: &'s str,
     /// As the client wrote it.
@@ -111,20 +109,10 @@ impl<'s> AccessRequest<'s> {
     ) -> Result<Self, OAuthHttpResponse> {
         let base_url = context.request.base_url.as_str();
 
-        let Some(client) = McpClient::find(get(parameters, "client_id")) else {
-            return Err(pages::not_a_client(
-                "The client which has sent you here is not one of those which are let in: its client_id is not known.",
-            ));
-        };
-
         let redirect_uri = get(parameters, "redirect_uri");
 
-        if !client.is_its_address(redirect_uri) {
-            return Err(pages::not_a_client(&format!(
-                "The answer was to go to an address which is not one of {}: its redirect_uri is not known.",
-                client.name
-            )));
-        }
+        let client = McpClient::read(get(parameters, "client_id"), redirect_uri)
+            .map_err(|reason| pages::not_a_client(&reason))?;
 
         let answer = ClientAnswer {
             redirect_uri,
@@ -159,7 +147,7 @@ impl<'s> AccessRequest<'s> {
     fn parameters(&self) -> Vec<(&'static str, &str)> {
         let mut result = vec![
             ("response_type", "code"),
-            ("client_id", self.client.client_id),
+            ("client_id", self.client.client_id()),
             ("redirect_uri", self.answer.redirect_uri),
             ("code_challenge", self.code_challenge),
             ("code_challenge_method", "S256"),

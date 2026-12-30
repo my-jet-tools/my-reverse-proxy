@@ -342,7 +342,7 @@ impl HttpEndpointInfo {
 
         let is_here = match own_path {
             OwnPath::SignIn | OwnPath::SignOut => true,
-            OwnPath::Mcp(_) => self
+            OwnPath::McpRegistration | OwnPath::Mcp(_) => self
                 .locations
                 .iter()
                 .any(|location| location.proxy_pass_to.is_mcp()),
@@ -652,11 +652,12 @@ mod drop_tests {
     #[tokio::test]
     async fn the_paths_of_the_sign_in_are_not_dropped() {
         const OF_BROWSERS: [&str; 2] = ["/authorized?code=1&state=2", "/logout"];
-        const OF_MCP_CLIENTS: [&str; 4] = [
+        const OF_MCP_CLIENTS: [&str; 5] = [
             "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-protected-resource/api",
             "/claude/auth?client_id=x",
             "/claude/auth/token",
+            "/claude/auth/register",
         ];
 
         let of_settings = EndpointGoogleAuth::OfSettings("office".to_string());

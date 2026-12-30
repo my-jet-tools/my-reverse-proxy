@@ -21,9 +21,8 @@ pub struct CodeGrant {
     /// The id of the way the person signed in by.
     pub google_auth: String,
     pub email: Email,
-    pub client: &'static McpClient,
-    /// Where the code was sent to.
-    pub redirect_uri: String,
+    /// And with it, where the code was sent to.
+    pub client: McpClient,
     pub code_challenge: String,
     /// What the token opens.
     pub resource: String,
@@ -70,7 +69,7 @@ pub(super) async fn claude_token(context: &OwnPathContext<'_>) -> OAuthHttpRespo
                 google_auth: &grant.google_auth,
                 email: &grant.email,
                 holder: SessionHolder::McpClient {
-                    client_id: grant.client.client_id.to_string(),
+                    client_id: grant.client.client_id().to_string(),
                     resource: grant.resource,
                 },
                 signed_in: grant.signed_in,
@@ -83,7 +82,7 @@ pub(super) async fn claude_token(context: &OwnPathContext<'_>) -> OAuthHttpRespo
 
     context.log(format!(
         "{} has a token of {}",
-        grant.client.name,
+        grant.client.name(),
         grant.email.as_str()
     ));
 
@@ -118,12 +117,10 @@ fn redeem(
         });
     }
 
-    let client = get("client_id")
-        .and_then(McpClient::find)
-        .ok_or(OAuthRefusal {
-            error: ERROR_INVALID_CLIENT,
-            description: "client_id is not one which is let in here",
-        })?;
+    let client_id = get("client_id").ok_or(OAuthRefusal {
+        error: ERROR_INVALID_CLIENT,
+        description: "client_id is required",
+    })?;
 
     let resource = get("resource");
 
@@ -148,8 +145,8 @@ fn redeem(
 
     let base_url = context.request.base_url.as_str();
 
-    let is_of_this_request = grant.client == client
-        && get("redirect_uri").is_none_or(|redirect_uri| redirect_uri == grant.redirect_uri)
+    let is_of_this_request = grant.client.client_id() == client_id
+        && get("redirect_uri").is_none_or(|redirect_uri| redirect_uri == grant.client.redirect_uri())
         && verify_s256(code_verifier, &grant.code_challenge)
         && grant.google_auth == context.google_auth.id
         // Issued on this endpoint, and for the resource which is named now, if one is.

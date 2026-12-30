@@ -2,15 +2,19 @@
 
 The proxy tells itself who comes to the services behind it, and tells the services
 with `X-Forwarded-User`. A person signs in with Google in the browser; from then on
-their browser and their Claude - Claude Code, claude.ai - are let in for as long as
-the settings say. The services do no authentication.
+their browser and their MCP clients - Claude Code, Codex, Grok Build, claude.ai,
+whichever it is - are let in for as long as the settings say. Google only says who the
+person is; who is let in is said by the lists of the proxy. The services do no
+authentication.
 
-`.mcp.json` holds the address of the MCP server alone, with no client id and no
-secret:
+A client is given the address of the MCP server alone, with no client id and no secret.
+In `.mcp.json` of Claude Code:
 
 ```json
 {"mcpServers": {"jetdev": {"type": "http", "url": "https://mcp.example.com/jetdev"}}}
 ```
+
+In Codex: `codex mcp add jetdev --url https://mcp.example.com/jetdev`.
 
 ## Setting it up
 
@@ -114,6 +118,9 @@ set.
 - claude.ai connects from the servers of Anthropic, whoever its user is. For its
   sessions all of those (`160.79.104.0/21`, `153.61.208.0/20`) are one address, and
   `whitelist` refuses them: every user of claude.ai would be let in as one person.
+- The other clients which run on a server - ChatGPT, grok.com - come from the addresses
+  of their makers too, and those are not known here: from another one than the client has
+  come for its token from, it is let in for `other_ip_session_expiration`.
 
 Taken out of `emails` or `domains`, a person is signed out everywhere at once, and so
 is everybody when the way to sign in is removed. `/logout` signs out one browser.
@@ -185,13 +192,15 @@ some of the people of its `google_auth` alone: write the emails there in lowerca
 
 ## How an MCP client signs in
 
-It is OAuth 2.1 with PKCE, as the MCP authorization specification has it.
+It is OAuth 2.1 with PKCE, as the MCP authorization specification has it, and any client
+which follows that signs in: the proxy does not have to know it.
 
 1. A request with no token gets `401` and
    `WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource/<path>", scope="mcp"`.
 2. The two documents - of the protected resource, and
-   `/.well-known/oauth-authorization-server` - name `/claude/auth` and
-   `/claude/auth/token`.
+   `/.well-known/oauth-authorization-server` - name `/claude/auth`, `/claude/auth/token`
+   and `/claude/auth/register`. A client which has no document about itself comes to the
+   last one first: see below.
 3. The client opens the browser at `/claude/auth`. Who has signed in at this address
    sees at once which client asks, for which MCP server, and as whom it would act - with
    "Authorize", "Cancel" and "Use another account". Anybody else goes to Google first,
@@ -201,22 +210,39 @@ It is OAuth 2.1 with PKCE, as the MCP authorization specification has it.
 4. The button sends the browser back to the client with a code, `state` as it came and
    `iss`. The client comes with the code to `/claude/auth/token` for its access token.
 5. From then on it sends `Authorization: Bearer <token>`. When the token is good no
-   more, the `401` has `error="invalid_token"`, and Claude offers to sign in.
+   more, the `401` has `error="invalid_token"`, and the client signs its person in again.
 
-**The clients are written in the code** (`src/oauth/mcp_client.rs`), with the addresses
-each is answered at; the documents their `client_id` names are never downloaded:
+**Which client it is does not matter, where the code goes does.** Whoever gets the code
+gets in as the person, so the browser is sent back to one of these, and nowhere else
+(`src/oauth/return_address.rs`):
 
-| Client | `client_id` | Answered at |
-| --- | --- | --- |
-| Claude Code | `https://claude.ai/oauth/claude-code-client-metadata` | `http://localhost:<port>/callback`, `http://127.0.0.1:<port>/callback` |
-| claude.ai | `https://claude.ai/oauth/mcp-oauth-client-metadata` | `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback` |
+| Answered at | Which clients |
+| --- | --- |
+| `http://localhost[:<port>]/<path>`, the same with `127.0.0.1` and `[::1]`, without a query | every program on the computer of the browser: Claude Code, Codex, Grok Build, VS Code, ... |
+| `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback` | Claude: the site, the desktop and the mobile applications |
+| `https://chatgpt.com/connector_platform_oauth_redirect` | ChatGPT |
+| `https://grok.com/connectors-oauth-exchange-code/` | Grok |
+| `https://www.cursor.com/agents/mcp/oauth/callback` | the web agents of Grok Build, which were of Cursor |
 
-A request with another `client_id` or `redirect_uri` gets a page which says so, and the
-browser is sent nowhere. The clients have no secret: what protects the exchange is PKCE
-(`S256` alone) and the code, which is good once, for five minutes, and for the client,
-the address and the MCP server it was given for.
+With another address the person gets a page which names it, and the browser is sent
+nowhere. Another site is one more line in that file.
 
-A token opens the MCP server it was asked for and no other one of the endpoint: Claude
+A client says who it is in one of three ways, and none of them is checked - the page calls
+a program it knows by its name, and says "It calls itself ..." of any other:
+
+- `client_id` is the address of a document the client publishes about itself (a Client ID
+  Metadata Document): Claude Code, Codex, claude.ai, ChatGPT, VS Code. The document is
+  never downloaded.
+- The client registers itself (RFC 7591) with a `POST` of its `client_name` and
+  `redirect_uris` to `/claude/auth/register`: Grok Build, and most of the others. Its
+  `client_id` is its name, `Grok`; nothing is kept, and it opens nothing by itself.
+- A `client_id` typed into the settings of the client: any one, there is no secret.
+
+The clients have no secret: what protects the exchange is PKCE (`S256` alone) and the
+code, which is good once, for five minutes, and for the client, the address and the MCP
+server it was given for.
+
+A token opens the MCP server it was asked for and no other one of the endpoint: a client
 asks for one of each, and each has its own "Authorize".
 
 `expires_in` of a token is ten years, whatever the settings say. Claude Code stops
@@ -228,10 +254,10 @@ with the token it has after one sign-in.
 
 `/authorized` (Google sends the browser back here) and `/logout`; and, when the endpoint
 has a location of the type `mcp` or `mcp-h2`, `/claude/auth`, `/claude/auth/token`,
-`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` and
-`/.well-known/oauth-protected-resource/<path>`. They are of no location: a `drop`
-location of `/` does not take them. The lists of the endpoint, its client certificates
-and its `rate_limit` hold for them.
+`/claude/auth/register`, `/.well-known/oauth-authorization-server`,
+`/.well-known/openid-configuration` and `/.well-known/oauth-protected-resource/<path>`.
+They are of no location: a `drop` location of `/` does not take them. The lists of the
+endpoint, its client certificates and its `rate_limit` hold for them.
 
 ## What is kept, and where
 
@@ -254,6 +280,11 @@ sign-in of its person brings it back. A browser has the cookie `__Host-mrp-sessi
 - `google_auth` works on `https` and `https2` endpoints; the MCP servers are locations of
   the type `mcp` or `mcp-h2`. A location of another type is a web application: it is
   asked for with a cookie, and answers a client with a page.
+- A client which is itself a page in a browser does not sign in: the documents and the
+  answers of `/claude/auth/...` have no CORS headers, so the page can not read them. A
+  program and a server need none. One which sends an `Origin` all the same is refused as
+  any other request of another site is, with a `403`, until `allowed_origins` of the
+  endpoint names that origin.
 - `domains` goes by the email of the account, which Google has verified when the account
   was made. Whoever made one with an address of the company and has left it since is still
   of its domain: where that matters, name the people in `emails`.
@@ -263,7 +294,9 @@ sign-in of its person brings it back. A browser has the cookie `__Host-mrp-sessi
 - `src/google_sessions/` - who is let in, the sign-in and its pages, `/claude/auth`, the
   sessions and their file. `visitor.rs` is the table above.
 - `src/oauth/` - the protocol, shared with the `oauth:` block
-  ([mcp-oauth.md](mcp-oauth.md)): the documents, the `401`, PKCE, the codes.
+  ([mcp-oauth.md](mcp-oauth.md)): the documents, the `401`, PKCE, the codes;
+  `return_address.rs` - where a code may go, `mcp_client.rs` and `register_client.rs` -
+  who a client says it is.
 - `src/google_auth/` - what is asked of Google, shared with `g_auth:`.
 - `src/secure/google_auths.rs` - what is set over the API, checked; `sealed_file.rs` -
   the encryption of the store and of the sessions.

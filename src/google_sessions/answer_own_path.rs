@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use super::{
     claude_auth, claude_token, google_sign_in, pages, shown_session, Credential, GoogleSessions,
-    OwnPath, OwnRequest, Session, CLAUDE_AUTH_PATHS,
+    OwnPath, OwnRequest, Session, CLAUDE_AUTH_PATHS, CLAUDE_AUTH_REGISTRATION_PATH,
 };
 use crate::{
     configurations::HttpEndpointInfo,
     oauth::{
         build_protected_resource_metadata, build_public_clients_metadata, build_resource_url,
         method_not_allowed, normalize_resource_path, now_unix_seconds, oauth_error_response,
-        path_on_endpoint, OAuthHttpResponse, OAuthMethod, OAuthRoute, ERROR_INVALID_REQUEST,
-        ERROR_TEMPORARILY_UNAVAILABLE, MCP_SCOPE,
+        path_on_endpoint, register_client, OAuthHttpResponse, OAuthMethod, OAuthRoute,
+        ERROR_INVALID_REQUEST, ERROR_TEMPORARILY_UNAVAILABLE, MCP_SCOPE,
     },
     secure::GoogleAuth,
 };
@@ -29,7 +29,7 @@ pub async fn answer_own_path(
             OwnPath::SignIn | OwnPath::SignOut | OwnPath::Mcp(OAuthRoute::Authorize) => {
                 pages::not_available()
             }
-            OwnPath::Mcp(_) => not_available_to_a_client(),
+            OwnPath::McpRegistration | OwnPath::Mcp(_) => not_available_to_a_client(),
         };
     };
 
@@ -48,6 +48,7 @@ pub(super) async fn answer(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
     let route = match &context.request.path {
         OwnPath::SignIn => return google_sign_in::sign_in(context).await,
         OwnPath::SignOut => return google_sign_in::sign_out(context).await,
+        OwnPath::McpRegistration => return registration(context),
         OwnPath::Mcp(route) => route,
     };
 
@@ -59,9 +60,13 @@ pub(super) async fn answer(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
         {
             method_not_allowed("GET")
         }
-        OAuthRoute::AuthorizationServerMetadata => OAuthHttpResponse::metadata(
-            build_public_clients_metadata(&context.request.base_url, &CLAUDE_AUTH_PATHS),
-        ),
+        OAuthRoute::AuthorizationServerMetadata => {
+            OAuthHttpResponse::metadata(build_public_clients_metadata(
+                &context.request.base_url,
+                &CLAUDE_AUTH_PATHS,
+                CLAUDE_AUTH_REGISTRATION_PATH,
+            ))
+        }
         OAuthRoute::ProtectedResourceMetadata { resource_path } => {
             // Of what is an MCP server alone: a mistyped address is told at once.
             if context
@@ -83,6 +88,22 @@ pub(super) async fn answer(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
             ))
         }
     }
+}
+
+/// `/claude/auth/register`: an MCP client which has no document about itself asks who to come as.
+fn registration(context: &OwnPathContext<'_>) -> OAuthHttpResponse {
+    if context.request.method != OAuthMethod::Post {
+        return method_not_allowed("POST");
+    }
+
+    register_client(&context.request.body).unwrap_or_else(|refusal| {
+        context.log(format!(
+            "An MCP client was not registered: {}",
+            refusal.description
+        ));
+
+        oauth_error_response(400, refusal.error, refusal.description)
+    })
 }
 
 /// To an MCP client: the proxy does not know yet how people sign in here. Not a `401`: the client

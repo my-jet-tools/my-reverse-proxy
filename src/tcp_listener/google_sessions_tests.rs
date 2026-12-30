@@ -156,6 +156,69 @@ impl Site {
 
         (back.cookie(), location)
     }
+
+    /// Ivan lets the client `client_id` in for `/jetdev`, on the page which has `asks` on it.
+    /// Returns the access token the client gets.
+    async fn lets_in(
+        &self,
+        client: &mut Connection,
+        browser: &mut Connection,
+        client_id: &str,
+        asks: &str,
+    ) -> String {
+        let base_url = self.base_url();
+
+        let request = format!(
+            "/claude/auth?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state=st%26te&resource={}&scope=mcp",
+            percent_encode(client_id),
+            percent_encode(CALLBACK),
+            challenge(),
+            percent_encode(&format!("{base_url}/jetdev")),
+        );
+
+        let (cookie, back) = self.sign_in(browser, &request).await;
+        assert!(back.starts_with("/claude/auth?"), "{back}");
+
+        let page = browser.get(&back, &[("cookie", &cookie)]).await;
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains(asks), "{}", page.body);
+        assert_eq!(page.header("x-frame-options"), Some("DENY"));
+
+        // As a browser sends it: with the site the page is of.
+        let answer = browser
+            .post(
+                "/claude/auth",
+                &[
+                    ("cookie", &cookie),
+                    ("origin", &base_url),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+                &form_of(&page.body),
+            )
+            .await;
+        assert_eq!(answer.status, 302, "{}", answer.body);
+
+        let url = answer.header("location").unwrap();
+        assert!(url.starts_with(&format!("{CALLBACK}?code=")), "{url}");
+        assert_eq!(parameter_of(url, "state"), "st&te");
+        assert_eq!(parameter_of(url, "iss"), base_url);
+
+        let answer = client
+            .post(
+                "/claude/auth/token",
+                &[("content-type", "application/x-www-form-urlencoded")],
+                &format!(
+                    "grant_type=authorization_code&code={}&client_id={}&code_verifier={VERIFIER}",
+                    parameter_of(url, "code"),
+                    percent_encode(client_id),
+                ),
+            )
+            .await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.header("cache-control"), Some("no-store"));
+
+        answer.json()["access_token"].as_str().unwrap().to_string()
+    }
 }
 
 impl Drop for Site {
@@ -341,59 +404,19 @@ async fn claude_code_signs_its_person_in_and_the_mcp_server_is_told_who_it_is() 
             answer.json()["token_endpoint"],
             format!("{base_url}/claude/auth/token")
         );
-
-        let request = format!(
-            "/claude/auth?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state=st%26te&resource={}&scope=mcp",
-            percent_encode(CLAUDE_CODE),
-            percent_encode(CALLBACK),
-            challenge(),
-            percent_encode(&format!("{base_url}/jetdev")),
+        assert_eq!(
+            answer.json()["registration_endpoint"],
+            format!("{base_url}/claude/auth/register")
         );
 
-        let (cookie, back) = site.sign_in(&mut browser, &request).await;
-        assert!(back.starts_with("/claude/auth?"), "{back}");
-
-        let page = browser.get(&back, &[("cookie", &cookie)]).await;
-        assert_eq!(page.status, 200);
-        assert!(page
-            .body
-            .contains("Claude Code on this computer asks for access"));
-        assert_eq!(page.header("x-frame-options"), Some("DENY"));
-
-        // As a browser sends it: with the site the page is of.
-        let answer = browser
-            .post(
-                "/claude/auth",
-                &[
-                    ("cookie", &cookie),
-                    ("origin", &base_url),
-                    ("content-type", "application/x-www-form-urlencoded"),
-                ],
-                &form_of(&page.body),
+        let token = site
+            .lets_in(
+                &mut client,
+                &mut browser,
+                CLAUDE_CODE,
+                "Claude Code on this computer asks for access",
             )
             .await;
-        assert_eq!(answer.status, 302, "{}", answer.body);
-
-        let url = answer.header("location").unwrap();
-        assert!(url.starts_with(&format!("{CALLBACK}?code=")), "{url}");
-        assert_eq!(parameter_of(url, "state"), "st&te");
-        assert_eq!(parameter_of(url, "iss"), base_url);
-
-        let answer = client
-            .post(
-                "/claude/auth/token",
-                &[("content-type", "application/x-www-form-urlencoded")],
-                &format!(
-                    "grant_type=authorization_code&code={}&client_id={}&code_verifier={VERIFIER}",
-                    parameter_of(url, "code"),
-                    percent_encode(CLAUDE_CODE),
-                ),
-            )
-            .await;
-        assert_eq!(answer.status, 200, "{}", answer.body);
-        assert_eq!(answer.header("cache-control"), Some("no-store"));
-
-        let token = answer.json()["access_token"].as_str().unwrap().to_string();
         let bearer = format!("Bearer {token}");
 
         // What the client says of itself is not taken.
@@ -437,6 +460,67 @@ async fn claude_code_signs_its_person_in_and_the_mcp_server_is_told_who_it_is() 
         }
 
         assert_eq!(site.upstream.requests().len(), 1);
+    }
+}
+
+/// The proxy does not have to know a client: it says who it is, and its person signs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_which_registers_itself_signs_its_person_in() {
+    for (endpoint_type, alpn) in ENDPOINTS {
+        let site = Site::start(endpoint_type, alpn).await;
+        site.set_google_auth(&[]);
+
+        let mut client = site.connect().await;
+        let mut browser = site.connect().await;
+
+        let json = [("content-type", "application/json")];
+        let register = "/claude/auth/register";
+
+        let refused = client
+            .post(
+                register,
+                &json,
+                r#"{"redirect_uris":["https://evil.example.com/callback"]}"#,
+            )
+            .await;
+        assert_eq!(refused.status, 400, "{endpoint_type}");
+        assert_eq!(refused.json()["error"], "invalid_redirect_uri");
+
+        // On the same connection.
+        let answer = client
+            .post(
+                register,
+                &json,
+                &format!(r#"{{"client_name":"Grok","redirect_uris":["{CALLBACK}"]}}"#),
+            )
+            .await;
+        assert_eq!(answer.status, 201, "{endpoint_type}: {}", answer.body);
+        assert_eq!(answer.header("content-type"), Some("application/json"));
+
+        let registered = answer.json();
+        let client_id = registered["client_id"].as_str().unwrap();
+
+        let token = site
+            .lets_in(
+                &mut client,
+                &mut browser,
+                client_id,
+                "It calls itself <b>Grok</b>.",
+            )
+            .await;
+
+        let answer = client
+            .ask_mcp("/jetdev", &[("authorization", &format!("Bearer {token}"))])
+            .await;
+        assert_eq!(answer.status, 200, "{endpoint_type}: {}", answer.body);
+
+        let requests = site.upstream.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(
+            told_to_upstream(&requests[0]),
+            ["x-forwarded-user: ivan@example.com"],
+            "{endpoint_type}"
+        );
     }
 }
 
@@ -543,6 +627,7 @@ async fn until_it_is_set_nobody_is_let_in_and_nobody_is_told_to_sign_in() {
             "/logout",
             "/claude/auth",
             "/claude/auth/token",
+            "/claude/auth/register",
             "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-protected-resource/jetdev",
         ] {

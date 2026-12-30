@@ -11,9 +11,12 @@ const IVAN: &str = "ivan@example.com";
 
 const CLAUDE_CODE: &str = "https://claude.ai/oauth/claude-code-client-metadata";
 const CLAUDE: &str = "https://claude.ai/oauth/mcp-oauth-client-metadata";
+const CODEX: &str = "https://chatgpt.com/oauth/codex/client.json";
+const CHAT_GPT: &str = "https://chatgpt.com/oauth/client.json";
 
 const TO_CLAUDE_CODE: &str = "http://localhost:3118/callback";
 const TO_CLAUDE: &str = "https://claude.ai/api/mcp/auth_callback";
+const TO_CHAT_GPT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 
 const JETDEV: &str = "https://mcp.example.com/jetdev";
 
@@ -124,6 +127,7 @@ async fn the_documents_tell_the_client_where_to_sign_in() {
             "issuer": "https://mcp.example.com",
             "authorization_endpoint": "https://mcp.example.com/claude/auth",
             "token_endpoint": "https://mcp.example.com/claude/auth/token",
+            "registration_endpoint": "https://mcp.example.com/claude/auth/register",
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code"],
@@ -398,6 +402,7 @@ async fn a_sign_out_ends_the_session_and_takes_the_cookie_away() {
     assert!(site.sessions.find(token).is_none());
 }
 
+/// Whichever client it is: what counts is who the person is.
 #[tokio::test]
 async fn a_client_is_let_in_by_its_person() {
     for (client_id, redirect_uri, title) in [
@@ -407,6 +412,23 @@ async fn a_client_is_let_in_by_its_person() {
             "Claude Code on this computer asks for access",
         ),
         (CLAUDE, TO_CLAUDE, "Claude asks for access"),
+        (
+            CODEX,
+            "http://127.0.0.1:1455/callback",
+            "Codex on this computer asks for access",
+        ),
+        (CHAT_GPT, TO_CHAT_GPT, "ChatGPT asks for access"),
+        // One nobody here has heard of, with a document and with an id typed into its settings.
+        (
+            "https://example.com/client.json",
+            "http://[::1]:8080/oauth/callback",
+            "A program on this computer asks for access",
+        ),
+        (
+            "my agent & co",
+            "http://127.0.0.1:33418/",
+            "It calls itself <b>my agent &amp; co</b>.",
+        ),
     ] {
         let site = TestSite::new().await;
         let of_client = [("client_id", client_id), ("redirect_uri", redirect_uri)];
@@ -488,22 +510,101 @@ async fn a_client_is_let_in_by_its_person() {
     }
 }
 
-/// The address of the client is where its person's code goes: a stranger's one is never followed.
+/// A client with no document about itself asks who to come as, and is let in like any other.
+#[tokio::test]
+async fn a_client_which_has_registered_itself_is_let_in_by_its_person() {
+    const TO_GROK: &str = "http://127.0.0.1:52311/callback";
+
+    let site = TestSite::new().await;
+
+    let register = async |body: &str| site.send(Sent::post("/claude/auth/register", body)).await;
+
+    let answer = register(&format!(
+        r#"{{"client_name": "Grok", "redirect_uris": ["{TO_GROK}"], "grant_types": ["authorization_code", "refresh_token"], "token_endpoint_auth_method": "none"}}"#
+    ))
+    .await;
+    assert_eq!(answer.status_code, 201, "{}", text_of(&answer));
+    assert_eq!(header_of(&answer, "cache-control"), Some("no-store"));
+
+    let registered = json_of(&answer);
+    assert_eq!(registered["redirect_uris"], serde_json::json!([TO_GROK]));
+    assert_eq!(registered.get("client_secret"), None);
+
+    let client_id = registered["client_id"].as_str().unwrap();
+    let of_client = [("client_id", client_id), ("redirect_uri", TO_GROK)];
+    let request = asks_for_access(&of_client);
+
+    // To be registered is not to be let in: the person signs in and is asked.
+    let to_google = site.send(Sent::get(&request)).await;
+    assert!(location_of(&to_google).starts_with(&site.google.authorize_url()));
+
+    let browser = site.sign_in(Sent::get(&request), IVAN).await;
+    let page = site
+        .send(Sent {
+            cookies: &browser.cookies,
+            ..Sent::get(&request)
+        })
+        .await;
+    assert!(
+        text_of(&page).contains("It calls itself <b>Grok</b>."),
+        "{}",
+        text_of(&page)
+    );
+
+    let answer = press(&site, &request, &browser.cookies, "allow").await;
+    let code = parameter_of(location_of(&answer), "code");
+    let answer = site
+        .send(Sent::post(
+            "/claude/auth/token",
+            &asks_for_token(&code, &of_client),
+        ))
+        .await;
+    assert_eq!(answer.status_code, 200, "{}", text_of(&answer));
+
+    let token = json_of(&answer);
+    let session = site
+        .sessions
+        .find(token["access_token"].as_str().unwrap())
+        .unwrap();
+    assert!(session.is_of("office", IVAN));
+
+    // It is told at once when nobody would answer it.
+    for (body, error) in [
+        (
+            r#"{"client_name": "Grok", "redirect_uris": ["https://evil.example.com/callback"]}"#,
+            "invalid_redirect_uri",
+        ),
+        ("client_name=Grok", "invalid_client_metadata"),
+    ] {
+        let answer = register(body).await;
+        assert_eq!(answer.status_code, 400, "{body}");
+        assert_eq!(json_of(&answer)["error"], error, "{body}");
+    }
+
+    let answer = site.send(Sent::get("/claude/auth/register")).await;
+    assert_eq!(answer.status_code, 405);
+    assert_eq!(header_of(&answer, "allow"), Some("POST"));
+}
+
+/// The address a client is answered at is where its person's code goes: a stranger's one is never
+/// followed.
 #[tokio::test]
 async fn a_stranger_gets_a_page_and_the_browser_is_sent_nowhere() {
     let site = TestSite::new().await;
     let browser = site.sign_in(Sent::get("/authorized"), IVAN).await;
 
     for changes in [
-        &[("client_id", "https://evil.example.com/client")][..],
-        &[("client_id", "")],
+        &[("client_id", "")][..],
+        &[("client_id", "a\r\nb")],
         &[("redirect_uri", "https://evil.example.com/callback")],
         &[("redirect_uri", "http://localhost.evil.example.com/callback")],
         &[("redirect_uri", "http://localhost:3118/callback?next=1")],
         &[("redirect_uri", "")],
-        // Of the other client.
-        &[("redirect_uri", TO_CLAUDE)],
-        &[("client_id", CLAUDE)],
+        // Whatever it says it is.
+        &[
+            ("client_id", CLAUDE),
+            ("redirect_uri", "https://claude.ai.evil.example.com/"),
+        ],
     ] {
         for cookies in ["", browser.cookies.as_str()] {
             let answer = site
@@ -785,11 +886,6 @@ async fn a_token_is_given_for_the_right_code_alone() {
         ),
         (("client_id", ""), 401, "invalid_client"),
         (
-            ("client_id", "https://evil.example.com/"),
-            401,
-            "invalid_client",
-        ),
-        (
             ("resource", "https://evil.example.com/"),
             400,
             "invalid_target",
@@ -822,6 +918,7 @@ async fn a_token_is_given_for_the_right_code_alone() {
     // What does not fit the code spends it.
     for changes in [
         ("client_id", CLAUDE),
+        ("client_id", "https://evil.example.com/"),
         (
             "code_verifier",
             "another-verifier-another-verifier-another-ver",

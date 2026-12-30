@@ -115,12 +115,10 @@ pub(super) fn not_a_client(reason: &str) -> OAuthHttpResponse {
 
 /// What the person is asked: whether to let `client` in as them.
 pub(super) struct Consent<'s> {
-    pub client: &'static McpClient,
+    pub client: &'s McpClient,
     pub email: &'s str,
     /// The MCP server the client named, if it did.
     pub resource: Option<&'s str>,
-    /// Where the answer goes.
-    pub redirect_uri: &'s str,
     /// This page once more, for a sign-in with another account.
     pub return_to: &'s str,
     /// Where the answer of the person goes, and what it says besides.
@@ -134,12 +132,20 @@ pub(super) const ANSWER_ALLOW: &str = "allow";
 pub(super) const ANSWER_CANCEL: &str = "cancel";
 
 pub(super) fn consent(consent: &Consent) -> OAuthHttpResponse {
-    let name = html_escape(consent.client.name);
+    let client = consent.client;
 
-    let title = if consent.client.is_on_this_computer {
-        format!("{name} on this computer asks for access")
-    } else {
-        format!("{name} asks for access")
+    let title = match client.known_name() {
+        Some(name) if client.is_on_this_computer() => {
+            format!("{name} on this computer asks for access")
+        }
+        Some(name) => format!("{name} asks for access"),
+        None => "A program on this computer asks for access".to_string(),
+    };
+
+    // Its own word for it does not get into the title: anybody can write a link with any name.
+    let calls_itself = match client.known_name() {
+        Some(_) => String::new(),
+        None => format!("It calls itself <b>{}</b>. ", html_escape(client.name())),
     };
 
     let resource = match consent.resource {
@@ -147,7 +153,7 @@ pub(super) fn consent(consent: &Consent) -> OAuthHttpResponse {
         None => String::new(),
     };
 
-    let goes_to = if consent.client.is_on_this_computer {
+    let goes_to = if client.is_on_this_computer() {
         "a program on this computer"
     } else {
         "the site of this client"
@@ -165,17 +171,16 @@ pub(super) fn consent(consent: &Consent) -> OAuthHttpResponse {
         .collect();
 
     let content = format!(
-        r#"{resource}<p>It will act as <b>{email}</b>. <a href="{another_account}">Use another account</a></p>
+        r#"{resource}<p>{calls_itself}It will act as <b>{email}</b>. <a href="{another_account}">Use another account</a></p>
 <p>Allow it only if you have just started signing in there yourself. Your answer goes to <b>{address}</b>, {goes_to}.</p>
 <form method="post" action="{action}">{fields}<button class="button" name="{ANSWER_FIELD}" value="{ANSWER_ALLOW}">Authorize</button><button class="button second" name="{ANSWER_FIELD}" value="{ANSWER_CANCEL}">Cancel</button></form>"#,
         email = html_escape(consent.email),
         another_account = html_escape(&sign_in_link(consent.return_to, true)),
-        address = html_escape(origin_of(consent.redirect_uri)),
+        address = html_escape(origin_of(client.redirect_uri())),
         action = html_escape(consent.action),
     );
 
-    // The name is escaped already.
-    page_of_html_title(200, &title, &content)
+    page(200, &title, &content)
 }
 
 /// `https://claude.ai` of `https://claude.ai/api/mcp/auth_callback`.
@@ -197,10 +202,8 @@ fn link(url: &str, text: &str) -> String {
 
 /// `content`: html.
 fn page(status: u16, title: &str, content: &str) -> OAuthHttpResponse {
-    page_of_html_title(status, &html_escape(title), content)
-}
+    let title = html_escape(title);
 
-fn page_of_html_title(status: u16, title: &str, content: &str) -> OAuthHttpResponse {
     OAuthHttpResponse::html(
         status,
         format!(
@@ -230,6 +233,10 @@ mod tests {
             .iter()
             .find(|header| header.name == name)
             .map(|header| header.value.as_str())
+    }
+
+    fn client(client_id: &str, redirect_uri: &str) -> McpClient {
+        McpClient::read(client_id, redirect_uri).unwrap()
     }
 
     #[test]
@@ -271,10 +278,9 @@ mod tests {
             sign_in_failed(evil, evil),
             not_a_client(evil),
             consent(&Consent {
-                client: &crate::oauth::MCP_CLIENTS[0],
+                client: &client(evil, r#"http://localhost/"><script>alert(1)</script>"#),
                 email: evil,
                 resource: Some(evil),
-                redirect_uri: evil,
                 return_to: evil,
                 action: "/claude/auth",
                 fields: &[("state", evil)],
@@ -287,33 +293,42 @@ mod tests {
 
     #[test]
     fn the_person_is_told_who_asks_and_where_the_answer_goes() {
-        let [claude_code, claude] = crate::oauth::MCP_CLIENTS else {
-            panic!("there are two of them");
-        };
-
-        for (client, redirect_uri, expected) in [
+        for (client, expected) in [
             (
-                claude_code,
-                "http://localhost:3118/callback",
+                client(
+                    "https://claude.ai/oauth/claude-code-client-metadata",
+                    "http://localhost:3118/callback",
+                ),
                 [
-                    "Claude Code on this computer asks for access",
+                    "<h1>Claude Code on this computer asks for access</h1>",
+                    "<p>It will act as",
                     "<b>http://localhost:3118</b>, a program on this computer",
                 ],
             ),
             (
-                claude,
-                "https://claude.ai/api/mcp/auth_callback",
+                client("Grok", "http://127.0.0.1:8080/callback"),
+                [
+                    "<h1>A program on this computer asks for access</h1>",
+                    "<p>It calls itself <b>Grok</b>. It will act as",
+                    "<b>http://127.0.0.1:8080</b>, a program on this computer",
+                ],
+            ),
+            (
+                client(
+                    "https://claude.ai/oauth/mcp-oauth-client-metadata",
+                    "https://claude.ai/api/mcp/auth_callback",
+                ),
                 [
                     "<h1>Claude asks for access</h1>",
+                    "<p>It will act as",
                     "<b>https://claude.ai</b>, the site of this client",
                 ],
             ),
         ] {
             let html = html(consent(&Consent {
-                client,
+                client: &client,
                 email: "ivan@example.com",
                 resource: Some("https://mcp.example.com/jetdev"),
-                redirect_uri,
                 return_to: "/claude/auth?client_id=1",
                 action: "/claude/auth",
                 fields: &[("state", "s&t")],

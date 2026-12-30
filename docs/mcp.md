@@ -199,8 +199,9 @@ A `google_auth` which names a `g_auth` block answers with a page for a browser â
 a programmatic MCP client can do nothing with it. What signs MCP clients in is:
 
 - a `google_auth` which is set over the encrypted API: people sign in with Google,
-  Claude Code and claude.ai are let in as them, and the MCP server gets the email in
-  `X-Forwarded-User`. See [google-sessions.md](google-sessions.md);
+  their clients - Claude Code, Codex, Grok Build, any other - are let in as them, and the
+  MCP server gets the email in `X-Forwarded-User`. See
+  [google-sessions.md](google-sessions.md);
 - the endpoint's `oauth` block, the proxy's own OAuth 2.1 server for a client with an
   id and a secret. See [mcp-oauth.md](mcp-oauth.md);
 - `api_keys_auth`: a key in `X-Api-Key`.

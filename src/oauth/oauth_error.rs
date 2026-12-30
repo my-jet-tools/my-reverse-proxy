@@ -20,6 +20,10 @@ pub const ERROR_INVALID_TOKEN: &str = "invalid_token";
 pub const ERROR_SERVER_ERROR: &str = "server_error";
 /// RFC 8707: the `resource` is none of this server.
 pub const ERROR_INVALID_TARGET: &str = "invalid_target";
+/// RFC 7591: a client may not be registered with its `redirect_uris`.
+pub const ERROR_INVALID_REDIRECT_URI: &str = "invalid_redirect_uri";
+/// RFC 7591: what a client says of itself can not be read.
+pub const ERROR_INVALID_CLIENT_METADATA: &str = "invalid_client_metadata";
 pub const ERROR_ACCESS_DENIED: &str = "access_denied";
 pub const ERROR_TEMPORARILY_UNAVAILABLE: &str = "temporarily_unavailable";
 

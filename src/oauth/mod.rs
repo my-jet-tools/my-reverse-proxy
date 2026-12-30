@@ -4,9 +4,9 @@
 //!
 //! - an `oauth:` block: the client has an id and a secret, which the "Add custom
 //!   connector" dialog on claude.ai takes, and whoever uses it types a password;
-//! - a `google_auth:` of the secure store: the client is one of
-//!   [`MCP_CLIENTS`] and has no secret, and people sign in with Google. What is of
-//!   the people and of their sessions is in [`crate::google_sessions`].
+//! - a `google_auth:` of the secure store: the client is any [`McpClient`] and has no
+//!   secret, and people sign in with Google. What is of the people and of their
+//!   sessions is in [`crate::google_sessions`].
 //!
 //! Everything here is transport-independent on purpose: `handle_oauth_request`
 //! takes a method, a route, headers and a body and returns a status, headers and
@@ -51,6 +51,10 @@ mod pkce;
 pub use pkce::*;
 mod redirect_uri;
 pub use redirect_uri::*;
+mod register_client;
+pub use register_client::*;
+mod return_address;
+pub use return_address::*;
 mod secrets;
 pub use secrets::*;
 mod signing_key_storage;

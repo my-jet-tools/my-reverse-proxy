@@ -6,10 +6,9 @@ into, how a request flows through it, and what it does and does not protect.
 Written for the "Add custom connector" dialog on claude.ai, but nothing in it is
 Claude-specific — it is a plain OAuth 2.1 authorization server with PKCE.
 
-Claude Code and claude.ai can do without the client id and the secret: with a
-`google_auth` which is set over the encrypted API people sign in with Google, and the
-MCP server is told who comes. That is [google-sessions.md](google-sessions.md), built on
-the same protocol code.
+An MCP client can do without the client id and the secret: with a `google_auth` which is
+set over the encrypted API people sign in with Google, and the MCP server is told who
+comes. That is [google-sessions.md](google-sessions.md), built on the same protocol code.
 
 ## Purpose
 
@@ -324,8 +323,9 @@ for refresh; its traffic comes from `160.79.104.0/21` and `153.61.208.0/20`.
   - `metadata.rs`, `base_url.rs` — the two discovery documents and the issuer.
   - `token_signer.rs`, `hmac_sha256.rs`, `pkce.rs`, `secrets.rs` — the crypto.
   - `one_time_codes.rs` — the in-memory code store.
-  - `code_request.rs`, `mcp_client.rs` — the code request, and the clients with no
-    secret: of [google-sessions.md](google-sessions.md).
+  - `code_request.rs` — the code request; `mcp_client.rs`, `register_client.rs`,
+    `return_address.rs` — the clients with no secret: of
+    [google-sessions.md](google-sessions.md).
   - `signing_key_storage.rs` — the key that has to outlive a restart.
   - `form.rs`, `oauth_request.rs`, `oauth_response.rs`, `oauth_error.rs` —
     form-urlencoded parsing and the request/response shapes.

@@ -1684,7 +1684,8 @@ endpoint with `oauth:`, are of no location: a drop location of `/` does not take
 them, so the clients of the endpoint's other locations still sign in. Nor does it
 take the ones of a [Google sign-in for MCP
 servers](#google-sign-in-for-mcp-servers-and-web-applications): `/authorized`,
-`/logout`, `/claude/auth`, `/claude/auth/token` and the same `/.well-known/…`.
+`/logout`, `/claude/auth`, `/claude/auth/token`, `/claude/auth/register` and the same
+`/.well-known/…`.
 
 Drop locations:
 - answer `400` to the `load_balancer` of an endpoint, which would take a closed connection for a
@@ -2378,8 +2379,8 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
 }
 ```
 
-- A person signs in with Google in the browser, and lets their Claude in with a button, once for every MCP server.
-  `.mcp.json` holds the address of the server alone: no client id, no secret. The services behind the proxy do no
+- A person signs in with Google in the browser, and lets their MCP client in with a button, once for every MCP server.
+  The client is given the address of the server alone: no client id, no secret. The services behind the proxy do no
   authentication, and get the email in `X-Forwarded-User`.
 - Both expirations are in minutes. From an address a person has signed in from they are let in for
   `same_ip_session_expiration` after their last sign-in there - one sign-in is enough for all of their MCP servers -,
@@ -2401,7 +2402,8 @@ encrypted_call http://127.0.0.1:8000 /api/google-auth/v1/set ~/.network-key jetd
   users"), in `signed_in_users` of `GET /api/configuration/Current`, and over MCP: `get_signed_in_users`.
 - The sessions are kept in an encrypted file next to the secure store, and go on after a restart. Until
   `POST /api/initialize` the endpoint answers `503`: nobody is asked to sign in again because of it.
-- The clients which are let in this way are Claude Code and claude.ai. An endpoint has either this or `oauth`.
+- Any MCP client signs in this way: every program on the computer of the person - Claude Code, Codex, Grok Build, ... -,
+  and of the clients on a site Claude, ChatGPT and Grok. An endpoint has either this or `oauth`.
 
 How it works, the rules in full and the paths the proxy answers itself:
 [docs/google-sessions.md](docs/google-sessions.md).
@@ -2416,8 +2418,8 @@ that does no authentication of its own.
 
 Prefer `api_keys_auth` (see [API keys](#api-keys)) whenever the client can be
 configured with a static key in a header. Use `oauth` when it cannot. When the
-service has to know who comes, let people sign in with Google: Claude needs
-neither a client id nor a secret then (see [Google sign-in for MCP servers and
+service has to know who comes, let people sign in with Google: a client needs
+neither an id nor a secret then (see [Google sign-in for MCP servers and
 web applications](#google-sign-in-for-mcp-servers-and-web-applications)).
 
 ```yaml

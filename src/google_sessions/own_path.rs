@@ -3,12 +3,15 @@ use crate::{
     oauth::{OAuthPaths, OAuthRoute},
 };
 
-/// The authorization server the MCP clients sign in through. Under `/claude`, and not in the place
-/// of it: other things of Claude may come next to it.
+/// The authorization server the MCP clients sign in through - every one of them, and not Claude
+/// alone. Under `/claude`, and not in the place of it: other things of Claude may come next to it.
 pub const CLAUDE_AUTH_PATHS: OAuthPaths = OAuthPaths {
     authorize: "/claude/auth",
     token: "/claude/auth/token",
 };
+
+/// Where an MCP client which has no document about itself registers.
+pub const CLAUDE_AUTH_REGISTRATION_PATH: &str = "/claude/auth/register";
 
 /// What the proxy answers itself on an endpoint people sign in to with Google. None of it is of a
 /// location.
@@ -18,6 +21,8 @@ pub enum OwnPath {
     SignIn,
     /// `/logout`.
     SignOut,
+    /// `/claude/auth/register`.
+    McpRegistration,
     /// What an MCP client gets its access token through.
     Mcp(OAuthRoute),
 }
@@ -31,6 +36,10 @@ impl OwnPath {
 
         if path.eq_ignore_ascii_case(LOGOUT_PATH) {
             return Some(Self::SignOut);
+        }
+
+        if path.eq_ignore_ascii_case(CLAUDE_AUTH_REGISTRATION_PATH) {
+            return Some(Self::McpRegistration);
         }
 
         CLAUDE_AUTH_PATHS.route(path).map(Self::Mcp)
@@ -48,6 +57,7 @@ mod tests {
             ("/logout", OwnPath::SignOut),
             ("/claude/auth", OwnPath::Mcp(OAuthRoute::Authorize)),
             ("/claude/auth/token", OwnPath::Mcp(OAuthRoute::Token)),
+            ("/claude/auth/register", OwnPath::McpRegistration),
             (
                 "/.well-known/oauth-authorization-server",
                 OwnPath::Mcp(OAuthRoute::AuthorizationServerMetadata),
@@ -71,6 +81,9 @@ mod tests {
             "/claude/authorize",
             "/claude/auth/",
             "/claude/auth/tokens",
+            "/claude/auth/register/",
+            "/claude/auth/register/Grok",
+            "/register",
             // Of an `oauth:` block.
             "/oauth/authorize",
             "/oauth/token",

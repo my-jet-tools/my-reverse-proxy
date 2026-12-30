@@ -11,6 +11,9 @@ struct AuthorizationServerMetadata<'s> {
     issuer: &'s str,
     authorization_endpoint: String,
     token_endpoint: String,
+    /// Where a client registers itself: RFC 7591.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_endpoint: Option<String>,
     response_types_supported: Vec<&'s str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     response_modes_supported: Vec<&'s str>,
@@ -44,6 +47,7 @@ pub fn build_authorization_server_metadata(base_url: &str) -> Vec<u8> {
         issuer: base_url,
         authorization_endpoint: format!("{}{}", base_url, OAUTH_BLOCK_PATHS.authorize),
         token_endpoint: format!("{}{}", base_url, OAUTH_BLOCK_PATHS.token),
+        registration_endpoint: None,
         response_types_supported: vec!["code"],
         response_modes_supported: Vec::new(),
         grant_types_supported: vec!["authorization_code", "refresh_token"],
@@ -61,12 +65,18 @@ pub fn build_authorization_server_metadata(base_url: &str) -> Vec<u8> {
 }
 
 /// The server at `paths` for the clients which have no secret: PKCE and a one-time
-/// code are what protects them.
-pub fn build_public_clients_metadata(base_url: &str, paths: &OAuthPaths) -> Vec<u8> {
+/// code are what protects them. A client comes with the address of its document, or
+/// registers itself at `registration_path`; one which can do both takes the first.
+pub fn build_public_clients_metadata(
+    base_url: &str,
+    paths: &OAuthPaths,
+    registration_path: &str,
+) -> Vec<u8> {
     let metadata = AuthorizationServerMetadata {
         issuer: base_url,
         authorization_endpoint: format!("{}{}", base_url, paths.authorize),
         token_endpoint: format!("{}{}", base_url, paths.token),
+        registration_endpoint: Some(format!("{}{}", base_url, registration_path)),
         response_types_supported: vec!["code"],
         response_modes_supported: vec!["query"],
         grant_types_supported: vec!["authorization_code"],
@@ -175,7 +185,7 @@ mod tests {
         assert!(scopes.iter().any(|scope| scope == "offline_access"));
     }
 
-    /// Word for word what the clients of Anthropic were tried with.
+    /// Word for word what the clients were tried with.
     #[test]
     fn the_documents_for_the_clients_with_no_secret() {
         let paths = OAuthPaths {
@@ -186,12 +196,14 @@ mod tests {
         assert_eq!(
             parse(&build_public_clients_metadata(
                 "https://mcp.example.com",
-                &paths
+                &paths,
+                "/claude/auth/register"
             )),
             serde_json::json!({
                 "issuer": "https://mcp.example.com",
                 "authorization_endpoint": "https://mcp.example.com/claude/auth",
                 "token_endpoint": "https://mcp.example.com/claude/auth/token",
+                "registration_endpoint": "https://mcp.example.com/claude/auth/register",
                 "response_types_supported": ["code"],
                 "response_modes_supported": ["query"],
                 "grant_types_supported": ["authorization_code"],
@@ -226,6 +238,7 @@ mod tests {
         ));
 
         for name in [
+            "registration_endpoint",
             "response_modes_supported",
             "client_id_metadata_document_supported",
             "authorization_response_iss_parameter_supported",
